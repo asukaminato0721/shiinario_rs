@@ -13,6 +13,7 @@ pub mod executor;
 mod gamepad;
 pub mod input;
 mod main_loop;
+mod media;
 pub mod movie;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;

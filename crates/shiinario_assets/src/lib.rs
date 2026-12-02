@@ -11,6 +11,7 @@ mod recovery;
 use anyhow::{Context, Result, ensure};
 use fs::File;
 use profile::Profile;
+pub use recovery::{engine_executable, engine_integrity};
 use serde::Serialize;
 use std::sync::Arc;
 use std::{

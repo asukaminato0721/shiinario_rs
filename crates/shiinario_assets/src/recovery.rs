@@ -19,6 +19,90 @@ const ENGINE_PREFIX: &[u8] = b"\x92\xc5\x96\xbc\x97\xa2\x8f\x8f v2.";
 const ENGLISH_ENGINE_PREFIX: &[u8] = b"Rio Shiina v2.";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+/// Return a recovered original executable path for GetModuleFileNameA.
+pub fn engine_executable(directory: &Path) -> Result<PathBuf> {
+    in_directory(directory)?
+        .and_then(|game| game.executables.into_iter().next())
+        .context("no original engine executable")
+}
+
+/// Return the original executable checksum used by SCN opcode 03c2.
+pub fn engine_integrity(directory: &Path) -> Result<u32> {
+    let game = in_directory(directory)?.context("no executable for engine integrity query")?;
+    let mut checksum = None;
+    for path in game.executables {
+        let bytes = fs::read(&path)?;
+        let value = integrity_from_executable(&bytes)
+            .with_context(|| format!("reading engine integrity from {}", path.display()))?;
+        ensure!(
+            checksum.is_none_or(|previous| previous == value),
+            "ambiguous engine integrity checksums"
+        );
+        checksum = Some(value);
+    }
+    checksum.context("no executable for engine integrity query")
+}
+
+fn integrity_from_executable(bytes: &[u8]) -> Result<u32> {
+    ensure!(
+        bytes.len() <= MAX_EXE,
+        "executable exceeds recovery size limit"
+    );
+    let original = PeImage::parse(bytes)?;
+    let decoded = original.unpack()?;
+    let image = PeImage::parse(decoded.as_deref().unwrap_or(bytes))?;
+    let sections = image.pe.section_table();
+    let section_crc = |name: &[u8]| -> Result<Option<u32>> {
+        sections
+            .iter()
+            .find(|section| section.name.split(|&byte| byte == 0).next() == Some(name))
+            .map(|section| {
+                let size = section.virtual_size.get(LE) as usize;
+                ensure!(size <= MAX_EXE, "integrity section exceeds size limit");
+                let raw_size = (section.size_of_raw_data.get(LE) as usize).min(size);
+                let mut mapped = vec![0; size];
+                mapped[..raw_size].copy_from_slice(slice(
+                    image.bytes,
+                    section.pointer_to_raw_data.get(LE) as usize,
+                    raw_size,
+                )?);
+                Ok(crc32(&mapped))
+            })
+            .transpose()
+    };
+    // v2.47: 437661 checks .text, 4376ea checks .riox, and 408a0e
+    // checks RT_ICON 1. Opcode 03c2 (41d030) returns their XOR.
+    let text = section_crc(b".text")?.context("missing engine code section")?;
+    let wrapper = section_crc(b".riox")?.unwrap_or(0);
+    let directory = image
+        .pe
+        .data_directories()
+        .resource_directory(image.bytes, &sections)?;
+    let icon = directory
+        .map(|directory| crate::icon::resource(directory, 3, Some(1), None))
+        .transpose()?
+        .flatten();
+    let icon_crc = icon
+        .map(|(entry, _)| {
+            let size = entry.size.get(LE) as usize;
+            ensure!(size <= MAX_EXE, "integrity resource exceeds size limit");
+            let data = sections
+                .pe_data_at(image.bytes, entry.offset_to_data.get(LE))
+                .and_then(|data| data.get(..size))
+                .context("integrity resource outside PE sections")?;
+            Ok::<_, anyhow::Error>(crc32(data))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    Ok(text ^ wrapper ^ icon_crc)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
+
 pub(crate) fn from_executable(bytes: &[u8]) -> Result<Profile> {
     ensure!(
         bytes.len() <= MAX_EXE,
@@ -792,6 +876,34 @@ mod tests {
         }
         put(&mut bytes, entry + 53, &crc.sum().to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn integrity_uses_virtual_section_sizes_and_checks_decoded_bytes() -> Result<()> {
+        let mut bytes = fixture(0x400, 0x400000, b"20261202");
+        put(&mut bytes, 0x178, b".text\0\0\0");
+        put(&mut bytes, 0x180, &9u32.to_le_bytes());
+        put(&mut bytes, 0x188, &16u32.to_le_bytes());
+        put(&mut bytes, 0x400, b"123456789ignored");
+        assert_eq!(integrity_from_executable(&bytes)?, 0xcbf43926);
+
+        put(&mut bytes, 0x86, &2u16.to_le_bytes());
+        put(&mut bytes, 0x1a0, b".riox\0\0\0");
+        for (offset, value) in [(8, 4u32), (12, 0x7000), (16, 2), (20, 0x500)] {
+            put(&mut bytes, 0x1a0 + offset, &value.to_le_bytes());
+        }
+        put(&mut bytes, 0x500, &[0; 2]);
+        assert_eq!(integrity_from_executable(&bytes)?, 0xcbf43926 ^ 0x2144df1c);
+        assert!(integrity_from_executable(&bytes[..0x501]).is_err());
+
+        let mut packed = rolling_xor_fixture(0x400, 0x400000, 0x12345678, 0x3711);
+        put(&mut packed, 0x178, b".text\0\0\0");
+        put(&mut packed, 0x1a0, b".rdata\0\0");
+        put(&mut packed, 0x1c8, b".riox\0\0\0");
+        let decoded = PeImage::parse(&packed)?.unpack()?.unwrap();
+        let expected = crc32(&decoded[0x400..0x1400]) ^ crc32(&decoded[0x1c00..0x2400]);
+        assert_eq!(integrity_from_executable(&packed)?, expected);
+        Ok(())
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub fn from_executable(bytes: &[u8]) -> Result<Option<Icon>> {
     }
 }
 
-fn resource<'a>(
+pub(crate) fn resource<'a>(
     directory: ResourceDirectory<'a>,
     kind: u16,
     id: Option<u16>,

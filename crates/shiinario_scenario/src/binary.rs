@@ -198,6 +198,10 @@ pub enum MovieCommand {
 /// Requests are explicit so a headless trace cannot invent operating-system results.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum PlatformRequest {
+    EngineIntegrity,
+    ModuleFileName {
+        capacity: u32,
+    },
     FadeFrame {
         from: u32,
         to: u32,
@@ -578,6 +582,9 @@ pub enum PlatformRequest {
     },
     FindMedia {
         name: String,
+    },
+    SetMediaRoot {
+        root: String,
     },
     MouseButtons,
     SystemMetric {
@@ -1916,7 +1923,9 @@ impl BinaryVm {
         );
         if let Some((
             Event::Platform {
-                request: PlatformRequest::WindowText { capacity, .. },
+                request:
+                    PlatformRequest::WindowText { capacity, .. }
+                    | PlatformRequest::ModuleFileName { capacity },
                 ..
             },
             _,
@@ -1924,13 +1933,23 @@ impl BinaryVm {
         {
             ensure!(
                 bytes.len() < *capacity as usize,
-                "window text exceeds destination capacity"
+                "platform string exceeds destination capacity"
             );
         }
         let range = self.memory_range(address, bytes.len() + 1)?;
         let mut terminated = bytes.to_vec();
         terminated.push(0);
         self.memory_write(range, &terminated);
+        if let Some((
+            Event::Platform {
+                request: PlatformRequest::ModuleFileName { .. },
+                ..
+            },
+            Some(destination),
+        )) = self.pending
+        {
+            self.write(destination, bytes.len() as u32)?;
+        }
         self.pending_bytes = None;
         self.pending = None;
         Ok(())
@@ -2652,6 +2671,18 @@ impl BinaryVm {
                 {
                     // Portable host default, in milliseconds.
                     writes.push((destination, 500));
+                } else if convention == 1
+                    && module.eq_ignore_ascii_case("kernel32.dll")
+                    && symbol == "GetModuleFileNameA"
+                    && arguments.len() == 3
+                    && arguments[0] == 0
+                {
+                    let capacity = arguments[2];
+                    ensure!(capacity > 0, "module filename capacity is zero");
+                    self.memory_range(arguments[1], capacity as usize)?;
+                    byte_destination = Some(arguments[1]);
+                    response_destination = Some(destination);
+                    request = Some(PlatformRequest::ModuleFileName { capacity });
                 } else if convention == 1 && module.eq_ignore_ascii_case("gdi32.dll") {
                     let command = match (symbol.as_str(), arguments.as_slice()) {
                         ("CreateSolidBrush", &[color]) => GdiCommand::CreateSolidBrush { color },
@@ -4126,6 +4157,24 @@ impl BinaryVm {
                     name,
                 });
             },
+            0x02cb => scan::Layout::Operands(4) => {
+                // v2.47 425f00 compares unsigned bytes and returns -1, 0 or 1.
+                let left = self.read(&mut cursor)?;
+                let right = self.read(&mut cursor)?;
+                let length = self.read(&mut cursor)? as usize;
+                let destination = self.destination(&mut cursor)?;
+                let comparison = if length == 0 {
+                    std::cmp::Ordering::Equal
+                } else {
+                    self.memory_read(left, length)?.cmp(&self.memory_read(right, length)?)
+                };
+                let value = match comparison {
+                    std::cmp::Ordering::Less => u32::MAX,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                writes.push((destination, value));
+            },
             0x02c6 => scan::Layout::Operands(3) => {
                 let destination = self.read(&mut cursor)?;
                 let source = self.read(&mut cursor)?;
@@ -4160,12 +4209,8 @@ impl BinaryVm {
                 request = Some(PlatformRequest::FindMedia { name });
             },
             0x0a31 => scan::Layout::Operands(1) => {
-                // The portable host uses the supplied game directory as media.
                 let root = self.string(self.read(&mut cursor)?)?;
-                ensure!(
-                    matches!(root.as_str(), ".\\" | "./" | ""),
-                    "unsupported media root {root:?}"
-                );
+                request = Some(PlatformRequest::SetMediaRoot { root });
             },
             0x0303 | 0x0309 => scan::Layout::Operands(if opcode < 0x0308 { 2 } else { 3 }) => {
                 let base = self.read(&mut cursor)?;
@@ -4992,6 +5037,10 @@ impl BinaryVm {
                     );
                     cursor.pc = target;
                 }
+            },
+            0x03c2 => scan::Layout::Operands(1) => {
+                response_destination = Some(self.destination(&mut cursor)?);
+                request = Some(PlatformRequest::EngineIntegrity);
             },
             0x03c0 | 0x09f6 => scan::Layout::Operands(2) => {
                 let values = if opcode == 0x03c0 {

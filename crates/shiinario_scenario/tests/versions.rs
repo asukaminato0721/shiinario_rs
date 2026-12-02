@@ -193,10 +193,38 @@ fn main_window_handle_can_set_the_window_title() {
 }
 
 #[test]
+fn engine_integrity_query_writes_the_host_value_and_preserves_instruction_boundaries() {
+    use shiinario_scenario::scan::{Layout, instruction_layout};
+    assert_eq!(instruction_layout(0x03c2), Some(Layout::Operands(1)));
+    let query = instruction(0x03c2, &[12, 0, 1]);
+    let mut code = query.clone();
+    code.extend(instruction(0x49d, &[12, 0, 1]));
+    let mut vm = BinaryVm::new("integrity.scn", code).unwrap();
+    let event = vm.step().unwrap();
+    assert!(matches!(
+        event,
+        Event::Platform {
+            request: PlatformRequest::EngineIntegrity,
+            ..
+        }
+    ));
+    assert_eq!(vm.step().unwrap(), event);
+    vm.respond(0xb1aa1662).unwrap();
+    assert_eq!(vm.location().offset, query.len());
+    vm.step().unwrap();
+    assert_eq!(vm.mouse_mapping().value, 0xb1aa1662);
+    for length in 2..query.len() {
+        let mut truncated = BinaryVm::new("integrity.scn", query[..length].to_vec()).unwrap();
+        assert!(truncated.step().is_err());
+        assert_eq!(truncated.location().offset, 0);
+    }
+}
+
+#[test]
 fn program_info_dispatches_by_version() {
     for (version, expected) in [
         (EngineVersion::V2_36, [236, 20050900]),
-        (EngineVersion::V2_47, [247, 20090401]),
+        (EngineVersion::V2_47, [247, 20090400]),
         (EngineVersion::V2_48, [248, 20101101]),
         (EngineVersion::V2_49, [249, 20110301]),
         (EngineVersion::Unverified(246), [246, 0]),
