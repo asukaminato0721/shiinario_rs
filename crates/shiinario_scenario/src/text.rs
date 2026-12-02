@@ -193,9 +193,15 @@ impl TextStyle {
                 }
                 b't' => {
                     // v2.48 432624 stores the optional per-glyph task index.
+                    // v2.47 432105 also has _tN, a post-glyph callback whose
+                    // result is ignored (43408a); it is unresolved here. Its
+                    // _t!N form is a text item, not a style change.
                     ensure!(
                         bytes.get(at) == Some(&b'/'),
-                        "unsupported text task control"
+                        "unsupported text task control _t{}",
+                        bytes
+                            .get(at)
+                            .map_or(String::new(), |&byte| char::from(byte).to_string())
                     );
                     at += 1;
                     let task = number(bytes, &mut at)?;
