@@ -2089,7 +2089,6 @@ name = "shiinario_assets"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base16ct",
  "encoding_rs",
  "flate2",
  "image",
@@ -2098,7 +2097,6 @@ dependencies = [
  "object",
  "serde",
  "serde_json",
- "sha2",
  "shiinario_core",
  "wasm-bindgen",
 ]
@@ -2162,12 +2160,10 @@ name = "shiinario_scenario"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base16ct",
  "encoding_rs",
  "iced-x86",
  "serde",
  "serde_json",
- "sha2",
  "shiinario_core",
 ]
 
