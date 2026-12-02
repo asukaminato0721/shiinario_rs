@@ -27,7 +27,7 @@ pub(super) struct Memory<'a> {
     vm: &'a BinaryVm,
     segments: Vec<Segment>,
     mapped: usize,
-    last: usize,
+    last: [usize; 3],
     pub code_revision: u64,
 }
 impl<'a> Memory<'a> {
@@ -54,7 +54,7 @@ impl<'a> Memory<'a> {
                 },
             ],
             mapped: STACK_SIZE + CELLS * 4,
-            last: 0,
+            last: [0; 3],
             code_revision: 0,
         }
     }
@@ -67,8 +67,12 @@ impl<'a> Memory<'a> {
                     *offset <= segment.bytes.len() && length <= segment.bytes.len() - *offset
                 })
         };
-        if let Some(offset) = contains(&self.segments[self.last]) {
-            return Ok((self.last, offset));
+        for slot in 0..self.last.len() {
+            let index = self.last[slot];
+            if let Some(offset) = contains(&self.segments[index]) {
+                self.last.swap(0, slot);
+                return Ok((index, offset));
+            }
         }
         if let Some((index, offset)) = self
             .segments
@@ -76,7 +80,8 @@ impl<'a> Memory<'a> {
             .enumerate()
             .find_map(|(index, segment)| contains(segment).map(|offset| (index, offset)))
         {
-            self.last = index;
+            self.last.rotate_right(1);
+            self.last[0] = index;
             return Ok((index, offset));
         }
         let (base, size) = match self.vm.memory_range(address, length)? {
@@ -112,8 +117,9 @@ impl<'a> Memory<'a> {
             executable: false,
             dirty: None,
         });
-        self.last = self.segments.len() - 1;
-        Ok((self.last, (address - base) as usize))
+        self.last.rotate_right(1);
+        self.last[0] = self.segments.len() - 1;
+        Ok((self.last[0], (address - base) as usize))
     }
     pub fn read(&mut self, address: u32, width: usize) -> Result<u64> {
         ensure!(
@@ -129,9 +135,14 @@ impl<'a> Memory<'a> {
             return Ok(value);
         }
         let (index, offset) = self.locate(address, width)?;
-        let mut bytes = [0; 8];
-        bytes[..width].copy_from_slice(&self.segments[index].bytes[offset..offset + width]);
-        Ok(u64::from_le_bytes(bytes))
+        let bytes = &self.segments[index].bytes[offset..offset + width];
+        Ok(match width {
+            1 => u64::from(bytes[0]),
+            2 => u64::from(u16::from_le_bytes(bytes.try_into().unwrap())),
+            4 => u64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
+            8 => u64::from_le_bytes(bytes.try_into().unwrap()),
+            _ => unreachable!("validated read width"),
+        })
     }
     pub fn write(&mut self, address: u32, width: usize, value: u64) -> Result<()> {
         ensure!(
