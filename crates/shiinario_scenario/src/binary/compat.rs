@@ -52,6 +52,65 @@ mod tests {
     }
 
     #[test]
+    fn module_filename_reply_checks_capacity_and_returns_the_written_length() -> Result<()> {
+        let address = 0x2000_0000;
+        let mut args = operand(1);
+        args.extend(b"\x10kernel32.dll\0\x10GetModuleFileNameA\0");
+        args.extend([operand(0), operand(address), operand(11)].concat());
+        args.extend([255, 12, 0, 0]);
+        let query = instruction(0x01a4, &args);
+        let mut code = query.clone();
+        code.extend(instruction(0x49d, &[12, 0, 0]));
+        let mut vm = BinaryVm::new("module.scn", code)?;
+        vm.allocations.insert(address, vec![0xcc; 12]);
+        let event = vm.step()?;
+        assert!(matches!(
+            event,
+            Event::Platform {
+                request: PlatformRequest::ModuleFileName { capacity: 11 },
+                ..
+            }
+        ));
+        assert!(vm.respond_bytes(b"too-long.exe").is_err());
+        assert_eq!(vm.step()?, event);
+        assert_eq!(vm.memory_read(address, 12)?, [0xcc; 12]);
+        vm.respond_bytes(b"MAHOST.exe")?;
+        assert_eq!(vm.memory_read(address, 12)?, b"MAHOST.exe\0\xcc");
+        assert_eq!(vm.location().offset, query.len());
+        vm.step()?;
+        assert_eq!(vm.mouse_mapping().value, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_comparison_checks_bytes_after_nul_and_uses_unsigned_order() -> Result<()> {
+        for (left, right, count, expected) in [
+            ([0, 0x80], [0, 0x7f], 2, 1),
+            ([0, 0x7f], [0, 0x80], 2, u32::MAX),
+            ([0, 0x7f], [0, 0x80], 1, 0),
+            ([0, 0x80], [0, 0x80], 2, 0),
+            ([0, 0], [0, 0], 0, 0),
+        ] {
+            let address = 0x2000_0000;
+            let pointers = if count == 0 {
+                [u32::MAX; 2]
+            } else {
+                [address, address + 2]
+            };
+            let mut args = [operand(pointers[0]), operand(pointers[1]), operand(count)].concat();
+            args.extend([12, 0, 0]);
+            let mut code = instruction(0x02cb, &args);
+            code.extend(instruction(0x49d, &[12, 0, 0]));
+            let mut vm = BinaryVm::new("compare.scn", code)?;
+            vm.allocations.insert(address, [left, right].concat());
+            vm.step()?;
+            vm.step()?;
+            assert_eq!(vm.mouse_mapping().value, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn font_records_are_cp932_terminated_and_replaced_after_each_reply() -> Result<()> {
         let mut args = operand(128);
         args.extend([12, 0, 0]);

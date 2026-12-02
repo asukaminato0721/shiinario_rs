@@ -313,6 +313,31 @@ impl Session {
             return Ok(false);
         }
         if let Event::Platform { location, request } = event {
+            if matches!(request, PlatformRequest::ModuleFileName { .. }) {
+                let executable = shiinario_assets::engine_executable(&project.root)?;
+                let relative = executable
+                    .strip_prefix(&project.root)?
+                    .to_str()
+                    .context("module filename is not UTF-8")?
+                    .replace('/', "\\");
+                let (bytes, _, bad) = encoding_rs::SHIFT_JIS.encode(&relative);
+                ensure!(!bad, "module filename cannot use CP932");
+                vm.respond_bytes(&bytes)?;
+                emit(&Event::PlatformBytesReply {
+                    bytes: bytes.into_owned(),
+                    simulated: false,
+                })?;
+                return Ok(true);
+            }
+            if matches!(request, PlatformRequest::EngineIntegrity) {
+                let value = shiinario_assets::engine_integrity(&project.root)?;
+                vm.respond(value)?;
+                emit(&Event::PlatformReply {
+                    value,
+                    simulated: false,
+                })?;
+                return Ok(true);
+            }
             if !host.available() {
                 bail!(
                     "{}:{:#x}: platform reply required: {request:?}; use --simulate-platform for a synthetic host",

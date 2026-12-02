@@ -61,7 +61,8 @@ impl EngineVersion {
     pub fn program_info(self) -> [u32; 2] {
         match self {
             Self::V2_36 => [236, 20050900],
-            Self::V2_47 => [247, 20090401],
+            // The original stamp ends in 00. Startup tests bit 0 of this value.
+            Self::V2_47 => [247, 20090400],
             Self::V2_48 => [248, 20101101],
             Self::V2_49 => [249, 20110301],
             // Preserve the reported version. The original build date is unknown.
