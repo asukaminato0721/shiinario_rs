@@ -68,6 +68,48 @@ pub fn keyboard_message(key: u32, pressed: bool, alt_down: bool) -> [u32; 3] {
     ]
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MouseRead {
+    Controls,
+    Merged,
+    Text,
+    Buttons,
+}
+
+/// Retain short presses through one script input scan. A scan can query raw
+/// controls, repeated controls and mouse buttons in separate host slices.
+/// A repeated query starts the next scan and retires the previous press.
+#[derive(Default)]
+pub(crate) struct BufferedMouse {
+    held: u8,
+    pressed: u8,
+    seen: [u8; 4],
+}
+impl BufferedMouse {
+    pub fn set(&mut self, button: u8, down: bool) {
+        if down {
+            let new = button & !self.held;
+            self.pressed |= new;
+            for seen in &mut self.seen {
+                *seen &= !new;
+            }
+            self.held |= button;
+        } else {
+            self.held &= !button;
+        }
+    }
+
+    pub fn query(&mut self, reader: MouseRead) -> u8 {
+        let index = reader as usize;
+        self.pressed &= !self.seen[index];
+        for seen in &mut self.seen {
+            *seen &= self.pressed;
+        }
+        self.seen[index] |= self.pressed;
+        self.held | self.pressed
+    }
+}
+
 /// Original 414190, repeat slot 256: emit a new combination immediately.
 /// A held combination arms a repeat after 300 ms, then every 50 ms.
 #[derive(Default)]
@@ -266,6 +308,42 @@ impl ControlState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_click_survives_release_until_the_script_reads_its_input_scan() {
+        for readers in [
+            [MouseRead::Controls, MouseRead::Merged, MouseRead::Buttons],
+            [MouseRead::Merged, MouseRead::Controls, MouseRead::Buttons],
+        ] {
+            let mut mouse = BufferedMouse::default();
+            mouse.set(1, true);
+            mouse.set(1, false);
+            for reader in readers {
+                assert_eq!(mouse.query(reader), 1);
+            }
+            assert_eq!(mouse.query(readers[0]), 0);
+            assert_eq!(mouse.query(MouseRead::Text), 0);
+        }
+    }
+
+    #[test]
+    fn held_mouse_buttons_and_new_presses_remain_independent() {
+        let mut mouse = BufferedMouse::default();
+        mouse.set(1, true);
+        assert_eq!(mouse.query(MouseRead::Controls), 1);
+        assert_eq!(mouse.query(MouseRead::Controls), 1);
+        mouse.set(2, true);
+        mouse.set(2, false);
+        assert_eq!(mouse.query(MouseRead::Controls), 3);
+        assert_eq!(mouse.query(MouseRead::Merged), 3);
+        assert_eq!(mouse.query(MouseRead::Controls), 1);
+        mouse.set(1, false);
+        assert_eq!(mouse.query(MouseRead::Controls), 0);
+        mouse.set(1, true);
+        mouse.set(1, false);
+        assert_eq!(mouse.query(MouseRead::Controls), 1);
+        assert_eq!(mouse.query(MouseRead::Controls), 0);
+    }
     #[test]
     fn joystick_thresholds_and_raw_buttons_match_native_queries() {
         for (x, y, expected) in [

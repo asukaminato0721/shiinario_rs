@@ -636,8 +636,15 @@ const SCRIPT_BASE: u32 = 0x1000_0000;
 enum Destination {
     Discard,
     Bank(u8, usize),
+    /// A stack cell of another task, reached by overflowing the current stack.
+    TaskStack(u32, usize),
     Memory(u32, usize),
     NewGlobal([u8; 32]),
+}
+
+enum StackCell {
+    Current(usize),
+    Next(u32, usize),
 }
 
 enum MemoryRange {
@@ -2143,13 +2150,18 @@ impl BinaryVm {
                 cursor.dword()?;
                 Ok(Destination::Discard)
             }
-            bank @ (2 | 6 | 8 | 10 | 12 | 14) => {
+            8 => {
+                let index = self
+                    .sp
+                    .checked_add(usize::from(cursor.word()?))
+                    .context("stack index overflow")?;
+                Ok(match self.stack_cell(index)? {
+                    StackCell::Current(index) => Destination::Bank(8, index),
+                    StackCell::Next(task, slot) => Destination::TaskStack(task, slot),
+                })
+            }
+            bank @ (2 | 6 | 10 | 12 | 14) => {
                 let index = usize::from(cursor.word()?);
-                let index = if bank == 8 {
-                    self.sp.checked_add(index).context("stack index overflow")?
-                } else {
-                    index
-                };
                 ensure!(
                     index < CELLS,
                     "operand bank {bank:#x} index {index} out of bounds"
@@ -2210,20 +2222,25 @@ impl BinaryVm {
             _ => bail!("unsupported address operand tag {tag:#04x}"),
         }
     }
+    /// v2.47 4148e0/414975 address stack cells as 0xbcf6f0[task * 1000 + sp +
+    /// index] without a bounds check: one array holds every task's stack, so
+    /// a cell past this task's stack is the next task's first cell. Scripts
+    /// use [sp+0] as scratch while sp is still at its initial 1000.
+    fn stack_cell(&self, index: usize) -> Result<StackCell> {
+        if index < CELLS {
+            return Ok(StackCell::Current(index));
+        }
+        let task = self.current_task + 1;
+        ensure!(
+            index < 2 * CELLS && (task as usize) < CELLS,
+            "operand bank 0x8 index {index} out of bounds"
+        );
+        Ok(StackCell::Next(task, index - CELLS))
+    }
     fn read_value(&self, tag: u8, start: usize, cursor: &mut Cursor<'_>) -> Result<u32> {
         let value = match tag & 0x7f {
             4 => cursor.dword()?,
-            bank @ (2 | 6 | 8 | 10 | 12 | 14) => {
-                let index = usize::from(cursor.word()?);
-                let index = if bank == 8 {
-                    self.sp.checked_add(index).context("stack index overflow")?
-                } else {
-                    index
-                };
-                *self.banks[&bank].get(index).with_context(|| {
-                    format!("operand bank {bank:#x} index {index} out of bounds")
-                })?
-            }
+            bank @ (2 | 6 | 8 | 10 | 12 | 14) => self.bank_value(bank, cursor.word()?)?,
             0x11 if tag == 0x11 => {
                 let length = cursor.data[cursor.pc..]
                     .iter()
@@ -2308,9 +2325,7 @@ impl BinaryVm {
     fn expression_variable(&self, variable: crate::expression::Variable<'_>) -> Result<u32> {
         match variable {
             crate::expression::Variable::Named(name) => self.named_value(name),
-            crate::expression::Variable::Bank { bank, index } => {
-                Ok(self.banks[&bank][self.bank_index(bank, index)?])
-            }
+            crate::expression::Variable::Bank { bank, index } => self.bank_value(bank, index),
         }
     }
     fn return_destinations(&self) -> Vec<u32> {
@@ -2432,6 +2447,18 @@ impl BinaryVm {
                 self.banks.get_mut(&bank).unwrap()[index] =
                     if bank == 6 { value & 1 } else { value }
             }
+            Destination::TaskStack(task, slot) if task == self.current_task => {
+                self.banks.get_mut(&8).unwrap()[slot] = value;
+            }
+            Destination::TaskStack(task, slot) => {
+                // Every task slot exists statically in the original; an
+                // undefined one stays dormant (flags 0) until it is defined.
+                let base = self.script_base;
+                self.tasks
+                    .entry(task)
+                    .or_insert_with(|| TaskState::new(base, 0))
+                    .stack[slot] = value;
+            }
             Destination::Memory(address, width) => {
                 // Range validation happens when decoding the destination. No
                 // allocations can be freed while a platform reply is pending.
@@ -2443,13 +2470,27 @@ impl BinaryVm {
         }
         Ok(())
     }
-    fn bank_index(&self, bank: u8, index: u16) -> Result<usize> {
-        let index = usize::from(index) + if bank == 8 { self.sp } else { 0 };
-        ensure!(
-            index < CELLS,
-            "operand bank {bank:#x} index {index} out of bounds"
-        );
-        Ok(index)
+    /// Every bank read goes through here, so the stack overflow rule of
+    /// `stack_cell` holds for operands, expressions and indirect addresses.
+    fn bank_value(&self, bank: u8, index: u16) -> Result<u32> {
+        match bank {
+            8 => {
+                let index = self
+                    .sp
+                    .checked_add(usize::from(index))
+                    .context("stack index overflow")?;
+                Ok(match self.stack_cell(index)? {
+                    StackCell::Current(index) => self.banks[&8][index],
+                    StackCell::Next(task, slot) => {
+                        self.tasks.get(&task).map_or(0, |state| state.stack[slot])
+                    }
+                })
+            }
+            _ => self.banks[&bank]
+                .get(usize::from(index))
+                .copied()
+                .with_context(|| format!("operand bank {bank:#x} index {index} out of bounds")),
+        }
     }
     fn indirect_address(&self, tag: u8, cursor: &mut Cursor<'_>) -> Result<(u32, usize)> {
         let base = tag & 0x7f;
@@ -2457,8 +2498,7 @@ impl BinaryVm {
             cursor.dword()?
         } else {
             let bank = base - 1;
-            let index = self.bank_index(bank, cursor.word()?)?;
-            self.banks[&bank][index]
+            self.bank_value(bank, cursor.word()?)?
         };
         Ok((
             address.wrapping_add(if tag & 0x80 != 0 { self.script_base } else { 0 }),
@@ -5522,6 +5562,28 @@ mod tests {
         assert_eq!(vm.allocation_address(64).unwrap(), address);
     }
 
+    #[test]
+    fn stack_cells_past_the_initial_sp_alias_the_next_task() {
+        // mov 7 -> [sp+0] (0x88 tag, as topmenu.scn 9aaf); [sp+0] += 1;
+        // mov [sp+0] -> local 0. On reads, 0x80 relocates by the script base.
+        let mut code = instruction(0x038e, &[immediate(7), vec![0x88, 0, 0]].concat());
+        code.extend(instruction(0x0393, &[immediate(1), vec![8, 0, 0]].concat()));
+        code.extend(instruction(0x038e, &[8, 0, 0, 12, 0, 0]));
+        // Expressions read the same cell (topmenu.scn 9ab9).
+        code.extend(instruction(0x03de, b"\x10_Z000*2\0\0\x0c\x01\0"));
+        code.extend(instruction(0x038e, &[immediate(0), vec![8, 0, 4]].concat()));
+        let mut vm = BinaryVm::new("stack-scratch.scn", code).unwrap();
+        assert_eq!(vm.sp, CELLS);
+        for _ in 0..4 {
+            vm.step().unwrap();
+        }
+        assert_eq!(vm.banks[&12][..2], [8, 16]);
+        assert_eq!(vm.tasks[&1].stack[0], 8);
+        assert_eq!(vm.tasks[&1].flags, 0);
+        // A second task's worth past the stack is still out of bounds.
+        assert!(vm.step().is_err());
+    }
+
     fn instruction(opcode: u16, operands: &[u8]) -> Vec<u8> {
         let mut code = opcode.to_le_bytes().to_vec();
         code.extend(operands);
@@ -7081,7 +7143,8 @@ mod tests {
             instruction(0x316, &immediate(1001)),
             instruction(0x317, &immediate(1)),
             instruction(0x49d, &[12, 232, 3]),
-            instruction(0x49d, &[8, 0, 0]),
+            // sp + 1000 lies past the next task's stack as well.
+            instruction(0x49d, &[8, 232, 3]),
             instruction(0x49d, &[0x43, 0, 0, 0, 0]),
         ] {
             let mut vm = BinaryVm::new("invalid.scn", code).unwrap();

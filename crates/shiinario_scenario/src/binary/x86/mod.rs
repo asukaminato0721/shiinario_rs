@@ -1,12 +1,20 @@
 //! Bounded 32-bit x86 interpretation for SCN 0276. No native host code executes.
 mod memory;
+mod prepared;
 mod simd;
 use super::{BinaryVm, MemoryRange, task_bank_base};
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use memory::{FLAGS_BASE, Memory, STACK_BASE, STACK_SIZE};
+use prepared::{Operand, Prepared};
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
+#[cfg(test)]
+#[path = "/tmp/shiinario-x86-reference/mod.rs"]
+mod reference_probe;
+#[cfg(test)]
+use super::{CELLS, bank_base};
 
 const RETURN: u32 = 0xffff_fff0;
 const STEP_LIMIT: u64 = 100_000_000;
@@ -98,7 +106,8 @@ struct Cpu<'a> {
     flags: u32,
     ip: u32,
     steps: u64,
-    cache: BTreeMap<u32, Instruction>,
+    cache: BTreeMap<u32, Arc<[Prepared]>>,
+    decoded: usize,
     code_revision: u64,
 }
 impl BinaryVm {
@@ -111,6 +120,7 @@ impl BinaryVm {
             ip: address,
             steps: 0,
             cache: BTreeMap::new(),
+            decoded: 0,
             code_revision: 0,
         };
         let context = STACK_BASE;
@@ -131,12 +141,18 @@ impl BinaryVm {
         cpu.memory
             .write(cpu.registers[ESP] + 4, 4, u64::from(context))?;
         while cpu.ip != RETURN {
-            cpu.charge()?;
-            let at = cpu.ip;
-            let instruction = cpu.fetch()?;
-            cpu.ip = instruction.next_ip32();
-            cpu.execute(&instruction)
-                .with_context(|| format!("native x86 {at:#x}: {:?}", instruction.mnemonic()))?;
+            let block = cpu.block()?;
+            let revision = cpu.memory.code_revision;
+            let mut index = 0;
+            while index < block.len() && revision == cpu.memory.code_revision {
+                let instruction = &block[index];
+                cpu.charge()?;
+                let at = cpu.ip;
+                cpu.ip = instruction.next_ip32();
+                cpu.execute(instruction)
+                    .with_context(|| format!("native x86 {at:#x}: {:?}", instruction.mnemonic()))?;
+                index += 1;
+            }
         }
         cpu.memory.finish()
     }
@@ -150,31 +166,55 @@ impl Cpu<'_> {
         self.steps += 1;
         Ok(())
     }
-    fn fetch(&mut self) -> Result<Instruction> {
+    fn block(&mut self) -> Result<Arc<[Prepared]>> {
         if self.code_revision != self.memory.code_revision {
             self.cache.clear();
+            self.decoded = 0;
             self.code_revision = self.memory.code_revision;
         }
-        if let Some(instruction) = self.cache.get(&self.ip) {
-            return Ok(*instruction);
+        if let Some(block) = self.cache.get(&self.ip) {
+            return Ok(block.clone());
         }
+        let mut block = Vec::new();
+        let mut address = self.ip;
+        let mut finished = false;
+        while !finished && block.len() < 64 {
+            match self.decode(address) {
+                Ok(instruction) => {
+                    address = instruction.next_ip32();
+                    finished = instruction.flow_control() != iced_x86::FlowControl::Next;
+                    block.push(Prepared::new(instruction));
+                }
+                Err(error) => {
+                    if block.is_empty() {
+                        return Err(error);
+                    }
+                    // Report a later decode failure only after earlier steps run.
+                    finished = true;
+                }
+            }
+        }
+        let block: Arc<[Prepared]> = block.into();
+        self.cache.insert(self.ip, block.clone());
+        Ok(block)
+    }
+    fn decode(&mut self, address: u32) -> Result<Instruction> {
         ensure!(
-            self.cache.len() < 16384,
+            self.decoded < 16384,
             "native x86 decoded instruction limit exceeded"
         );
-        let bytes = self.memory.instruction(self.ip)?;
+        let bytes = self.memory.instruction(address)?;
         let instruction =
-            Decoder::with_ip(32, bytes, u64::from(self.ip), DecoderOptions::NONE).decode();
+            Decoder::with_ip(32, bytes, u64::from(address), DecoderOptions::NONE).decode();
         ensure!(
             !instruction.is_invalid(),
-            "invalid native x86 instruction at {:#x}",
-            self.ip
+            "invalid native x86 instruction at {address:#x}"
         );
         ensure!(
             !instruction.has_lock_prefix(),
             "native x86 LOCK is unsupported"
         );
-        self.cache.insert(self.ip, instruction);
+        self.decoded += 1;
         Ok(instruction)
     }
     fn flag(&self, flag: u32) -> bool {
@@ -182,16 +222,6 @@ impl Cpu<'_> {
     }
     fn set_flag(&mut self, flag: u32, value: bool) {
         self.flags = (self.flags & !flag) | if value { flag } else { 0 };
-    }
-    fn register(&self, register: Register) -> Result<u64> {
-        if (Register::MM0..=Register::MM7).contains(&register) {
-            return Ok(self.mmx[register as usize - Register::MM0 as usize]);
-        }
-        if register == Register::None {
-            return Ok(0);
-        }
-        let view = register_view(register)?;
-        Ok(u64::from(self.registers[view.slot] >> view.shift) & mask(view.width))
     }
     fn set_register(&mut self, register: Register, value: u64) -> Result<()> {
         if (Register::MM0..=Register::MM7).contains(&register) {
@@ -204,73 +234,52 @@ impl Cpu<'_> {
             (self.registers[view.slot] & !bits) | (((value as u32) << view.shift) & bits);
         Ok(())
     }
-    fn address(&self, i: &Instruction) -> Result<u32> {
-        ensure!(
-            matches!(
-                i.memory_segment(),
-                Register::DS | Register::ES | Register::SS | Register::CS
-            ),
-            "native x86 segment is unsupported"
-        );
-        for register in [i.memory_base(), i.memory_index()] {
-            ensure!(
-                register == Register::None || register_view(register)?.width == 4,
-                "native x86 memory address requires 32-bit registers"
-            );
-        }
-        Ok((self.register(i.memory_base())? as u32)
-            .wrapping_add(
-                (self.register(i.memory_index())? as u32).wrapping_mul(i.memory_index_scale()),
-            )
-            .wrapping_add(i.memory_displacement32()))
+    fn address(&self, i: &Prepared) -> Result<u32> {
+        Ok(i.address
+            .context("unsupported native x86 memory address")?
+            .evaluate(&self.registers))
     }
-    fn width(&self, i: &Instruction, op: u32) -> Result<usize> {
-        Ok(match i.op_kind(op) {
-            OpKind::Register => {
-                let register = i.op_register(op);
-                if (Register::MM0..=Register::MM7).contains(&register) {
-                    8
-                } else {
-                    register_view(register)?.width
-                }
+    fn width(&self, i: &Prepared, op: u32) -> Result<usize> {
+        Ok(match i.operands[op as usize] {
+            Operand::Register(view) => view.width,
+            Operand::Mmx(_) => 8,
+            Operand::Memory(_, width) | Operand::Immediate(_, width) => width,
+            Operand::Unsupported => {
+                bail!("unsupported native x86 operand kind {:?}", i.op_kind(op))
             }
-            OpKind::Memory => {
-                let size = i.memory_size().size();
-                ensure!(
-                    matches!(size, 1 | 2 | 4 | 8),
-                    "unsupported native x86 operand width {size}"
-                );
-                size
-            }
-            OpKind::Immediate8 => 1,
-            OpKind::Immediate16 | OpKind::Immediate8to16 => 2,
-            OpKind::Immediate32 | OpKind::Immediate8to32 => 4,
-            OpKind::Immediate64 | OpKind::Immediate8to64 | OpKind::Immediate32to64 => 8,
-            _ => bail!("unsupported native x86 operand kind {:?}", i.op_kind(op)),
         })
     }
-    fn read(&mut self, i: &Instruction, op: u32) -> Result<u64> {
-        match i.op_kind(op) {
-            OpKind::Register => self.register(i.op_register(op)),
-            OpKind::Memory => self.memory.read(self.address(i)?, self.width(i, op)?),
-            OpKind::Immediate8
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate64
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate32to64 => Ok(i.immediate(op)),
-            OpKind::NearBranch16 | OpKind::NearBranch32 => Ok(i.near_branch_target()),
-            _ => bail!("unsupported native x86 read operand {:?}", i.op_kind(op)),
+    fn read(&mut self, i: &Prepared, op: u32) -> Result<u64> {
+        match i.operands[op as usize] {
+            Operand::Register(view) => {
+                Ok(u64::from(self.registers[view.slot] >> view.shift) & mask(view.width))
+            }
+            Operand::Mmx(slot) => Ok(self.mmx[slot]),
+            Operand::Memory(address, width) => {
+                self.memory.read(address.evaluate(&self.registers), width)
+            }
+            Operand::Immediate(value, _) => Ok(value),
+            Operand::Unsupported => {
+                bail!("unsupported native x86 read operand {:?}", i.op_kind(op))
+            }
         }
     }
-    fn write(&mut self, i: &Instruction, op: u32, value: u64) -> Result<()> {
-        match i.op_kind(op) {
-            OpKind::Register => self.set_register(i.op_register(op), value),
-            OpKind::Memory => self
-                .memory
-                .write(self.address(i)?, self.width(i, op)?, value),
+    fn write(&mut self, i: &Prepared, op: u32, value: u64) -> Result<()> {
+        match i.operands[op as usize] {
+            Operand::Register(view) => {
+                let bits = (mask(view.width) as u32) << view.shift;
+                self.registers[view.slot] =
+                    (self.registers[view.slot] & !bits) | (((value as u32) << view.shift) & bits);
+                Ok(())
+            }
+            Operand::Mmx(slot) => {
+                self.mmx[slot] = value;
+                Ok(())
+            }
+            Operand::Memory(address, width) => {
+                self.memory
+                    .write(address.evaluate(&self.registers), width, value)
+            }
             _ => bail!("unsupported native x86 destination {:?}", i.op_kind(op)),
         }
     }
@@ -343,7 +352,7 @@ impl Cpu<'_> {
             _ => return None,
         })
     }
-    fn execute(&mut self, i: &Instruction) -> Result<()> {
+    fn execute(&mut self, i: &Prepared) -> Result<()> {
         use Mnemonic::*;
         let m = i.mnemonic();
         if let Some(taken) = self.condition(m) {
@@ -543,7 +552,7 @@ impl Cpu<'_> {
         }
         Ok(())
     }
-    fn shift(&mut self, i: &Instruction) -> Result<()> {
+    fn shift(&mut self, i: &Prepared) -> Result<()> {
         use Mnemonic::*;
         let m = i.mnemonic();
         let value = self.read(i, 0)?;
@@ -595,7 +604,7 @@ impl Cpu<'_> {
         }
         self.write(i, 0, result)
     }
-    fn multiply(&mut self, i: &Instruction) -> Result<()> {
+    fn multiply(&mut self, i: &Prepared) -> Result<()> {
         let signed_mul = i.mnemonic() == Mnemonic::Imul;
         let (a, b, width) = if i.op_count() == 1 {
             let width = self.width(i, 0)?;
@@ -646,7 +655,7 @@ impl Cpu<'_> {
         }
         Ok(())
     }
-    fn divide(&mut self, i: &Instruction) -> Result<()> {
+    fn divide(&mut self, i: &Prepared) -> Result<()> {
         let width = self.width(i, 0)?;
         ensure!(width <= 4, "native x86 divide width exceeds 32 bits");
         let divisor = self.read(i, 0)? & mask(width);
@@ -693,7 +702,7 @@ impl Cpu<'_> {
             remainder,
         )
     }
-    fn string(&mut self, i: &Instruction) -> Result<()> {
+    fn string(&mut self, i: &Prepared) -> Result<()> {
         use Mnemonic::*;
         let m = i.mnemonic();
         let width = match m {
@@ -751,5 +760,35 @@ impl Cpu<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn compare_pixel_kernel() {
+        let code = std::fs::read("/tmp/shiinario-native-10064db6.bin").unwrap();
+        for size in [32u32, 128, 320] {
+            let mut vm = BinaryVm::new("probe.scn", code.clone()).unwrap();
+            let (source, target, table) = (0x2000_0000u32, 0x2100_0000u32, 0x2200_0000u32);
+            let stride = (size + 1) * 4;
+            vm.allocations.insert(source, (0..stride * (size + 1)).map(|i| (i.wrapping_mul(71) >> 3) as u8).collect());
+            vm.allocations.insert(target, vec![13; (size * 2 * size * 2 * 4) as usize]);
+            vm.allocations.insert(table, vec![57; size as usize * 16 * 8]);
+            vm.sp = 0;
+            let args = [target, size * 2 * 4, 0, 0, size * 2 * 16, size * 2 * 16, source, stride, 0, 0, size * 16, size * 16, table];
+            vm.banks.get_mut(&8).unwrap()[..args.len()].copy_from_slice(&args);
+            let started = std::time::Instant::now();
+            let reference = vm.emulate_native_reference(0x1000_0000).unwrap();
+            let reference_time = started.elapsed();
+            let started = std::time::Instant::now();
+            let actual = vm.emulate_native(0x1000_0000).unwrap();
+            let actual_time = started.elapsed();
+            fn values(writes: Vec<Write>) -> Vec<Vec<u8>> { writes.into_iter().map(|w| match w { Write::Memory(_, b) | Write::Flags(_, b) => b }).collect() }
+            assert_eq!(values(reference), values(actual));
+            eprintln!("{size}: reference={reference_time:?} prepared={actual_time:?}");
+        }
     }
 }

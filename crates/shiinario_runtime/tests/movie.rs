@@ -81,6 +81,68 @@ fn command(m: &mut Movies, r: &mut Resources, h: &mut TestHost, c: Cmd) -> u32 {
 }
 
 #[test]
+fn unchanged_movie_frames_do_not_repeat_presentation_work() {
+    let (mut movies, mut resources, mut host) = setup(false);
+    command(
+        &mut movies,
+        &mut resources,
+        &mut host,
+        Cmd::Update { present: true },
+    );
+    let first = host.invalidates;
+    command(
+        &mut movies,
+        &mut resources,
+        &mut host,
+        Cmd::Update { present: true },
+    );
+    assert_eq!(host.invalidates, first);
+    let display = resources.surface_memory(0).unwrap();
+    display.write(0, &[0, 0, 0]).unwrap();
+    command(
+        &mut movies,
+        &mut resources,
+        &mut host,
+        Cmd::Update { present: true },
+    );
+    assert_eq!(host.invalidates, first + 1);
+    host.clock = 80;
+    command(
+        &mut movies,
+        &mut resources,
+        &mut host,
+        Cmd::Update { present: true },
+    );
+    assert_eq!(host.invalidates, first + 2);
+    let revision = resources.surface_memory(0).unwrap().revision();
+    resources.create_surface(0, 64, 48, 0).unwrap();
+    let replacement = resources.surface_memory(0).unwrap();
+    for _ in 0..revision {
+        replacement.write(0, &[0, 0, 0]).unwrap();
+    }
+    command(
+        &mut movies,
+        &mut resources,
+        &mut host,
+        Cmd::Update { present: true },
+    );
+    assert_eq!(host.invalidates, first + 3);
+}
+
+#[test]
+fn late_movie_decoding_returns_before_the_host_stops_playback() {
+    let (mut movies, mut resources, mut host) = setup(false);
+    host.clock = 10_000;
+    movies.update(&mut host, &mut resources).unwrap();
+    assert_eq!(movies.next_wake_delay_ms(host.clock), Some(0));
+    command(&mut movies, &mut resources, &mut host, Cmd::Stop);
+    assert_eq!(movies.next_wake_delay_ms(host.clock), None);
+    let mut pcm = vec![0.0; 4096];
+    host.mixer.render(&mut pcm, 44100, 1).unwrap();
+    assert!(pcm.iter().all(|sample| *sample == 0.0));
+}
+
+#[test]
 fn direct_movie_slots_draw_explicitly_and_preserve_legacy_slots() {
     let (mut movies, mut resources, mut host) = setup(false);
     command(&mut movies, &mut resources, &mut host, Cmd::Pause);

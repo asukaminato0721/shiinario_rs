@@ -98,6 +98,7 @@ impl MainLoop {
         mut advance: impl FnMut() -> Result<SessionState>,
         mut budget_expired: impl FnMut() -> bool,
     ) -> Result<SessionState> {
+        let _drive = self.runtime.drive();
         match &self.bridge.0.borrow().phase {
             Phase::Failed(message) => bail!("{message}"),
             Phase::Ended => return Ok(SessionState::Ended),
@@ -164,6 +165,28 @@ async fn run_main(bridge: HostBridge) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coroutine_hand_offs_do_not_enqueue_more_host_events() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut main = MainLoop::new();
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = notifications.clone();
+        main.set_wake_callback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                main.resume(true, || Ok(SessionState::Runnable), || false)
+                    .unwrap(),
+                SessionState::Runnable
+            );
+        }
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn event_budget_yields_and_resets_for_the_next_slice() {

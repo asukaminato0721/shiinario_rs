@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 mod effects;
+mod frame_cache;
 mod gdi;
 mod graphics;
 mod raw_image;
@@ -28,6 +29,7 @@ struct DrawingSurface {
     stride: usize,
     pixels: SharedMemory,
 }
+#[derive(Clone)]
 pub struct Frame {
     pub x: i32,
     pub y: i32,
@@ -148,6 +150,7 @@ struct DisplayDamage(Vec<[i32; 4]>);
 
 #[derive(Default)]
 pub struct Resources {
+    decoded_frames: std::cell::RefCell<frame_cache::FrameCache>,
     media: crate::media::Media,
     gdi: gdi::Gdi,
     text_renderer: crate::text_render::TextRenderer,
@@ -783,6 +786,34 @@ impl Resources {
     }
     /// Decode only the requested frame. The caller owns the decoded pixels.
     pub fn frame(&self, id: u32, index: usize) -> Result<Frame> {
+        let mut frame = Arc::unwrap_or_clone(self.decoded_frame(id, index)?);
+        if let Some(&[x, y]) = self.image_origins.get(&(id, index as u32)) {
+            frame.x = x;
+            frame.y = y;
+        }
+        Ok(frame)
+    }
+
+    fn frame_key(&self, id: u32, index: usize) -> Option<frame_cache::Key> {
+        let revision = match self.images.get(&id)? {
+            Image::Encoded(_) => None,
+            Image::Memory { memory, .. } => Some(memory.revision()),
+            Image::Mutable { .. } => return None,
+        };
+        Some(frame_cache::Key {
+            image: id,
+            frame: index,
+            revision,
+        })
+    }
+
+    fn decoded_frame(&self, id: u32, index: usize) -> Result<Arc<Frame>> {
+        let key = self.frame_key(id, index);
+        if let Some(key) = key
+            && let Some(frame) = self.decoded_frames.borrow_mut().get(key)
+        {
+            return Ok(frame);
+        }
         let mut frame = match self.images.get(&id).context("image slot is not loaded")? {
             encoded @ (Image::Encoded(_) | Image::Memory { .. }) => {
                 let frame = image::decode(&encoded.encoded_bytes()?, index)?;
@@ -821,9 +852,9 @@ impl Resources {
         if let Some(raw) = self.raw_frames.get(&(id, index as u32)) {
             frame.surface = raw.surface()?;
         }
-        if let Some(&[x, y]) = self.image_origins.get(&(id, index as u32)) {
-            frame.x = x;
-            frame.y = y;
+        let frame = Arc::new(frame);
+        if let Some(key) = key {
+            self.decoded_frames.borrow_mut().insert(key, frame.clone());
         }
         Ok(frame)
     }
@@ -879,6 +910,11 @@ impl Resources {
         Ok(())
     }
     fn image_frame_exists(&self, id: u32, index: u32) -> Result<bool> {
+        if let Some(key) = self.frame_key(id, index as usize)
+            && self.decoded_frames.borrow_mut().get(key).is_some()
+        {
+            return Ok(true);
+        }
         match self.images.get(&id).context("image slot is not loaded")? {
             encoded @ (Image::Encoded(_) | Image::Memory { .. }) => {
                 Ok(image::frames(&encoded.encoded_bytes()?)?
@@ -959,24 +995,18 @@ impl Resources {
             if weight == 0 {
                 continue;
             }
-            let exists = match self
-                .images
-                .get(&item.image)
-                .context("draw image slot is not loaded")?
-            {
-                encoded @ (Image::Encoded(_) | Image::Memory { .. }) => {
-                    image::frames(&encoded.encoded_bytes()?)?
-                        .iter()
-                        .any(|f| f.index == item.frame as usize)
-                }
-                Image::Mutable { frames, .. } => (item.frame as usize) < frames.len(),
-            };
+            let exists = self.image_frame_exists(item.image, item.frame)?;
             if !exists {
                 continue;
             }
-            let frame = self.frame(item.image, item.frame as usize)?;
-            let left = i64::from(item.x) + i64::from(frame.x);
-            let top = i64::from(item.y) + i64::from(frame.y);
+            let frame = self.decoded_frame(item.image, item.frame as usize)?;
+            let [origin_x, origin_y] = self
+                .image_origins
+                .get(&(item.image, item.frame))
+                .copied()
+                .unwrap_or([frame.x, frame.y]);
+            let left = i64::from(item.x) + i64::from(origin_x);
+            let top = i64::from(item.y) + i64::from(origin_y);
             let right = (left + i64::from(frame.surface.width)).min(i64::from(destination.width));
             let bottom = (top + i64::from(frame.surface.height)).min(i64::from(destination.height));
             for y in top.max(0).max(clip_top)..bottom.min(clip_bottom) {
@@ -1387,6 +1417,7 @@ impl Resources {
     }
     fn release_image(&mut self, id: u32) -> Result<()> {
         ensure!(id <= 256, "image release slot out of bounds");
+        self.decoded_frames.get_mut().remove(id);
         if let Some(image) = self.images.remove(&id) {
             self.resident -= image.size();
         }
@@ -1414,6 +1445,7 @@ impl Resources {
         let old = self.images.get(&id).map_or(0, Image::size);
         let resident = self.resident - old + data.len();
         ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        self.decoded_frames.get_mut().remove(id);
         self.images.insert(id, Image::Encoded(data));
         self.image_origins.retain(|&(slot, _), _| slot != id);
         self.resident = resident;
@@ -1431,6 +1463,7 @@ impl Resources {
         let mut bytes = memory.read(0, memory.len())?;
         image::relocate(&mut bytes, address, true)?;
         memory.write(0, &bytes)?;
+        self.decoded_frames.get_mut().remove(id);
         self.images.insert(id, Image::Memory { memory, address });
         self.image_origins.retain(|&(slot, _), _| slot != id);
         self.resident = resident;
@@ -1534,6 +1567,7 @@ impl Resources {
                 rgba,
             });
         }
+        self.decoded_frames.get_mut().remove(id);
         self.images.insert(
             id,
             Image::Mutable {
@@ -2403,6 +2437,34 @@ mod tests {
         assert!(resources.image_frame_exists(3, 0).is_err());
     }
     #[test]
+    fn decoded_images_are_reused_until_a_slot_is_replaced() {
+        let mut data = b"S25\0".to_vec();
+        for word in [1u32, 12, 1, 1, 0, 0, 0, 36] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend([5, 0, 1, 0x60, 3, 2, 1]);
+        let mut resources = Resources::default();
+        resources.load_image(2, data.clone()).unwrap();
+        let first = resources.decoded_frame(2, 0).unwrap();
+        assert!(Arc::ptr_eq(&first, &resources.decoded_frame(2, 0).unwrap()));
+        resources.set_image_origin(2, 0, [4, 5]).unwrap();
+        assert_eq!(
+            (
+                resources.frame(2, 0).unwrap().x,
+                resources.frame(2, 0).unwrap().y
+            ),
+            (4, 5)
+        );
+        data[40] = 9;
+        resources.load_image(2, data).unwrap();
+        let replaced = resources.decoded_frame(2, 0).unwrap();
+        assert!(!Arc::ptr_eq(&first, &replaced));
+        assert_eq!(replaced.surface.rgba, [1, 2, 9, 255]);
+        resources.release_image(2).unwrap();
+        assert!(resources.frame(2, 0).is_err());
+    }
+
+    #[test]
     fn memory_image_reads_changes_through_relocated_pointers() {
         let mut data = b"S25\0".to_vec();
         for word in [1u32, 12, 1, 1, 0, 0, 0, 36] {
@@ -2417,9 +2479,18 @@ mod tests {
         assert_eq!(memory.read(8, 4).unwrap(), 0x2000_000cu32.to_le_bytes());
         assert_eq!(memory.read(32, 4).unwrap(), 0x2000_0024u32.to_le_bytes());
         assert_eq!(resources.frame(2, 0).unwrap().surface.rgba, [1, 2, 3, 255]);
+        let previous = resources.decoded_frame(2, 0).unwrap();
+        assert!(Arc::ptr_eq(
+            &previous,
+            &resources.decoded_frame(2, 0).unwrap()
+        ));
         memory.write(40, &[9]).unwrap();
         memory.write(20, &5u32.to_le_bytes()).unwrap();
         assert_eq!(resources.frame(2, 0).unwrap().surface.rgba, [1, 2, 9, 255]);
+        assert!(!Arc::ptr_eq(
+            &previous,
+            &resources.decoded_frame(2, 0).unwrap()
+        ));
         assert_eq!(resources.image_bounds(2, 0).unwrap(), [5, 0, 6, 1]);
         resources.set_image_origin(2, 0, [-7, 11]).unwrap();
         assert_eq!(resources.image_bounds(2, 0).unwrap(), [-7, 11, -6, 12]);

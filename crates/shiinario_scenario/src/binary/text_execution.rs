@@ -30,8 +30,10 @@ enum TextYield {
         reply: PlatformReply,
     },
     Tick,
+    /// The callback task reads text from `read_offset` onward.
     Callback {
         task: u32,
+        read_offset: usize,
     },
 }
 
@@ -174,6 +176,11 @@ async fn run_text(co: Co<TextYield>) -> Result<()> {
                     }
                     continue;
                 }
+                TextItem::Callback { task, read_offset } => {
+                    // v2.47 4320bf ignores the callback's result.
+                    co.0.yield_(TextYield::Callback { task, read_offset }).await;
+                    continue;
+                }
                 TextItem::Glyph => {}
             }
             if timed
@@ -210,7 +217,11 @@ async fn run_text(co: Co<TextYield>) -> Result<()> {
             };
             let task = co.with_vm(|vm| Ok(vm.text_style.glyph_task)).await?;
             if task != u32::MAX {
-                co.0.yield_(TextYield::Callback { task }).await;
+                co.0.yield_(TextYield::Callback {
+                    task,
+                    read_offset: offset,
+                })
+                .await;
                 request = co
                     .with_vm(move |vm| {
                         Ok(if vm.text_callback_result & 1 != 0 {
@@ -249,7 +260,14 @@ async fn run_text(co: Co<TextYield>) -> Result<()> {
 
 enum TextItem {
     End,
-    Control { clock: bool },
+    Control {
+        clock: bool,
+    },
+    /// A control that runs a task before the text continues.
+    Callback {
+        task: u32,
+        read_offset: usize,
+    },
     Glyph,
 }
 
@@ -262,11 +280,7 @@ struct TextGlyph {
 }
 
 impl BinaryVm {
-    fn begin_text_callback(&mut self, task: u32) -> Result<Event> {
-        let read_offset = self
-            .text_glyph()?
-            .context("text callback has no glyph")?
-            .offset;
+    fn begin_text_callback(&mut self, task: u32, read_offset: usize) -> Result<Event> {
         ensure!(
             self.text_callback.is_none(),
             "recursive text callback is unresolved"
@@ -484,8 +498,8 @@ impl BinaryVm {
                 }
                 Resume::Yielded(TextYield::Tick) => return self.text_tick(false),
                 Resume::Complete => return self.text_tick(true),
-                Resume::Yielded(TextYield::Callback { task }) => {
-                    return self.begin_text_callback(task);
+                Resume::Yielded(TextYield::Callback { task, read_offset }) => {
+                    return self.begin_text_callback(task, read_offset);
                 }
             }
         }
@@ -594,6 +608,20 @@ impl BinaryVm {
             }
             self.async_text.as_mut().unwrap().offset += if forced { 3 } else { 2 };
             return Ok(TextItem::Control { clock: false });
+        }
+        if self.version == EngineVersion::V2_47 && bytes.starts_with(b"_t!") {
+            // v2.47 4320b7: _t!N stores the text context in task N and runs it
+            // now (42bf60). The original skips this during the _a measuring
+            // pass (field 604), which the VM does not implement.
+            let mut consumed = 3;
+            let task = crate::text::parse_number(&bytes, &mut consumed, true)?;
+            ensure!(task < 1000, "text callback task {task} out of bounds");
+            let text = self.async_text.as_mut().unwrap();
+            text.offset += consumed;
+            return Ok(TextItem::Callback {
+                task,
+                read_offset: text.offset,
+            });
         }
         let (style, clock, consumed) = self.text_style.prefix(&bytes, self.version)?;
         self.async_text.as_mut().unwrap().offset += consumed;
@@ -1146,6 +1174,47 @@ mod tests {
         assert_eq!(&vm.banks[&14][..3], &[0xa082, u32::from(b'B'), 0]);
         assert_eq!(vm.current_task, 0);
         assert_eq!(vm.sp, CELLS);
+    }
+
+    #[test]
+    fn v2_47_task_control_runs_a_callback_that_reads_the_following_text() {
+        let mut code = 0x0083u16.to_le_bytes().to_vec();
+        code.extend(immediate(0));
+        code.extend(b"\x10_t!10,xAB\0");
+        code.extend(0u16.to_le_bytes());
+        code.extend(immediate(0));
+        let entry = code.len();
+        code.extend(0x0066u16.to_le_bytes());
+        code.extend([14, 0, 0]);
+        code.extend(0u16.to_le_bytes());
+        code.extend(immediate(1));
+        let mut vm = BinaryVm::new("task-control.scn", code).unwrap();
+        vm.define_task(10, vm.script_base, entry, false);
+        vm.text_style.fullwidth_ascii = false;
+        let mut glyphs = Vec::new();
+        let mut ended = false;
+        for _ in 0..100 {
+            if ended {
+                break;
+            }
+            match vm.scheduled_step().unwrap() {
+                Event::Platform {
+                    request: PlatformRequest::DrawGlyph { character, .. },
+                    ..
+                } => {
+                    glyphs.push(character);
+                    vm.respond(1).unwrap();
+                }
+                Event::Platform { .. } | Event::SchedulerPoll => vm.respond(1).unwrap(),
+                Event::End => ended = true,
+                _ => {}
+            }
+        }
+        assert!(ended);
+        // The callback consumed 'x'; its nonzero result does not skip glyphs.
+        assert_eq!(glyphs, ['A', 'B']);
+        assert_eq!(vm.banks[&14][0], u32::from(b'x'));
+        assert_eq!(vm.current_task, 0);
     }
 
     #[test]

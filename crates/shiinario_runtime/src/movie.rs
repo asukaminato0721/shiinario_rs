@@ -6,7 +6,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use na_mpeg2_decoder::{Frame, MpegAudioPipeline, MpegVideoPipeline, frame_to_rgba_bt601_limited};
-use shiinario_scenario::{MovieCommand, PlatformRequest, SurfacePoint, SurfaceStretch};
+use shiinario_scenario::{
+    MovieCommand, PlatformRequest, SharedMemory, SurfacePoint, SurfaceStretch,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -14,6 +16,7 @@ use std::{
 
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 const CHUNK: usize = 2048;
+const FRAMES_PER_UPDATE: usize = 4;
 // Resource audio handles live in the VM heap address range, below this range.
 const AUDIO_HANDLE: u32 = 0xf000_0000;
 const STOPPED: u32 = 0x20d;
@@ -86,13 +89,17 @@ impl Video {
     }
     fn frame_at(&mut self, time_us: u64) -> Result<Option<Arc<Frame>>> {
         let mut latest = None;
-        loop {
+        let mut remaining = FRAMES_PER_UPDATE;
+        while remaining > 0 {
             if self.next.is_none() {
                 self.next = self.next_frame()?;
             }
             match &self.next {
-                Some((time, _)) if *time <= time_us => latest = self.next.take().map(|(_, f)| f),
-                _ => break,
+                Some((time, _)) if *time <= time_us => {
+                    latest = self.next.take().map(|(_, frame)| frame);
+                    remaining -= 1;
+                }
+                _ => remaining = 0,
             }
         }
         Ok(latest)
@@ -102,7 +109,25 @@ impl Video {
     }
 }
 
+struct PresentationStamp {
+    rect: [i32; 4],
+    source: SharedMemory,
+    destination: SharedMemory,
+    source_revision: u64,
+    destination_revision: u64,
+}
+impl PresentationStamp {
+    fn matches(&self, rect: [i32; 4], source: &SharedMemory, destination: &SharedMemory) -> bool {
+        self.rect == rect
+            && self.source.same_region(source)
+            && self.destination.same_region(destination)
+            && self.source_revision == source.revision()
+            && self.destination_revision == destination.revision()
+    }
+}
+
 struct Movie {
+    last_presentation: Option<PresentationStamp>,
     explicit: bool,
     last_frame: Option<Surface>,
     video: Video,
@@ -200,6 +225,7 @@ impl Movie {
         video.end_us = first_time + interval_us;
         video.next = Some((first_time, first));
         Ok(Self {
+            last_presentation: None,
             explicit: false,
             last_frame: None,
             video,
@@ -526,6 +552,19 @@ impl Movies {
             }
             MovieCommand::Update { present } => {
                 if *present {
+                    let source = resources
+                        .surface_memory(movie.surface)
+                        .context("missing movie source")?;
+                    let destination = resources
+                        .surface_memory(0)
+                        .context("missing movie display")?;
+                    if movie
+                        .last_presentation
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.matches(movie.rect, &source, &destination))
+                    {
+                        return Ok(1);
+                    }
                     let [x, y, w, h] = movie.rect;
                     resources.present_movie(&SurfaceStretch {
                         destination: SurfacePoint { id: 0, x, y },
@@ -540,6 +579,13 @@ impl Movies {
                     })?;
                     resources.commit_display([x, y, x.saturating_add(w), y.saturating_add(h)]);
                     invalidate(host)?;
+                    movie.last_presentation = Some(PresentationStamp {
+                        rect: movie.rect,
+                        source_revision: source.revision(),
+                        destination_revision: destination.revision(),
+                        source,
+                        destination,
+                    });
                 }
             }
             MovieCommand::Volume => return Ok(movie.volume),
