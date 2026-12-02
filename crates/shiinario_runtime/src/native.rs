@@ -2,7 +2,7 @@
 use crate::{
     audio::AudioOutput,
     gamepad::Joystick,
-    input::{AsyncKeys, ControlState, InputSettings, JoystickState},
+    input::{AsyncKeys, BufferedMouse, ControlState, InputSettings, JoystickState, MouseRead},
     presentation::Presentation,
     resources::{AudioStream, Sound},
     session::{Host, Session, SessionState, Wake},
@@ -117,7 +117,7 @@ struct NativeHost {
     joystick: Joystick,
     joystick_enabled: bool,
     async_keys: AsyncKeys,
-    mouse: u8,
+    mouse: BufferedMouse,
     mapping: MouseButtonMapping,
     cursor: [i32; 2],
     transform: ViewportTransform,
@@ -130,8 +130,8 @@ struct NativeHost {
     wake_input: bool,
 }
 impl NativeHost {
-    fn merged_controls(&mut self) -> u32 {
-        self.controls.mouse_buttons = self.mapping.map_buttons(self.mouse);
+    fn merged_controls(&mut self, reader: MouseRead) -> u32 {
+        self.controls.mouse_buttons = self.mapping.map_buttons(self.mouse.query(reader));
         self.controls.joystick = if self.controls.focused && self.joystick_enabled {
             self.joystick.query()
         } else {
@@ -199,7 +199,9 @@ impl Host for NativeHost {
         match request {
             PlatformRequest::ReadJoystick => Ok(JoystickState::reply(self.joystick.query())),
             PlatformRequest::MouseButtons => {
-                let buttons = self.mapping.map_buttons(self.mouse);
+                let buttons = self
+                    .mapping
+                    .map_buttons(self.mouse.query(MouseRead::Buttons));
                 Ok([i32::from(buttons & 1 != 0), i32::from(buttons & 2 != 0)])
             }
             PlatformRequest::CursorPosition | PlatformRequest::MapCursor { .. } => {
@@ -287,17 +289,17 @@ impl Host for NativeHost {
                     self.text_key = false;
                     return Ok(0);
                 }
-                Ok(self.merged_controls() | if self.text_key { 0x10000 } else { 0 })
+                Ok(self.merged_controls(MouseRead::Text) | if self.text_key { 0x10000 } else { 0 })
             }
             PlatformRequest::ReadKeyState { key } => {
                 Ok(self.async_keys.query(*key, self.controls.focused))
             }
             PlatformRequest::ReadControls => {
-                let merged = self.merged_controls();
+                let merged = self.merged_controls(MouseRead::Controls);
                 // Native 03e9 queries again outside the focus/configuration gate.
                 Ok(merged | self.joystick.query().map_or(0, JoystickState::mask))
             }
-            PlatformRequest::ReadMergedControls => Ok(self.merged_controls()),
+            PlatformRequest::ReadMergedControls => Ok(self.merged_controls(MouseRead::Merged)),
             PlatformRequest::ReadScanKey { scan } => Ok(
                 if self.controls.focused && self.controls.keys.get(*scan as usize) == Some(&true) {
                     0x80
@@ -305,9 +307,10 @@ impl Host for NativeHost {
                     0
                 },
             ),
-            PlatformRequest::ReadMouseButtons => {
-                Ok(u32::from(self.mapping.map_buttons(self.mouse)))
-            }
+            PlatformRequest::ReadMouseButtons => Ok(u32::from(
+                self.mapping
+                    .map_buttons(self.mouse.query(MouseRead::Buttons)),
+            )),
             PlatformRequest::GetAudioStreamStatus { handle } => {
                 if *handle == 0 {
                     return Ok(0);
@@ -444,7 +447,7 @@ impl App<'_> {
             window,
             started: Instant::now(),
             async_keys: AsyncKeys::default(),
-            mouse: 0,
+            mouse: BufferedMouse::default(),
             mapping: Default::default(),
             cursor: [0; 2],
             transform: presentation.transform()?,
@@ -538,7 +541,7 @@ impl ApplicationHandler for App<'_> {
                     }
                     host.controls.keys.fill(false);
                     host.async_keys.clear();
-                    host.mouse = 0;
+                    host.mouse = BufferedMouse::default();
                 }
             }
             WindowEvent::PointerMoved {
@@ -618,11 +621,7 @@ impl ApplicationHandler for App<'_> {
                     _ => None,
                 } {
                     let pressed = state == ElementState::Pressed;
-                    if pressed {
-                        host.mouse |= bit;
-                    } else {
-                        host.mouse &= !bit;
-                    }
+                    host.mouse.set(bit, pressed);
                     host.key(vk, pressed);
                     let message = match button {
                         MouseButton::Left => 0x201,
@@ -718,7 +717,10 @@ impl ApplicationHandler for App<'_> {
         }
         let now = Instant::now();
         let elapsed = host.started.elapsed().as_millis() as u32;
-        let delay = self.session.next_wake_delay_ms(elapsed).unwrap_or(0).max(1);
+        let delay = self.session.next_wake_delay_ms(elapsed).unwrap_or(0);
+        // Input wakes immediately. Otherwise, poll busy scripts every 8 ms.
+        // Preserve explicit script deadlines.
+        let delay = if delay == 0 { 8 } else { delay };
         let mut wake = now + Duration::from_millis(u64::from(delay));
         if let Some(limit) = self.options.run_for {
             wake = wake.min(host.started + limit);

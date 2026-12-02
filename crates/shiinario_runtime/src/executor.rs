@@ -17,12 +17,13 @@ type Callback = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct Signal {
     notified: AtomicBool,
+    driving: AtomicBool,
     callback: Mutex<Option<Callback>>,
 }
 impl Signal {
     fn notify(&self) {
         let was_notified = self.notified.swap(true, Ordering::AcqRel);
-        if !was_notified {
+        if !was_notified && !self.driving.load(Ordering::Acquire) {
             self.notify_host();
         }
     }
@@ -48,6 +49,15 @@ impl Wake for Signal {
 
 type Tick = Pin<Box<dyn Future<Output = ()>>>;
 
+/// The active host checks readiness when its current slice ends. Internal
+/// coroutine hand-offs must not enqueue another native event for every opcode.
+pub(crate) struct HostDrive(Arc<Signal>);
+impl Drop for HostDrive {
+    fn drop(&mut self) {
+        self.0.driving.store(false, Ordering::Release);
+    }
+}
+
 fn next_tick(executor: Rc<LocalExecutor<'static>>) -> Tick {
     Box::pin(async move { executor.tick().await })
 }
@@ -71,6 +81,11 @@ impl Default for LocalRuntime {
     }
 }
 impl LocalRuntime {
+    pub(crate) fn drive(&self) -> HostDrive {
+        self.signal.driving.store(true, Ordering::Release);
+        HostDrive(self.signal.clone())
+    }
+
     /// Schedule a future that can retain non-Send state on the host thread.
     /// Retain the task handle to permit cancellation when its owner stops.
     pub fn spawn<F: Future + 'static>(&self, future: F) -> Task<F::Output> {
