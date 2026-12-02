@@ -148,6 +148,7 @@ struct DisplayDamage(Vec<[i32; 4]>);
 
 #[derive(Default)]
 pub struct Resources {
+    media: crate::media::Media,
     gdi: gdi::Gdi,
     text_renderer: crate::text_render::TextRenderer,
     surfaces: BTreeMap<u32, DrawingSurface>,
@@ -236,7 +237,22 @@ impl Resources {
         ]);
         Ok(resources)
     }
+    pub(crate) fn find_media(&mut self, project: &Project, name: &str) -> Result<Vec<u8>> {
+        self.media.find(&project.root, name)
+    }
+
+    pub(crate) fn select_media(&mut self, root: &str) -> Result<()> {
+        self.media.select(root)
+    }
+
     pub fn asset_sizes(&self, project: &Project, name: &str) -> Result<[u32; 2]> {
+        if let Some(path) = self.media.resolve(name)? {
+            let size = shiinario_assets::fs::metadata(path)?.len();
+            return Ok([
+                u32::try_from(size).context("media file exceeds 32-bit size")?,
+                0,
+            ]);
+        }
         if let Some(bytes) = self
             .transient_files
             .get(&shiinario_assets::project::normalize(name)?)
@@ -253,6 +269,9 @@ impl Resources {
         }
     }
     pub fn read_asset(&self, project: &Project, name: &str) -> Result<Vec<u8>> {
+        if self.media.resolve(name)?.is_some() {
+            return self.read_file_contents(project, name);
+        }
         // SCN asset reads also load saves. Match asset_sizes: simulated writes
         // override disk files, which take precedence over registered archives.
         if let Some(bytes) = self
@@ -271,6 +290,18 @@ impl Resources {
         project.read_with_archives(name, &self.archives)
     }
     pub fn read_file_contents(&self, project: &Project, name: &str) -> Result<Vec<u8>> {
+        if let Some(path) = self.media.resolve(name)? {
+            use std::io::Read;
+            let file = shiinario_assets::fs::File::open(path)?;
+            ensure!(
+                file.metadata()?.len() <= LIMIT as u64,
+                "media file exceeds memory cap"
+            );
+            let mut bytes = Vec::new();
+            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= LIMIT, "media file exceeds memory cap");
+            return Ok(bytes);
+        }
         ensure!(
             !self
                 .deleted_files
@@ -291,7 +322,12 @@ impl Resources {
             "unsupported file access {access:#x}"
         );
         ensure!(self.files.len() < 256, "too many open files");
-        let key = shiinario_assets::project::normalize(name)?;
+        let key = if self.media.resolve(name)?.is_some() {
+            ensure!(access == 0x80000000, "media files are read-only");
+            name.to_owned()
+        } else {
+            shiinario_assets::project::normalize(name)?
+        };
         let bytes = self.read_file_contents(project, name)?;
         let total: usize = self.files.values().map(|file| file.bytes.len()).sum();
         ensure!(
@@ -388,6 +424,9 @@ impl Resources {
         Ok(bytes.len() as u32)
     }
     pub fn file_exists(&self, project: &Project, name: &str) -> Result<bool> {
+        if let Some(exists) = self.media.exists(name)? {
+            return Ok(exists);
+        }
         if self
             .deleted_files
             .contains(&shiinario_assets::project::normalize(name)?)

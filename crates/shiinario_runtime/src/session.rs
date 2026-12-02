@@ -917,16 +917,17 @@ impl Session {
                 return Ok(true);
             }
             if let PlatformRequest::FindMedia { name } = &request {
-                let bytes = if project.loose_path_exists(name)? {
-                    b".\\".as_slice()
-                } else {
-                    &[]
-                };
-                vm.respond_bytes(bytes)?;
+                let bytes = resources.find_media(project, name)?;
+                vm.respond_bytes(&bytes)?;
                 emit(&Event::PlatformBytesReply {
-                    bytes: bytes.to_vec(),
-                    simulated: host.simulated(),
+                    bytes,
+                    simulated: false,
                 })?;
+                return Ok(true);
+            }
+            if let PlatformRequest::SetMediaRoot { root } = &request {
+                resources.select_media(root)?;
+                vm.respond(1)?;
                 return Ok(true);
             }
             if matches!(

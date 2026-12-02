@@ -583,6 +583,9 @@ pub enum PlatformRequest {
     FindMedia {
         name: String,
     },
+    SetMediaRoot {
+        root: String,
+    },
     MouseButtons,
     SystemMetric {
         index: i32,
@@ -4206,12 +4209,8 @@ impl BinaryVm {
                 request = Some(PlatformRequest::FindMedia { name });
             },
             0x0a31 => scan::Layout::Operands(1) => {
-                // The portable host uses the supplied game directory as media.
                 let root = self.string(self.read(&mut cursor)?)?;
-                ensure!(
-                    matches!(root.as_str(), ".\\" | "./" | ""),
-                    "unsupported media root {root:?}"
-                );
+                request = Some(PlatformRequest::SetMediaRoot { root });
             },
             0x0303 | 0x0309 => scan::Layout::Operands(if opcode < 0x0308 { 2 } else { 3 }) => {
                 let base = self.read(&mut cursor)?;
