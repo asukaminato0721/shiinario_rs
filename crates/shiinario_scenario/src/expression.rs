@@ -6,16 +6,35 @@ pub enum Variable<'a> {
     Bank { bank: u8, index: u16 },
 }
 
+#[cfg(test)]
 pub fn evaluate(bytes: &[u8], variable: impl Fn(Variable<'_>) -> Result<u32>) -> Result<u32> {
-    Ok(evaluate_real(bytes, variable)? as i64 as u32)
+    evaluate_with_random(bytes, variable, |_| 0)
 }
 
+pub fn evaluate_with_random(
+    bytes: &[u8],
+    variable: impl Fn(Variable<'_>) -> Result<u32>,
+    random: impl Fn(u32) -> u32,
+) -> Result<u32> {
+    Ok(evaluate_real_with_random(bytes, variable, random)? as i64 as u32)
+}
+
+#[cfg(test)]
 pub fn evaluate_real(bytes: &[u8], variable: impl Fn(Variable<'_>) -> Result<u32>) -> Result<f64> {
+    evaluate_real_with_random(bytes, variable, |_| 0)
+}
+
+pub fn evaluate_real_with_random(
+    bytes: &[u8],
+    variable: impl Fn(Variable<'_>) -> Result<u32>,
+    random: impl Fn(u32) -> u32,
+) -> Result<f64> {
     ensure!(bytes.len() <= 4096, "expression exceeds 4096 bytes");
     let mut parser = Parser {
         bytes,
         at: 0,
         variable,
+        random,
     };
     let value = parser.sum(0)?;
     parser.spaces();
@@ -26,12 +45,13 @@ pub fn evaluate_real(bytes: &[u8], variable: impl Fn(Variable<'_>) -> Result<u32
     );
     Ok(value)
 }
-struct Parser<'a, F> {
+struct Parser<'a, F, R> {
     bytes: &'a [u8],
     at: usize,
     variable: F,
+    random: R,
 }
-impl<F: Fn(Variable<'_>) -> Result<u32>> Parser<'_, F> {
+impl<F: Fn(Variable<'_>) -> Result<u32>, R: Fn(u32) -> u32> Parser<'_, F, R> {
     fn spaces(&mut self) {
         while self
             .bytes
@@ -153,7 +173,16 @@ impl<F: Fn(Variable<'_>) -> Result<u32>> Parser<'_, F> {
                 ensure!(
                     matches!(
                         name,
-                        b"abs" | b"sqrt" | b"pow" | b"sin" | b"cos" | b"tan" | b"atan" | b"RGB" | b"rgb"
+                        b"abs"
+                            | b"sqrt"
+                            | b"pow"
+                            | b"sin"
+                            | b"cos"
+                            | b"tan"
+                            | b"atan"
+                            | b"rnd"
+                            | b"RGB"
+                            | b"rgb"
                     ),
                     "unsupported expression function"
                 );
@@ -195,6 +224,7 @@ impl<F: Fn(Variable<'_>) -> Result<u32>> Parser<'_, F> {
                         f64::from(red | (green << 8) | (blue << 16))
                     }
                     b"sqrt" => first.sqrt(),
+                    b"rnd" => f64::from((self.random)(first as i64 as u32)),
                     // Native 401d73/401dc6/401e19/401e45 use x87 radians.
                     b"sin" => first.sin(),
                     b"cos" => first.cos(),
@@ -319,6 +349,20 @@ impl<F: Fn(Variable<'_>) -> Result<u32>> Parser<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rnd_delegates_bound_and_returns_generator_value() {
+        let value = evaluate_with_random(
+            b"(rnd(3)-1)*10",
+            |_| bail!("unexpected variable"),
+            |bound| {
+                assert_eq!(bound, 3);
+                2
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 10);
+    }
+
     #[test]
     fn rgb_packs_three_channel_bytes_in_colorref_order() {
         let value = evaluate(b"RGB(_Z034,_Z033,_Z032)", |var| match var {

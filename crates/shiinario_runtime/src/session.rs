@@ -1039,6 +1039,25 @@ impl Session {
                 ];
                 resources.invalidate_display(rect);
             }
+            if let PlatformRequest::StretchSurface(stretch) = &request
+                && stretch.destination.id == 0
+            {
+                let rect = [
+                    stretch.destination.x,
+                    stretch.destination.y,
+                    stretch
+                        .destination
+                        .x
+                        .checked_add(stretch.destination_size[0])
+                        .context("screen stretch rectangle overflow")?,
+                    stretch
+                        .destination
+                        .y
+                        .checked_add(stretch.destination_size[1])
+                        .context("screen stretch rectangle overflow")?,
+                ];
+                resources.invalidate_display(rect);
+            }
             // Bulk drawing modifies the working DIB until a queued paint runs.
             // Text also submits its own glyph rectangles at TextTick, matching
             // the native text renderer without exposing the rest of the DIB.

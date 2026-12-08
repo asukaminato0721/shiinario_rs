@@ -1339,7 +1339,9 @@ impl Resources {
 
     fn stretch_surface(&mut self, stretch: &SurfaceStretch) -> Result<()> {
         ensure!(
-            stretch.mode == 0xcc0020 || stretch.mode & 0x80000000 != 0,
+            stretch.mode == 0xcc0020
+                || stretch.mode == 0x0100_0000
+                || stretch.mode & 0x80000000 != 0,
             "unsupported stretch raster operation {:#x}",
             stretch.mode
         );
