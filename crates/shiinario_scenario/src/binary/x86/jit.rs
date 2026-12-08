@@ -1,5 +1,5 @@
 //! W^X executable code buffer, JIT execution context, and FFI slow-path helpers.
-use super::ir::{ColdOp, IntWidth, RegSlot, ShiftOp};
+use super::ir::{ColdOp, CompiledBlock, IntWidth, MicroOp, RegSlot, ShiftOp};
 use super::memory::{JitTlbEntry, Memory, Width};
 use super::{AF, CF, CpuState, FlagState, OF, STEP_LIMIT, zsp_bits};
 use dynasmrt::{AssemblyOffset, ExecutableBuffer};
@@ -54,10 +54,91 @@ impl ExecBuffer {
 
     #[inline(always)]
     pub fn entry(&self) -> JitEntryFn {
+        // Ensure AArch64 instruction pipeline sees finalized code (no-op on x86_64).
+        dynasmrt::cache_control::prepare_for_execution(&self.buf);
         // SAFETY: `self.entry` points to the compiled `extern "C"` prologue inside
         // `self.buf`, which `dynasmrt::ExecutableBuffer` keeps mapped RX for `&self`.
         unsafe { std::mem::transmute::<*const u8, JitEntryFn>(self.buf.ptr(self.entry)) }
     }
+}
+
+/// Conservative check: could `block` read incoming arithmetic EFLAGS before overwriting all 6?
+pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
+    let mut overwritten_all = false;
+    let mut reads_before_overwrite = false;
+    for &op in block.ops.iter() {
+        if !overwritten_all && !reads_before_overwrite {
+            match op {
+                MicroOp::AddR32R32 { flags: true, .. }
+                | MicroOp::AddR32Imm { flags: true, .. }
+                | MicroOp::AddR32Mem32 { flags: true, .. }
+                | MicroOp::AddMem32R32 { flags: true, .. }
+                | MicroOp::SubR32R32 { flags: true, .. }
+                | MicroOp::SubR32Imm { flags: true, .. }
+                | MicroOp::SubR32Mem32 { flags: true, .. }
+                | MicroOp::SubMem32R32 { flags: true, .. }
+                | MicroOp::CmpR32R32 { .. }
+                | MicroOp::CmpR32Imm { .. }
+                | MicroOp::CmpR32Mem32 { .. }
+                | MicroOp::AndR32R32 { flags: true, .. }
+                | MicroOp::AndR32Imm { flags: true, .. }
+                | MicroOp::OrR32R32 { flags: true, .. }
+                | MicroOp::OrR32Imm { flags: true, .. }
+                | MicroOp::XorR32R32 { flags: true, .. }
+                | MicroOp::XorR32Imm { flags: true, .. }
+                | MicroOp::TestR32R32 { .. }
+                | MicroOp::TestR32Imm { .. } => {
+                    overwritten_all = true;
+                }
+                MicroOp::IncR32 { flags: true, .. }
+                | MicroOp::DecR32 { flags: true, .. }
+                | MicroOp::IncMem32 { flags: true, .. }
+                | MicroOp::DecMem32 { flags: true, .. }
+                | MicroOp::ShlR32Imm { flags: true, .. }
+                | MicroOp::ShrR32Imm { flags: true, .. }
+                | MicroOp::SarR32Imm { flags: true, .. } => {
+                    reads_before_overwrite = true;
+                }
+                MicroOp::Cold(idx) => match block.cold[idx as usize] {
+                    ColdOp::Alu {
+                        op: super::ir::AluOp::Adc | super::ir::AluOp::Sbb,
+                        ..
+                    }
+                    | ColdOp::Pushfd
+                    | ColdOp::Cmc
+                    | ColdOp::IncDec { flags: true, .. }
+                    | ColdOp::Shift { .. }
+                    | ColdOp::Mul { .. }
+                    | ColdOp::Trap(_) => {
+                        reads_before_overwrite = true;
+                    }
+                    ColdOp::Alu { flags: true, .. }
+                    | ColdOp::Alu {
+                        op: super::ir::AluOp::Cmp,
+                        ..
+                    }
+                    | ColdOp::Logic { flags: true, .. }
+                    | ColdOp::Logic {
+                        op: super::ir::LogicOp::Test,
+                        ..
+                    }
+                    | ColdOp::Neg { flags: true, .. }
+                    | ColdOp::Popfd => {
+                        overwritten_all = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    if reads_before_overwrite {
+        return true;
+    }
+    if overwritten_all {
+        return false;
+    }
+    true
 }
 
 /// Compiled native code for a connected multi-block region.

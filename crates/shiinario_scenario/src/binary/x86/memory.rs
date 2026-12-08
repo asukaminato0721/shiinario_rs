@@ -118,6 +118,7 @@ impl Segment<'_> {
     fn fast_writable(&self) -> bool {
         self.storage.is_owned() && !self.executable
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     fn jit_writable(&self) -> bool {
         self.fast_writable()
@@ -133,7 +134,7 @@ impl Segment<'_> {
 /// Invariant: whenever `page != u32::MAX`, `host_ptr` points to a live buffer
 /// of `seg_len` bytes at guest `seg_base`. `writable == 1` only when storage is
 /// `Owned`, `!executable`, and dirty tracking is already covered (`Stack` or full-dirty `Vm`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct JitTlbEntry {
@@ -144,7 +145,7 @@ pub(super) struct JitTlbEntry {
     pub host_ptr: *mut u8,
     pub _pad: usize,
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl JitTlbEntry {
     const EMPTY: Self = Self {
         page: INVALID_PAGE,
@@ -155,7 +156,7 @@ impl JitTlbEntry {
         _pad: 0,
     };
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = assert!(std::mem::size_of::<JitTlbEntry>() == 32);
 
 /// Direct-mapped software TLB entry for non-flag segments.
@@ -192,7 +193,7 @@ pub(super) struct Memory<'a> {
     vm: &'a BinaryVm,
     segments: Vec<Segment<'a>>,
     tlb: [TlbEntry; TLB_SIZE],
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     jit_tlb: [JitTlbEntry; TLB_SIZE],
     mapped: usize,
     pub code_revision: u64,
@@ -224,14 +225,14 @@ impl<'a> Memory<'a> {
                 },
             ],
             tlb: [TlbEntry::EMPTY; TLB_SIZE],
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             jit_tlb: [JitTlbEntry::EMPTY; TLB_SIZE],
             mapped: STACK_SIZE + CELLS * 4,
             code_revision: 0,
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub fn jit_tlb_ptr(&mut self) -> *mut JitTlbEntry {
         self.jit_tlb.as_mut_ptr()
@@ -250,7 +251,7 @@ impl<'a> Memory<'a> {
             seg_len,
             fast_writable: segment.fast_writable(),
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             self.jit_tlb[idx] = JitTlbEntry {
                 page,
@@ -264,13 +265,13 @@ impl<'a> Memory<'a> {
     }
 
     fn invalidate_tlb_for(&mut self, segment_id: SegmentId) {
-        for (idx, entry) in self.tlb.iter_mut().enumerate() {
+        for (_idx, entry) in self.tlb.iter_mut().enumerate() {
             if entry.page != INVALID_PAGE && entry.segment == segment_id {
                 entry.fast_writable = false;
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 {
                     // Clear JIT entry so stale host_ptr or writable bit can never be used.
-                    self.jit_tlb[idx] = JitTlbEntry::EMPTY;
+                    self.jit_tlb[_idx] = JitTlbEntry::EMPTY;
                 }
             }
         }
@@ -544,7 +545,7 @@ impl<'a> Memory<'a> {
 
     /// Slow-path write invoked from JIT code: promotes non-executable `Vm` segments
     /// to full-dirty owned buffers so all subsequent writes hit the fast JIT TLB.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn write_for_jit(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
         let len = width.bytes();
         if let Some(offset) = self.flag_offset(address, len)? {
