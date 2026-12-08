@@ -82,6 +82,56 @@ pub fn relocate(data: &mut [u8], base: u32, absolute: bool) -> Result<()> {
     data.copy_from_slice(&result);
     Ok(())
 }
+/// Unpack incremental (`flags & 0x80000000`) S25 literal runs in place and
+/// clear the incremental flag on each unpacked frame header.
+/// Validate the complete result before changing the supplied memory.
+pub fn unpack_incremental(data: &mut [u8]) -> Result<()> {
+    ensure!(data.starts_with(b"S25\0"), "memory image is not S25");
+    let all = frames(data)?;
+    if !all.iter().any(|frame| frame.incremental) {
+        return Ok(());
+    }
+    let mut visited_headers = std::collections::HashSet::new();
+    let mut row_jobs: std::collections::BTreeMap<usize, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for frame in &all {
+        if frame.incremental && visited_headers.insert(frame.offset) {
+            let width = frame.width as usize;
+            for y in 0..frame.height as usize {
+                let pos = word(data, frame.offset + 20 + y * 4)? as usize;
+                if pos != 0 {
+                    let entry = row_jobs.entry(pos).or_insert((0, width));
+                    entry.0 += 1;
+                    entry.1 = entry.1.max(width);
+                }
+            }
+        }
+    }
+    let mut result = data.to_vec();
+    let mut total_work = 0usize;
+    for (pos, (repeats, width)) in row_jobs {
+        let len = u16::from_le_bytes(bytes(&result, pos, 2)?.try_into()?) as usize;
+        let skip = pos & 1;
+        ensure!(len >= skip, "S25 invalid row length");
+        let row_start = pos
+            .checked_add(2 + skip)
+            .context("S25 row offset overflow")?;
+        let row_len = len - skip;
+        bytes(&result, row_start, row_len)?;
+        unpack_row_in_place(
+            &mut result[row_start..row_start + row_len],
+            width,
+            repeats,
+            &mut total_work,
+        )?;
+    }
+    for offset in visited_headers {
+        let cleared = word(&result, offset + 16)? & !0x80000000;
+        result[offset + 16..offset + 20].copy_from_slice(&cleared.to_le_bytes());
+    }
+    data.copy_from_slice(&result);
+    Ok(())
+}
 pub fn frames(data: &[u8]) -> Result<Vec<FrameInfo>> {
     if !data.starts_with(b"S25\0") {
         return Ok(vec![legacy::info(data)?]);
@@ -217,58 +267,107 @@ pub fn hit_test(data: &[u8], index: usize, x: u32, y: u32) -> Result<bool> {
         p += usize::try_from(size)?;
     }
 }
-fn decode_row(row: &mut [u8], out: &mut [u8], repeat: usize, methods: &mut [u8]) -> Result<()> {
+struct RunHeader {
+    method: u16,
+    count: usize,
+    stride: usize,
+    literal: bool,
+    data_offset: usize,
+    data_len: usize,
+}
+fn parse_run(row: &[u8], pos: usize, remaining: usize) -> Result<RunHeader> {
+    let mut p = pos + (pos & 1);
+    let control = u16::from_le_bytes(bytes(row, p, 2)?.try_into()?);
+    p += 2;
+    let method = control >> 13;
+    p += ((control >> 11) & 3) as usize;
+    let mut count = (control & 0x7ff) as usize;
+    if count == 0 {
+        count = word(row, p)? as usize;
+        p += 4;
+    }
+    ensure!(count > 0, "S25 zero-length run");
+    count = count.min(remaining);
+    let stride = match method {
+        2 | 3 => 3,
+        4 | 5 => 4,
+        0 | 1 | 6 | 7 => 0,
+        _ => unreachable!(),
+    };
+    let literal = method == 2 || method == 4;
+    let data_len = if literal { count * stride } else { stride };
+    bytes(row, p, data_len)?;
+    Ok(RunHeader {
+        method,
+        count,
+        stride,
+        literal,
+        data_offset: p,
+        data_len,
+    })
+}
+fn unpack_row_in_place(
+    row: &mut [u8],
+    width: usize,
+    repeat: usize,
+    total_work: &mut usize,
+) -> Result<()> {
     let (mut p, mut x) = (0usize, 0usize);
-    while x < out.len() / 4 {
-        p += p & 1;
-        let control = u16::from_le_bytes(bytes(row, p, 2)?.try_into()?);
-        p += 2;
-        let method = control >> 13;
-        p += ((control >> 11) & 3) as usize;
-        let mut count = (control & 0x7ff) as usize;
-        if count == 0 {
-            count = word(row, p)? as usize;
-            p += 4;
-        }
-        ensure!(count > 0, "S25 zero-length run");
-        count = count.min(out.len() / 4 - x);
-        methods[x..x + count].fill(method as u8);
-        let stride = match method {
-            2 | 3 => 3,
-            4 | 5 => 4,
-            0 | 1 | 6 | 7 => 0,
-            _ => unreachable!(),
-        };
-        let literal = method == 2 || method == 4;
-        let n = if literal { count * stride } else { stride };
-        bytes(row, p, n)?;
-        if literal && repeat > 0 {
-            // A row can be referenced many times; cap work on malformed inputs.
+    while x < width {
+        let run = parse_run(row, p, width - x)?;
+        if run.literal && repeat > 0 {
+            let work = repeat.saturating_mul(run.data_len);
+            *total_work = total_work.saturating_add(work);
             ensure!(
-                repeat <= 65536 && repeat.saturating_mul(n) <= 64 * 1024 * 1024,
+                repeat <= 65536 && work <= 64 * 1024 * 1024 && *total_work <= 256 * 1024 * 1024,
                 "S25 incremental work limit exceeded"
             );
             for _ in 0..repeat {
-                for i in stride..n {
-                    row[p + i] = row[p + i].wrapping_add(row[p + i - stride]);
+                for i in run.stride..run.data_len {
+                    row[run.data_offset + i] = row[run.data_offset + i]
+                        .wrapping_add(row[run.data_offset + i - run.stride]);
                 }
             }
         }
-        if stride > 0 {
-            for i in 0..count {
-                let src = p + if literal { i * stride } else { 0 };
+        p = run.data_offset + run.data_len;
+        x += run.count;
+    }
+    Ok(())
+}
+fn decode_row(row: &mut [u8], out: &mut [u8], repeat: usize, methods: &mut [u8]) -> Result<()> {
+    let (mut p, mut x) = (0usize, 0usize);
+    let width = out.len() / 4;
+    while x < width {
+        let run = parse_run(row, p, width - x)?;
+        methods[x..x + run.count].fill(run.method as u8);
+        if run.literal && repeat > 0 {
+            // A row can be referenced many times; cap work on malformed inputs.
+            ensure!(
+                repeat <= 65536 && repeat.saturating_mul(run.data_len) <= 64 * 1024 * 1024,
+                "S25 incremental work limit exceeded"
+            );
+            for _ in 0..repeat {
+                for i in run.stride..run.data_len {
+                    row[run.data_offset + i] = row[run.data_offset + i]
+                        .wrapping_add(row[run.data_offset + i - run.stride]);
+                }
+            }
+        }
+        if run.stride > 0 {
+            for i in 0..run.count {
+                let src = run.data_offset + if run.literal { i * run.stride } else { 0 };
                 let dst = (x + i) * 4;
-                let bgr = src + if stride == 4 { 1 } else { 0 };
+                let bgr = src + if run.stride == 4 { 1 } else { 0 };
                 out[dst..dst + 4].copy_from_slice(&[
                     row[bgr + 2],
                     row[bgr + 1],
                     row[bgr],
-                    if stride == 4 { row[src] } else { 255 },
+                    if run.stride == 4 { row[src] } else { 255 },
                 ]);
             }
         }
-        p += n;
-        x += count;
+        p = run.data_offset + run.data_len;
+        x += run.count;
     }
     Ok(())
 }
@@ -404,6 +503,50 @@ mod tests {
         let mut out = [0; 8];
         decode_row(&mut row, &mut out, 1, &mut [0; 2]).unwrap();
         assert_eq!(out, [3, 2, 1, 255, 9, 7, 5, 255]);
+    }
+    #[test]
+    fn unpack_incremental_preserves_pixels_clears_flag_and_is_idempotent() {
+        // Two frames: frame 0 and frame 1 share a literal BGR24 row (2 pixels).
+        let mut data = b"S25\0".to_vec();
+        // count=2, frame0 @ 16, frame1 @ 40
+        for word in [
+            2u32, 16, 40, // header + frame table
+            2, 1, 0, 0, 0x8000_0000, 64, // frame 0: 2x1 incremental, row @ 64
+            2, 1, 0, 0, 0x8000_0000, 64, // frame 1: 2x1 incremental, shared row @ 64
+        ] {
+            data.extend(word.to_le_bytes());
+        }
+        // row @ 64: len=8, control=0x4002 (method 2, count 2), delta pixels [1,2,3], [4,5,6]
+        data.extend([8, 0, 2, 0x40, 1, 2, 3, 4, 5, 6]);
+        let before0 = decode(&data, 0).unwrap().rgba;
+        let before1 = decode(&data, 1).unwrap().rgba;
+        unpack_incremental(&mut data).unwrap();
+        assert_eq!(word(&data, 16 + 16).unwrap() & 0x8000_0000, 0);
+        assert_eq!(word(&data, 40 + 16).unwrap() & 0x8000_0000, 0);
+        assert_eq!(decode(&data, 0).unwrap().rgba, before0);
+        assert_eq!(decode(&data, 1).unwrap().rgba, before1);
+        let once = data.clone();
+        unpack_incremental(&mut data).unwrap();
+        assert_eq!(data, once);
+
+        // Overwriting the literal BGR24 bytes directly now decodes verbatim (no prefix sum).
+        data[68..74].copy_from_slice(&[10, 20, 30, 40, 50, 60]);
+        assert_eq!(
+            decode(&data, 0).unwrap().rgba,
+            [30, 20, 10, 255, 60, 50, 40, 255]
+        );
+    }
+    #[test]
+    fn unpack_incremental_leaves_data_unchanged_on_error() {
+        let mut data = b"S25\0".to_vec();
+        for word in [1u32, 12, 2, 1, 0, 0, 0x8000_0000, 36] {
+            data.extend(word.to_le_bytes());
+        }
+        // Truncated literal run for 2 pixels.
+        data.extend([4, 0, 2, 0x40, 1, 2]);
+        let original = data.clone();
+        assert!(unpack_incremental(&mut data).is_err());
+        assert_eq!(data, original);
     }
     #[test]
     fn malformed_rows() {
