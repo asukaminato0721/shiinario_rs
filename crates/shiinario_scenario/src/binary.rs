@@ -854,7 +854,7 @@ pub struct BinaryVm {
     // The seed query retains the last explicit seed, independently of rand's
     // evolving CRT state. Script tasks share one generator.
     random_seed: u32,
-    random_state: u32,
+    random_state: std::cell::Cell<u32>,
     media_flags: u32,
     viewport: [u32; 2],
     pending: Option<(Event, Option<Destination>)>,
@@ -1001,7 +1001,7 @@ impl BinaryVm {
             input_latches: [0; 2],
             save_encoding: 1,
             random_seed: 0,
-            random_state: 1,
+            random_state: std::cell::Cell::new(1),
             media_flags: 0,
             viewport: [800, 600],
             pending: None,
@@ -2249,9 +2249,11 @@ impl BinaryVm {
                     .position(|&b| b == 0)
                     .context("unterminated inline expression")?;
                 let bytes = &cursor.data[cursor.pc..cursor.pc + length];
-                let value = crate::expression::evaluate(bytes, |variable| {
-                    self.expression_variable(variable)
-                })?;
+                let value = crate::expression::evaluate_with_random(
+                    bytes,
+                    |variable| self.expression_variable(variable),
+                    |bound| self.next_random(bound),
+                )?;
                 cursor.pc += length + 1;
                 return Ok(value);
             }
@@ -2323,6 +2325,21 @@ impl BinaryVm {
             bytes.push(byte);
         }
         bail!("unterminated string within 64 KiB cap")
+    }
+    fn next_random(&self, bound: u32) -> u32 {
+        // v2.36 415a20 and v2.47 41cca0 use unsigned rand() % bound.
+        // A zero bound writes zero without advancing the generator.
+        if bound == 0 {
+            0
+        } else {
+            let next = self
+                .random_state
+                .get()
+                .wrapping_mul(214013)
+                .wrapping_add(2531011);
+            self.random_state.set(next);
+            ((next >> 16) & 0x7fff) % bound
+        }
     }
     fn expression_variable(&self, variable: crate::expression::Variable<'_>) -> Result<u32> {
         match variable {
@@ -2623,9 +2640,11 @@ impl BinaryVm {
             self.context_flags & 8 == 0,
             "asynchronous text requires scheduled_step"
         );
+        let saved_random_state = self.random_state.get();
         match self.execute() {
             Ok(event) => Ok(event),
             Err(error) => {
+                self.random_state.set(saved_random_state);
                 let opcode = self
                     .data
                     .get(self.pc..self.pc + 2)
@@ -3230,6 +3249,43 @@ impl BinaryVm {
                     },
                     raster_operation,
                 });
+            },
+            0x0516 => scan::Layout::Operands(12) => {
+                let raw_dst = self.read(&mut cursor)?;
+                ensure!(
+                    raw_dst < 256 || raw_dst == u32::MAX,
+                    "stretch destination surface {raw_dst:#x} out of bounds"
+                );
+                let destination = SurfacePoint {
+                    id: if raw_dst == u32::MAX { 0 } else { raw_dst },
+                    x: self.read(&mut cursor)? as i32,
+                    y: self.read(&mut cursor)? as i32,
+                };
+                let destination_size = [
+                    self.read(&mut cursor)? as i32,
+                    self.read(&mut cursor)? as i32,
+                ];
+                let src_id = self.read(&mut cursor)?;
+                ensure!(src_id < 256, "stretch source surface {src_id:#x} out of bounds");
+                let source = SurfacePoint {
+                    id: src_id,
+                    x: self.read(&mut cursor)? as i32,
+                    y: self.read(&mut cursor)? as i32,
+                };
+                let source_size = [
+                    self.read(&mut cursor)? as i32,
+                    self.read(&mut cursor)? as i32,
+                ];
+                let mode = self.read(&mut cursor)?;
+                let extra = self.read(&mut cursor)?;
+                ensure!(extra == 0, "unsupported stretch extra operand {extra:#x}");
+                request = Some(PlatformRequest::StretchSurface(SurfaceStretch {
+                    destination,
+                    destination_size,
+                    source,
+                    source_size,
+                    mode,
+                }));
             },
             0x051e => scan::Layout::Operands(11) => {
                 let destination = SurfacePoint {
@@ -4321,9 +4377,11 @@ impl BinaryVm {
             },
             0x03de => scan::Layout::RealExpression => {
                 let expression = self.string_bytes(self.read(&mut cursor)?)?;
-                let value = crate::expression::evaluate_real(&expression, |variable| {
-                    self.expression_variable(variable)
-                })?;
+                let value = crate::expression::evaluate_real_with_random(
+                    &expression,
+                    |variable| self.expression_variable(variable),
+                    |bound| self.next_random(bound),
+                )?;
                 let mode = cursor.byte()?;
                 let value = if mode == 0 {
                     value as i64 as u32
@@ -4997,15 +5055,7 @@ impl BinaryVm {
             0x03ac => scan::Layout::Operands(2) => {
                 let bound = self.read(&mut cursor)?;
                 let destination = self.destination(&mut cursor)?;
-                // v2.36 415a20 and v2.47 41cca0 use unsigned rand() % bound.
-                // A zero bound writes zero without advancing the generator.
-                let value = if bound == 0 {
-                    0
-                } else {
-                    self.random_state =
-                        self.random_state.wrapping_mul(214013).wrapping_add(2531011);
-                    ((self.random_state >> 16) & 0x7fff) % bound
-                };
+                let value = self.next_random(bound);
                 writes.push((destination, value));
             },
             0x03ad => scan::Layout::Operands(1) => {
@@ -5014,7 +5064,7 @@ impl BinaryVm {
             0x03ae => scan::Layout::Operands(1) => {
                 let seed = self.read(&mut cursor)?;
                 self.random_seed = seed;
-                self.random_state = seed;
+                self.random_state.set(seed);
             },
             0x03a0 => scan::Layout::Operands(3) => {
                 let divisor = self.read(&mut cursor)?;
