@@ -45,6 +45,117 @@ pub fn evaluate_real_with_random(
     );
     Ok(value)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprFn {
+    Abs,
+    Fabs,
+    Sqrt,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Exp,
+    Log,
+    Log10,
+    Log2,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Int,
+    Rnd,
+    Pow,
+    Atan2,
+    Min,
+    Max,
+    Fmod,
+    Hypot,
+    Rgb,
+    Clamp,
+    Rgba,
+    Argb,
+}
+impl ExprFn {
+    fn parse(name: &[u8]) -> Option<Self> {
+        if name.is_empty() || name.len() > 8 {
+            return None;
+        }
+        let mut lower = [0u8; 8];
+        for (dst, &src) in lower.iter_mut().zip(name) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match &lower[..name.len()] {
+            b"abs" => Some(Self::Abs),
+            b"fabs" => Some(Self::Fabs),
+            b"sqrt" => Some(Self::Sqrt),
+            b"sin" => Some(Self::Sin),
+            b"cos" => Some(Self::Cos),
+            b"tan" => Some(Self::Tan),
+            b"asin" => Some(Self::Asin),
+            b"acos" => Some(Self::Acos),
+            b"atan" => Some(Self::Atan),
+            b"sinh" => Some(Self::Sinh),
+            b"cosh" => Some(Self::Cosh),
+            b"tanh" => Some(Self::Tanh),
+            b"exp" => Some(Self::Exp),
+            b"log" => Some(Self::Log),
+            b"log10" => Some(Self::Log10),
+            b"log2" => Some(Self::Log2),
+            b"floor" => Some(Self::Floor),
+            b"ceil" => Some(Self::Ceil),
+            b"round" => Some(Self::Round),
+            b"trunc" => Some(Self::Trunc),
+            b"int" => Some(Self::Int),
+            b"rnd" => Some(Self::Rnd),
+            b"pow" => Some(Self::Pow),
+            b"atan2" => Some(Self::Atan2),
+            b"min" => Some(Self::Min),
+            b"max" => Some(Self::Max),
+            b"fmod" => Some(Self::Fmod),
+            b"hypot" => Some(Self::Hypot),
+            b"rgb" => Some(Self::Rgb),
+            b"clamp" => Some(Self::Clamp),
+            b"rgba" => Some(Self::Rgba),
+            b"argb" => Some(Self::Argb),
+            _ => None,
+        }
+    }
+    const fn arity(self) -> usize {
+        match self {
+            Self::Abs
+            | Self::Fabs
+            | Self::Sqrt
+            | Self::Sin
+            | Self::Cos
+            | Self::Tan
+            | Self::Asin
+            | Self::Acos
+            | Self::Atan
+            | Self::Sinh
+            | Self::Cosh
+            | Self::Tanh
+            | Self::Exp
+            | Self::Log
+            | Self::Log10
+            | Self::Log2
+            | Self::Floor
+            | Self::Ceil
+            | Self::Round
+            | Self::Trunc
+            | Self::Int
+            | Self::Rnd => 1,
+            Self::Pow | Self::Atan2 | Self::Min | Self::Max | Self::Fmod | Self::Hypot => 2,
+            Self::Rgb | Self::Clamp => 3,
+            Self::Rgba | Self::Argb => 4,
+        }
+    }
+}
+
 struct Parser<'a, F, R> {
     bytes: &'a [u8],
     at: usize,
@@ -165,79 +276,96 @@ impl<F: Fn(Variable<'_>) -> Result<u32>, R: Fn(u32) -> u32> Parser<'_, F, R> {
                 while self
                     .bytes
                     .get(self.at)
-                    .is_some_and(u8::is_ascii_alphabetic)
+                    .is_some_and(u8::is_ascii_alphanumeric)
                 {
                     self.at += 1;
                 }
                 let name = &self.bytes[start..self.at];
-                ensure!(
-                    matches!(
-                        name,
-                        b"abs"
-                            | b"sqrt"
-                            | b"pow"
-                            | b"sin"
-                            | b"cos"
-                            | b"tan"
-                            | b"atan"
-                            | b"rnd"
-                            | b"RGB"
-                            | b"rgb"
-                    ),
-                    "unsupported expression function"
-                );
+                let func = ExprFn::parse(name).context("unsupported expression function")?;
                 self.spaces();
                 ensure!(
                     self.bytes.get(self.at) == Some(&b'('),
                     "missing function opening parenthesis"
                 );
                 self.at += 1;
-                let first = self.sum(depth + 1)?;
-                self.spaces();
-                let result = match name {
-                    b"pow" => {
-                        ensure!(
-                            self.bytes.get(self.at) == Some(&b','),
-                            "pow requires two arguments"
-                        );
-                        self.at += 1;
-                        let second = self.sum(depth + 1)?;
-                        first.powf(second)
-                    }
-                    b"RGB" | b"rgb" => {
-                        ensure!(
-                            self.bytes.get(self.at) == Some(&b','),
-                            "RGB requires three arguments"
-                        );
-                        self.at += 1;
-                        let second = self.sum(depth + 1)?;
+                let arity = func.arity();
+                let mut args = [0.0f64; 4];
+                for index in 0..arity {
+                    if index > 0 {
                         self.spaces();
                         ensure!(
                             self.bytes.get(self.at) == Some(&b','),
-                            "RGB requires three arguments"
+                            "missing function argument separator"
                         );
                         self.at += 1;
-                        let third = self.sum(depth + 1)?;
-                        let red = (first as i64 as u32) & 0xff;
-                        let green = (second as i64 as u32) & 0xff;
-                        let blue = (third as i64 as u32) & 0xff;
-                        f64::from(red | (green << 8) | (blue << 16))
                     }
-                    b"sqrt" => first.sqrt(),
-                    b"rnd" => f64::from((self.random)(first as i64 as u32)),
-                    // Native 401d73/401dc6/401e19/401e45 use x87 radians.
-                    b"sin" => first.sin(),
-                    b"cos" => first.cos(),
-                    b"tan" => first.tan(),
-                    b"atan" => first.atan(),
-                    _ => f64::from((first as i64 as i32).wrapping_abs()),
-                };
+                    args[index] = self.sum(depth + 1)?;
+                }
                 self.spaces();
                 ensure!(
                     self.bytes.get(self.at) == Some(&b')'),
                     "missing function closing parenthesis"
                 );
                 self.at += 1;
+                let [a, b, c, d] = args;
+                let result = match func {
+                    ExprFn::Abs => f64::from((a as i64 as i32).wrapping_abs()),
+                    ExprFn::Fabs => a.abs(),
+                    ExprFn::Sqrt => a.sqrt(),
+                    // Native 401d73/401dc6/401e19/401e45 use x87 radians.
+                    ExprFn::Sin => a.sin(),
+                    ExprFn::Cos => a.cos(),
+                    ExprFn::Tan => a.tan(),
+                    ExprFn::Asin => a.asin(),
+                    ExprFn::Acos => a.acos(),
+                    ExprFn::Atan => a.atan(),
+                    ExprFn::Sinh => a.sinh(),
+                    ExprFn::Cosh => a.cosh(),
+                    ExprFn::Tanh => a.tanh(),
+                    ExprFn::Exp => a.exp(),
+                    ExprFn::Log => a.ln(),
+                    ExprFn::Log10 => a.log10(),
+                    ExprFn::Log2 => a.log2(),
+                    ExprFn::Floor => a.floor(),
+                    ExprFn::Ceil => a.ceil(),
+                    ExprFn::Round => a.round(),
+                    ExprFn::Trunc => a.trunc(),
+                    ExprFn::Int => f64::from(a as i64 as i32),
+                    ExprFn::Rnd => f64::from((self.random)(a as i64 as u32)),
+                    ExprFn::Pow => a.powf(b),
+                    ExprFn::Atan2 => a.atan2(b),
+                    ExprFn::Min => a.min(b),
+                    ExprFn::Max => a.max(b),
+                    ExprFn::Fmod => {
+                        ensure!(b != 0.0, "expression remainder by zero");
+                        a % b
+                    }
+                    ExprFn::Hypot => a.hypot(b),
+                    ExprFn::Rgb => {
+                        let red = (a as i64 as u32) & 0xff;
+                        let green = (b as i64 as u32) & 0xff;
+                        let blue = (c as i64 as u32) & 0xff;
+                        f64::from(red | (green << 8) | (blue << 16))
+                    }
+                    ExprFn::Clamp => {
+                        ensure!(b <= c, "invalid clamp bounds");
+                        a.clamp(b, c)
+                    }
+                    ExprFn::Rgba => {
+                        let red = (a as i64 as u32) & 0xff;
+                        let green = (b as i64 as u32) & 0xff;
+                        let blue = (c as i64 as u32) & 0xff;
+                        let alpha = (d as i64 as u32) & 0xff;
+                        f64::from(red | (green << 8) | (blue << 16) | (alpha << 24))
+                    }
+                    ExprFn::Argb => {
+                        let alpha = (a as i64 as u32) & 0xff;
+                        let red = (b as i64 as u32) & 0xff;
+                        let green = (c as i64 as u32) & 0xff;
+                        let blue = (d as i64 as u32) & 0xff;
+                        f64::from(blue | (green << 8) | (red << 16) | (alpha << 24))
+                    }
+                };
                 Self::checked(result)
             }
             b'-' => Self::checked(-self.atom(depth + 1)?),
@@ -374,6 +502,72 @@ mod tests {
         .unwrap();
         assert_eq!(value, 0x0056_3412);
         assert_eq!(evaluate(b"RGB(256, 257, 258)", |_| Ok(0)).unwrap(), 0x0002_0100);
+        assert_eq!(
+            evaluate(b"RGBA(1, 2, 3, 4)", |_| Ok(0)).unwrap(),
+            0x0403_0201
+        );
+        assert_eq!(
+            evaluate(b"ARGB(4, 1, 2, 3)", |_| Ok(0)).unwrap(),
+            0x0401_0203
+        );
+    }
+
+    #[test]
+    fn extended_math_functions_cover_mahost_and_standard_builtins() {
+        // Real MAHOST START.SCN expressions:
+        let diag = evaluate_real(b"sqrt(2*pow(max({sx}i,{sy}i),2))", |var| match var {
+            Variable::Named(b"sx") => Ok(400),
+            Variable::Named(b"sy") => Ok(300),
+            _ => bail!("unexpected variable"),
+        })
+        .unwrap();
+        assert!((diag - (2.0f64 * 400.0 * 400.0).sqrt()).abs() < 1e-12);
+
+        let angle = evaluate_real(b"atan2(-_Z002i,_Z003i)*180.0/{PI}f+180.0", |var| match var {
+            Variable::Bank { bank: 8, index: 2 } => Ok((-1i32) as u32),
+            Variable::Bank { bank: 8, index: 3 } => Ok(1),
+            Variable::Named(b"PI") => Ok(std::f32::consts::PI.to_bits()),
+            _ => bail!("unexpected variable"),
+        })
+        .unwrap();
+        assert!((angle - 225.0).abs() < 1e-4);
+
+        for (expr, expected) in [
+            ("min(3, -5)", -5.0),
+            ("MAX(3, -5)", 3.0),
+            ("fabs(-2.5)", 2.5),
+            ("asin(1)", std::f64::consts::FRAC_PI_2),
+            ("acos(0)", std::f64::consts::FRAC_PI_2),
+            ("sinh(0)", 0.0),
+            ("cosh(0)", 1.0),
+            ("tanh(0)", 0.0),
+            ("exp(0)", 1.0),
+            ("log(1)", 0.0),
+            ("log10(1000)", 3.0),
+            ("log2(8)", 3.0),
+            ("floor(2.9)", 2.0),
+            ("ceil(2.1)", 3.0),
+            ("round(2.6)", 3.0),
+            ("trunc(-2.9)", -2.0),
+            ("int(-2.9)", -2.0),
+            ("fmod(5.5, 2.0)", 1.5),
+            ("hypot(3, 4)", 5.0),
+            ("clamp(15, 0, 10)", 10.0),
+        ] {
+            let result = evaluate_real(expr.as_bytes(), |_| Ok(0)).unwrap();
+            assert!((result - expected).abs() < 1e-12, "{expr}: {result}");
+        }
+        for invalid in [
+            "max(1)",
+            "min(1,2,3)",
+            "atan2(1)",
+            "asin(2)",
+            "log(0)",
+            "fmod(1, 0)",
+            "clamp(5, 10, 0)",
+        ] {
+            assert!(evaluate_real(invalid.as_bytes(), |_| Ok(0)).is_err(), "{invalid}");
+        }
     }
 
     #[test]
