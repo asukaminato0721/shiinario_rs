@@ -311,10 +311,13 @@ pub(super) enum MicroOp {
     // 32-bit ALU with dead-flag elimination
     AddR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
     AddR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    AddR32Mem32 { dst: RegSlot, addr: MemAddr, flags: bool },
     SubR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
     SubR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    SubR32Mem32 { dst: RegSlot, addr: MemAddr, flags: bool },
     CmpR32R32 { lhs: RegSlot, rhs: RegSlot },
     CmpR32Imm { lhs: RegSlot, imm: u32 },
+    CmpR32Mem32 { lhs: RegSlot, addr: MemAddr },
     IncR32 { dst: RegSlot, flags: bool },
     DecR32 { dst: RegSlot, flags: bool },
     AndR32R32 { dst: RegSlot, src: RegSlot, flags: bool },

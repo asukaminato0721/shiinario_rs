@@ -704,6 +704,21 @@ impl CpuState {
                 }
                 Ok(())
             }
+            MicroOp::AddR32Mem32 { dst, addr, flags } => {
+                let b = memory.read_u32(addr.evaluate(&self.regs))?;
+                let a = self.regs[dst.index()];
+                let res = a.wrapping_add(b);
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Add {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
             MicroOp::SubR32R32 { dst, src, flags } => {
                 let a = self.regs[dst.index()];
                 let b = self.regs[src.index()];
@@ -733,6 +748,21 @@ impl CpuState {
                 }
                 Ok(())
             }
+            MicroOp::SubR32Mem32 { dst, addr, flags } => {
+                let b = memory.read_u32(addr.evaluate(&self.regs))?;
+                let a = self.regs[dst.index()];
+                let res = a.wrapping_sub(b);
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Sub {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
             MicroOp::CmpR32R32 { lhs, rhs } => {
                 let a = self.regs[lhs.index()];
                 let b = self.regs[rhs.index()];
@@ -750,6 +780,17 @@ impl CpuState {
                     a,
                     b: imm,
                     res: a.wrapping_sub(imm),
+                    width: IntWidth::Dword,
+                };
+                Ok(())
+            }
+            MicroOp::CmpR32Mem32 { lhs, addr } => {
+                let b = memory.read_u32(addr.evaluate(&self.regs))?;
+                let a = self.regs[lhs.index()];
+                self.flags = FlagState::Sub {
+                    a,
+                    b,
+                    res: a.wrapping_sub(b),
                     width: IntWidth::Dword,
                 };
                 Ok(())

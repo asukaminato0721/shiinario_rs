@@ -540,6 +540,14 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
             frames.fetch_add((data.len() / channels) as u64, Ordering::Relaxed);
         },
         move |failure| {
+            if matches!(
+                failure.kind(),
+                cpal::ErrorKind::Xrun
+                    | cpal::ErrorKind::DeviceChanged
+                    | cpal::ErrorKind::RealtimeDenied
+            ) {
+                return;
+            }
             if let Ok(mut error) = error.lock() {
                 *error = Some(failure.to_string());
             }
