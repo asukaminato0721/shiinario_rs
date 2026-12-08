@@ -2437,4 +2437,66 @@ mod tests {
         // sum_{k=1..=10} (2*k + 1) = 2*55 + 10 = 120
         assert_eq!(u32::from_le_bytes(jit_bytes[..4].try_into().unwrap()), 120);
     }
+
+    #[test]
+    fn jit_matches_interpreter_on_sib_ebp_esi_disp_mmx() {
+        // Exercises `movd mm2, [ebp + esi]` and `movd mm1, [ebp + esi + 4]`
+        // (R13 base + R14 index + disp in dynasm x64) plus MMX unpack/add/shift/pack.
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x9c, 0x60,                         // pushfd; pushad
+            0x8b, 0x6c, 0x24, 0x28,             // mov ebp, [esp+0x28]
+            0x8b, 0x5d, 0x10,                   // mov ebx, [ebp+0x10] ; args
+            0x8b, 0x3b,                         // mov edi, [ebx]      ; dst
+            0x8b, 0x73, 0x04,                   // mov esi, [ebx+4]    ; src
+            0x8b, 0x6b, 0x08,                   // mov ebp, [ebx+8]    ; pitch
+            0x8b, 0x4b, 0x0c,                   // mov ecx, [ebx+12]   ; count
+            0x0f, 0xef, 0xff,                   // pxor mm7, mm7
+            // loop_top:
+            0x0f, 0x6e, 0x06,                   // movd mm0, [esi]
+            0x0f, 0x6e, 0x4e, 0x04,             // movd mm1, [esi+4]
+            0x0f, 0x60, 0xc7,                   // punpcklbw mm0, mm7
+            0x0f, 0x60, 0xcf,                   // punpcklbw mm1, mm7
+            0x0f, 0x6e, 0x54, 0x35, 0x00,       // movd mm2, [ebp+esi+0]
+            0x0f, 0x60, 0xd7,                   // punpcklbw mm2, mm7
+            0x0f, 0xfd, 0xc1,                   // paddw mm0, mm1
+            0x0f, 0x6e, 0x4c, 0x35, 0x04,       // movd mm1, [ebp+esi+4]
+            0x0f, 0x60, 0xcf,                   // punpcklbw mm1, mm7
+            0x0f, 0xfd, 0xc2,                   // paddw mm0, mm2
+            0x0f, 0xfd, 0xc1,                   // paddw mm0, mm1
+            0x0f, 0x71, 0xd0, 0x02,             // psrlw mm0, 2
+            0x0f, 0x67, 0xc7,                   // packuswb mm0, mm7
+            0x0f, 0x7e, 0x07,                   // movd [edi], mm0
+            0x83, 0xc6, 0x04,                   // add esi, 4
+            0x83, 0xc7, 0x04,                   // add edi, 4
+            0x49,                               // dec ecx
+            0x75, 0xc7,                         // jne loop_top (-57)
+            0x0f, 0x77,                         // emms
+            0x61, 0x9d,                         // popad; popfd
+            0xc2, 0x04, 0x00,                   // ret 4
+        ];
+        let mut vm = BinaryVm::new("sib-mmx.scn", code).unwrap();
+        let (src, dst) = (0x2000_0000u32, 0x2100_0000u32);
+        let pitch = 64u32;
+        let src_bytes: Vec<u8> = (0..(pitch * 2))
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+        vm.allocations.insert(src, src_bytes);
+        vm.allocations.insert(dst, vec![0; 64]);
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[..4].copy_from_slice(&[dst, src, pitch, 8]);
+
+        let interp = vm.emulate_native_interpreted(0x1000_0000).unwrap();
+        let jit = vm.emulate_native(0x1000_0000).unwrap();
+        for w in interp {
+            w.apply(&mut vm);
+        }
+        let dst_interp = vm.allocations[&dst].clone();
+        vm.allocations.get_mut(&dst).unwrap().fill(0);
+        for w in jit {
+            w.apply(&mut vm);
+        }
+        let dst_jit = vm.allocations[&dst].clone();
+        assert_eq!(dst_jit, dst_interp);
+    }
 }
