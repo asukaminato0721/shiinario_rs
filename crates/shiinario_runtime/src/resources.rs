@@ -1463,6 +1463,7 @@ impl Resources {
         let resident = self.resident - self.images.get(&id).map_or(0, Image::size) + memory.len();
         ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
         let mut bytes = memory.read(0, memory.len())?;
+        image::unpack_incremental(&mut bytes)?;
         image::relocate(&mut bytes, address, true)?;
         memory.write(0, &bytes)?;
         self.decoded_frames.get_mut().remove(id);
@@ -2502,6 +2503,28 @@ mod tests {
         );
         memory.write(8, &u32::MAX.to_le_bytes()).unwrap();
         assert!(resources.frame(2, 0).is_err());
+    }
+    #[test]
+    fn bind_image_memory_unpacks_incremental_template_before_raw_pixel_writes() {
+        let mut data = b"S25\0".to_vec();
+        // 1 frame (2x1), flags = 0x8000_0000 (incremental), row @ 36.
+        for word in [1u32, 12, 2, 1, 0, 0, 0x8000_0000, 36] {
+            data.extend(word.to_le_bytes());
+        }
+        // row @ 36: len=8, control=0x4002 (method 2 literal BGR24, count=2), zeroed template.
+        data.extend([8, 0, 2, 0x40, 0, 0, 0, 0, 0, 0]);
+        let memory = SharedMemory::from_bytes(data).unwrap();
+        let mut resources = Resources::default();
+        resources
+            .bind_image_memory(0x1b, 0x2000_0000, memory.clone())
+            .unwrap();
+        assert_eq!(memory.read(12 + 16, 4).unwrap(), 0u32.to_le_bytes());
+        // Overwrite raw BGR24 pixels directly (like a screen-capture x86 helper).
+        memory.write(40, &[10, 20, 30, 40, 50, 60]).unwrap();
+        assert_eq!(
+            resources.frame(0x1b, 0).unwrap().surface.rgba,
+            [30, 20, 10, 255, 60, 50, 40, 255]
+        );
     }
     #[test]
     fn clearing_surface_zeros_pixels_and_row_padding_in_shared_memory() {
