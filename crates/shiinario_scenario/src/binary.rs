@@ -1768,8 +1768,8 @@ impl BinaryVm {
     /// page; released local scopes must not consume virtual addresses forever.
     fn allocation_address(&self, size: usize) -> Result<u32> {
         ensure!(
-            size > 0 && size <= 16 * 1024 * 1024,
-            "allocation size outside 1..16 MiB"
+            size > 0 && size <= crate::memory::MAX_ALLOCATION_BYTES,
+            "allocation size outside 1..64 MiB"
         );
         let span = |len: usize| ((len as u32 + 4095) & !4095) + 4096;
         let needed = span(size);
@@ -1816,8 +1816,8 @@ impl BinaryVm {
         };
         let destination = *destination;
         ensure!(
-            !data.is_empty() && data.len() <= 16 * 1024 * 1024,
-            "asset allocation outside 1..16 MiB"
+            !data.is_empty() && data.len() <= crate::memory::MAX_ALLOCATION_BYTES,
+            "asset allocation outside 1..64 MiB"
         );
         let address = self.allocation_address(data.len())?;
         self.allocations.insert(address, data);
@@ -2526,8 +2526,8 @@ impl BinaryVm {
     }
     fn memory_range(&self, address: u32, len: usize) -> Result<MemoryRange> {
         ensure!(
-            len <= 16 * 1024 * 1024,
-            "memory operation exceeds 16 MiB cap"
+            len <= crate::memory::MAX_ALLOCATION_BYTES,
+            "memory operation exceeds 64 MiB cap"
         );
         let range = |base: u32, size: usize| {
             let start = address.checked_sub(base)? as usize;
@@ -4852,8 +4852,8 @@ impl BinaryVm {
             0x02bc => scan::Layout::Operands(2) => {
                 let size = self.read(&mut cursor)? as usize;
                 ensure!(
-                    size > 0 && size <= 16 * 1024 * 1024,
-                    "allocation size outside 1..16 MiB"
+                    size > 0 && size <= crate::memory::MAX_ALLOCATION_BYTES,
+                    "allocation size outside 1..64 MiB"
                 );
                 let destination = self.destination(&mut cursor)?;
                 let address = self.allocation_address(size)?;
@@ -6696,7 +6696,7 @@ mod tests {
         assert!(memory.write(usize::MAX, &[1]).is_err());
         assert!(memory.read(16, 1).is_err());
         assert!(SharedMemory::zeroed(0).is_err());
-        assert!(SharedMemory::zeroed(16 * 1024 * 1024 + 1).is_err());
+        assert!(SharedMemory::zeroed(crate::memory::MAX_ALLOCATION_BYTES + 1).is_err());
         vm.step().unwrap();
         // A legal destination can itself point into the old resource.
         vm.pending.as_mut().unwrap().1 = Some(Destination::Memory(first, 4));
@@ -7291,7 +7291,7 @@ mod tests {
         assert!(vm.step().is_err());
         assert!(vm.banks[&12].iter().all(|&value| value == 0));
         assert_eq!(vm.pc, 0);
-        for size in [0, u32::MAX, 16 * 1024 * 1024 + 1] {
+        for size in [0, u32::MAX, crate::memory::MAX_ALLOCATION_BYTES as u32 + 1] {
             let mut args = immediate(size);
             args.extend([12, 0, 0]);
             let mut vm = BinaryVm::new("allocate.scn", instruction(0x2bc, &args)).unwrap();
