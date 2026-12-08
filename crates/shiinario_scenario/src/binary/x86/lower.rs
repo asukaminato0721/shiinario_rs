@@ -479,6 +479,15 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         flags: true,
                     }
                 }
+                (AluOp::Add, Operand::Reg(d), Operand::Mem(addr, Width::Dword))
+                    if d.width == IntWidth::Dword =>
+                {
+                    MicroOp::AddR32Mem32 {
+                        dst: d.slot,
+                        addr,
+                        flags: true,
+                    }
+                }
                 (AluOp::Sub, Operand::Reg(d), Operand::Reg(s))
                     if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
                 {
@@ -497,6 +506,15 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         flags: true,
                     }
                 }
+                (AluOp::Sub, Operand::Reg(d), Operand::Mem(addr, Width::Dword))
+                    if d.width == IntWidth::Dword =>
+                {
+                    MicroOp::SubR32Mem32 {
+                        dst: d.slot,
+                        addr,
+                        flags: true,
+                    }
+                }
                 (AluOp::Cmp, Operand::Reg(d), Operand::Reg(s))
                     if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
                 {
@@ -512,6 +530,11 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         lhs: d.slot,
                         imm: v as u32,
                     }
+                }
+                (AluOp::Cmp, Operand::Reg(d), Operand::Mem(addr, Width::Dword))
+                    if d.width == IntWidth::Dword =>
+                {
+                    MicroOp::CmpR32Mem32 { lhs: d.slot, addr }
                 }
                 _ => push_cold(
                     cold,
@@ -1070,8 +1093,10 @@ fn apply_flag_flag(op: &mut MicroOp, cold: &mut [ColdOp], keep_flags: bool) {
     match op {
         MicroOp::AddR32R32 { flags, .. }
         | MicroOp::AddR32Imm { flags, .. }
+        | MicroOp::AddR32Mem32 { flags, .. }
         | MicroOp::SubR32R32 { flags, .. }
         | MicroOp::SubR32Imm { flags, .. }
+        | MicroOp::SubR32Mem32 { flags, .. }
         | MicroOp::IncR32 { flags, .. }
         | MicroOp::DecR32 { flags, .. }
         | MicroOp::AndR32R32 { flags, .. }
