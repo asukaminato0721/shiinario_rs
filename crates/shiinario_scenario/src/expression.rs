@@ -140,16 +140,20 @@ impl<F: Fn(Variable<'_>) -> Result<u32>> Parser<'_, F> {
             .context("missing expression operand")?;
         self.at += 1;
         match byte {
-            b'a'..=b'z' => {
+            b'a'..=b'z' | b'A'..=b'Z' => {
                 let start = self.at - 1;
-                while self.bytes.get(self.at).is_some_and(u8::is_ascii_lowercase) {
+                while self
+                    .bytes
+                    .get(self.at)
+                    .is_some_and(u8::is_ascii_alphabetic)
+                {
                     self.at += 1;
                 }
                 let name = &self.bytes[start..self.at];
                 ensure!(
                     matches!(
                         name,
-                        b"abs" | b"sqrt" | b"pow" | b"sin" | b"cos" | b"tan" | b"atan"
+                        b"abs" | b"sqrt" | b"pow" | b"sin" | b"cos" | b"tan" | b"atan" | b"RGB" | b"rgb"
                     ),
                     "unsupported expression function"
                 );
@@ -170,6 +174,25 @@ impl<F: Fn(Variable<'_>) -> Result<u32>> Parser<'_, F> {
                         self.at += 1;
                         let second = self.sum(depth + 1)?;
                         first.powf(second)
+                    }
+                    b"RGB" | b"rgb" => {
+                        ensure!(
+                            self.bytes.get(self.at) == Some(&b','),
+                            "RGB requires three arguments"
+                        );
+                        self.at += 1;
+                        let second = self.sum(depth + 1)?;
+                        self.spaces();
+                        ensure!(
+                            self.bytes.get(self.at) == Some(&b','),
+                            "RGB requires three arguments"
+                        );
+                        self.at += 1;
+                        let third = self.sum(depth + 1)?;
+                        let red = (first as i64 as u32) & 0xff;
+                        let green = (second as i64 as u32) & 0xff;
+                        let blue = (third as i64 as u32) & 0xff;
+                        f64::from(red | (green << 8) | (blue << 16))
                     }
                     b"sqrt" => first.sqrt(),
                     // Native 401d73/401dc6/401e19/401e45 use x87 radians.
@@ -296,6 +319,19 @@ impl<F: Fn(Variable<'_>) -> Result<u32>> Parser<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rgb_packs_three_channel_bytes_in_colorref_order() {
+        let value = evaluate(b"RGB(_Z034,_Z033,_Z032)", |var| match var {
+            Variable::Bank { bank: 8, index: 34 } => Ok(0x12),
+            Variable::Bank { bank: 8, index: 33 } => Ok(0x34),
+            Variable::Bank { bank: 8, index: 32 } => Ok(0x56),
+            _ => bail!("unexpected variable"),
+        })
+        .unwrap();
+        assert_eq!(value, 0x0056_3412);
+        assert_eq!(evaluate(b"RGB(256, 257, 258)", |_| Ok(0)).unwrap(), 0x0002_0100);
+    }
+
     #[test]
     fn trigonometric_functions_use_radians_and_accept_nested_float_variables() {
         for (expression, expected) in [
