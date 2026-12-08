@@ -155,22 +155,22 @@ impl MemAddr {
             .wrapping_add(regs[self.index as usize] << self.scale_shift)
             .wrapping_add(self.displacement)
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub const fn base_raw(self) -> u8 {
         self.base
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub const fn index_raw(self) -> u8 {
         self.index
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub const fn scale_shift_raw(self) -> u8 {
         self.scale_shift
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub const fn displacement_raw(self) -> u32 {
         self.displacement

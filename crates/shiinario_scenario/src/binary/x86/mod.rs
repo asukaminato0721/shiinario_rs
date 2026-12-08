@@ -1,7 +1,9 @@
-//! Bounded 32-bit x86 execution for SCN 0276 (template JIT on x86-64, Micro-IR interpreter fallback).
+//! Bounded 32-bit x86 execution for SCN 0276 (dynasm template JIT on x86-64/aarch64, Micro-IR interpreter fallback).
 mod ir;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod jit;
+#[cfg(any(target_arch = "aarch64", all(test, target_arch = "x86_64")))]
+mod jit_aarch64;
 #[cfg(target_arch = "x86_64")]
 mod jit_x64;
 mod lower;
@@ -15,10 +17,12 @@ use ir::{
     AluOp, BlockId, ColdOp, CompiledBlock, Cond, IntWidth, LogicOp, LoopKind, MicroOp, Operand,
     RegSlot, RegView, ShiftOp, StringOp, Terminator,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use jit::{JitOutcome, JitRegion};
 use memory::{FLAGS_BASE, Memory, STACK_BASE, STACK_SIZE};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use std::collections::VecDeque;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
@@ -26,7 +30,7 @@ const RETURN: u32 = 0xffff_fff0;
 const STEP_LIMIT: u64 = 100_000_000;
 const DECODE_LIMIT: usize = 16384;
 const MAX_BLOCK_LEN: usize = 64;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_REGION_BLOCKS: usize = 512;
 
 const CF: u32 = 1;
@@ -67,7 +71,7 @@ pub(super) struct CodeCache {
     index: AddrMap<BlockId>,
     verified_slices: Vec<(u32, Box<[u8]>)>,
     decoded_instructions: usize,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     jit_regions: AddrMap<Option<JitRegion>>,
 }
 impl CodeCache {
@@ -76,7 +80,7 @@ impl CodeCache {
         self.index.clear();
         self.verified_slices.clear();
         self.decoded_instructions = 0;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         self.jit_regions.clear();
     }
 
@@ -137,7 +141,7 @@ impl CodeCache {
         Ok(id)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn get_or_compile_region(
         &mut self,
         entry_ip: u32,
@@ -202,7 +206,10 @@ impl CodeCache {
                 }
             }
 
+            #[cfg(target_arch = "x86_64")]
             let compiled = jit_x64::compile_region(&region_blocks, &self.blocks).ok();
+            #[cfg(target_arch = "aarch64")]
+            let compiled = jit_aarch64::compile_region(&region_blocks, &self.blocks).ok();
             self.jit_regions.insert(entry_ip, compiled);
         }
         Ok(self.jit_regions.get(&entry_ip).and_then(Option::as_ref))
@@ -1928,12 +1935,12 @@ impl BinaryVm {
         let mut call_decoded = 0usize;
         let mut code_revision = memory.code_revision;
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut use_jit = allow_jit;
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = allow_jit;
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         while use_jit && state.ip != RETURN {
             if state.steps + (MAX_BLOCK_LEN as u64) > STEP_LIMIT {
                 use_jit = false;
@@ -2498,5 +2505,47 @@ mod tests {
         }
         let dst_jit = vm.allocations[&dst].clone();
         assert_eq!(dst_jit, dst_interp);
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn aarch64_jit_assembles_mmx_rmw_sib_and_branches_cleanly() {
+        // Exercises AArch64 dynasm codegen across ALU, RMW, calls, branches,
+        // SIB addressing, and MMX/NEON SIMD ops (even when tested on an x86_64 host).
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x55, 0x89, 0xe5,                   // push ebp; mov ebp, esp
+            0x0f, 0xef, 0xff,                   // pxor mm7, mm7
+            0x0f, 0x6e, 0x06,                   // movd mm0, [esi]
+            0x0f, 0x6e, 0x4c, 0x35, 0x04,       // movd mm1, [ebp+esi+4]
+            0x0f, 0x60, 0xc7,                   // punpcklbw mm0, mm7
+            0x0f, 0xd5, 0xc1,                   // pmullw mm0, mm1
+            0x0f, 0xfd, 0xc1,                   // paddw mm0, mm1
+            0x0f, 0x71, 0xd0, 0x08,             // psrlw mm0, 8
+            0x0f, 0x67, 0xc7,                   // packuswb mm0, mm7
+            0x0f, 0x7e, 0x07,                   // movd [edi], mm0
+            0x01, 0x44, 0x24, 0x00,             // add [esp], eax
+            0xff, 0x4c, 0x24, 0x04,             // dec dword ptr [esp+4]
+            0x75, 0xd9,                         // jne loop_top
+            0xc9, 0xc3,                         // leave; ret
+        ];
+        let code_len = code.len();
+        let vm = BinaryVm::new("a64-smoke.scn", code).unwrap();
+        let mut memory = Memory::new(&vm);
+        let mut cache = CodeCache::default();
+        let mut decoded = 0usize;
+        let b0 = cache.get_or_compile(0x1000_0000, &mut memory, &mut decoded).unwrap();
+        let b1 = cache
+            .get_or_compile(0x1000_0000 + 3, &mut memory, &mut decoded)
+            .unwrap();
+        let b2_ip = 0x1000_0000 + (code_len - 2) as u32;
+        let b2 = cache.get_or_compile(b2_ip, &mut memory, &mut decoded).unwrap();
+        let region = jit_aarch64::compile_region(
+            &[(0x1000_0000, b0), (0x1000_0003, b1), (b2_ip, b2)],
+            &cache.blocks,
+        )
+        .unwrap();
+        // `leave` in b2 lowers to a ColdOp, proving both hot and cold AArch64 paths assembled.
+        assert!(!region.cold_ops.is_empty());
     }
 }

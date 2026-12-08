@@ -7,13 +7,14 @@
 //! - `steps_remaining` -> RBP (callee-saved)
 //! - Scratch GPRs    -> RAX, RCX, RDX, RSI, RDI
 use super::ir::{
-    BlockId, ColdOp, CompiledBlock, Cond, IntWidth, LoopKind, MemAddr, MicroOp, MmxSlot, Operand,
-    REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator,
+    BlockId, CompiledBlock, Cond, IntWidth, LoopKind, MemAddr, MicroOp, MmxSlot, Operand, REG_NONE,
+    RegSlot, ShiftOp, SimdOp, Terminator,
 };
 use super::jit::{
     ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STATUS, OFF_STEPS,
-    OFF_TLB, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC, STATUS_STEP_LIMIT, helper_cold,
-    helper_read, helper_read_reg_view, helper_shift_flags, helper_trap, helper_write,
+    OFF_TLB, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC, STATUS_STEP_LIMIT,
+    block_may_read_entry_flags, helper_cold, helper_read, helper_read_reg_view, helper_shift_flags,
+    helper_trap, helper_write,
 };
 use super::memory::Width;
 use super::{AF, ALU_FLAG_MASK, RETURN};
@@ -61,85 +62,6 @@ enum HostFlags {
     InMemory,
     InHostExact,
     InHostLogic,
-}
-
-/// Conservative check: could `block` read incoming arithmetic EFLAGS before overwriting all 6?
-fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
-    let mut overwritten_all = false;
-    let mut reads_before_overwrite = false;
-    for &op in block.ops.iter() {
-        if !overwritten_all && !reads_before_overwrite {
-            match op {
-                MicroOp::AddR32R32 { flags: true, .. }
-                | MicroOp::AddR32Imm { flags: true, .. }
-                | MicroOp::AddR32Mem32 { flags: true, .. }
-                | MicroOp::AddMem32R32 { flags: true, .. }
-                | MicroOp::SubR32R32 { flags: true, .. }
-                | MicroOp::SubR32Imm { flags: true, .. }
-                | MicroOp::SubR32Mem32 { flags: true, .. }
-                | MicroOp::SubMem32R32 { flags: true, .. }
-                | MicroOp::CmpR32R32 { .. }
-                | MicroOp::CmpR32Imm { .. }
-                | MicroOp::CmpR32Mem32 { .. }
-                | MicroOp::AndR32R32 { flags: true, .. }
-                | MicroOp::AndR32Imm { flags: true, .. }
-                | MicroOp::OrR32R32 { flags: true, .. }
-                | MicroOp::OrR32Imm { flags: true, .. }
-                | MicroOp::XorR32R32 { flags: true, .. }
-                | MicroOp::XorR32Imm { flags: true, .. }
-                | MicroOp::TestR32R32 { .. }
-                | MicroOp::TestR32Imm { .. } => {
-                    overwritten_all = true;
-                }
-                MicroOp::IncR32 { flags: true, .. }
-                | MicroOp::DecR32 { flags: true, .. }
-                | MicroOp::IncMem32 { flags: true, .. }
-                | MicroOp::DecMem32 { flags: true, .. }
-                | MicroOp::ShlR32Imm { flags: true, .. }
-                | MicroOp::ShrR32Imm { flags: true, .. }
-                | MicroOp::SarR32Imm { flags: true, .. } => {
-                    reads_before_overwrite = true;
-                }
-                MicroOp::Cold(idx) => match block.cold[idx as usize] {
-                    ColdOp::Alu {
-                        op: super::ir::AluOp::Adc | super::ir::AluOp::Sbb,
-                        ..
-                    }
-                    | ColdOp::Pushfd
-                    | ColdOp::Cmc
-                    | ColdOp::IncDec { flags: true, .. }
-                    | ColdOp::Shift { .. }
-                    | ColdOp::Mul { .. }
-                    | ColdOp::Trap(_) => {
-                        reads_before_overwrite = true;
-                    }
-                    ColdOp::Alu { flags: true, .. }
-                    | ColdOp::Alu {
-                        op: super::ir::AluOp::Cmp,
-                        ..
-                    }
-                    | ColdOp::Logic { flags: true, .. }
-                    | ColdOp::Logic {
-                        op: super::ir::LogicOp::Test,
-                        ..
-                    }
-                    | ColdOp::Neg { flags: true, .. }
-                    | ColdOp::Popfd => {
-                        overwritten_all = true;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-    }
-    if reads_before_overwrite {
-        return true;
-    }
-    if overwritten_all {
-        return false;
-    }
-    true
 }
 
 enum SlowStub {
