@@ -30,6 +30,9 @@ impl SharedMemory {
     pub fn len(&self) -> usize {
         self.0.0.borrow().len()
     }
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, [u8]> {
+        std::cell::Ref::map(self.0.0.borrow(), Vec::as_slice)
+    }
     pub fn is_empty(&self) -> bool {
         false
     }

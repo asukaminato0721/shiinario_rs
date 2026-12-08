@@ -1,0 +1,431 @@
+//! Compact, pre-validated x86 micro-IR for fast basic-block execution.
+use super::memory::Width;
+
+pub(super) const REG_NONE: u8 = 8;
+
+/// 32-bit general-purpose register slot (0..8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct RegSlot(u8);
+impl RegSlot {
+    pub const EAX: Self = Self(0);
+    pub const ECX: Self = Self(1);
+    pub const EDX: Self = Self(2);
+    pub const EBX: Self = Self(3);
+    pub const ESP: Self = Self(4);
+    pub const EBP: Self = Self(5);
+    pub const ESI: Self = Self(6);
+    pub const EDI: Self = Self(7);
+
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+    #[inline(always)]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
+/// MMX register slot (0..8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct MmxSlot(u8);
+impl MmxSlot {
+    #[inline(always)]
+    pub const fn new(index: u8) -> Option<Self> {
+        if index < 8 { Some(Self(index)) } else { None }
+    }
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Identifier of a compiled basic block in `CodeCache::blocks`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct BlockId(pub u32);
+
+/// Integer operand width (statically guaranteed <= 4 bytes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum IntWidth {
+    Byte = 1,
+    Word = 2,
+    Dword = 4,
+}
+impl IntWidth {
+    #[inline(always)]
+    pub const fn to_width(self) -> Width {
+        match self {
+            Self::Byte => Width::Byte,
+            Self::Word => Width::Word,
+            Self::Dword => Width::Dword,
+        }
+    }
+    #[inline(always)]
+    pub const fn bytes(self) -> usize {
+        self as usize
+    }
+    #[inline(always)]
+    pub const fn bits(self) -> u32 {
+        (self as u32) * 8
+    }
+    #[inline(always)]
+    pub const fn mask32(self) -> u32 {
+        match self {
+            Self::Byte => 0xff,
+            Self::Word => 0xffff,
+            Self::Dword => u32::MAX,
+        }
+    }
+    #[inline(always)]
+    pub const fn mask64(self) -> u64 {
+        self.mask32() as u64
+    }
+    #[inline(always)]
+    pub const fn sign_bit32(self) -> u32 {
+        match self {
+            Self::Byte => 0x80,
+            Self::Word => 0x8000,
+            Self::Dword => 0x8000_0000,
+        }
+    }
+    #[inline(always)]
+    pub const fn signed(self, value: u32) -> i32 {
+        match self {
+            Self::Byte => value as i8 as i32,
+            Self::Word => value as i16 as i32,
+            Self::Dword => value as i32,
+        }
+    }
+    pub const fn from_width(width: Width) -> Option<Self> {
+        match width {
+            Width::Byte => Some(Self::Byte),
+            Width::Word => Some(Self::Word),
+            Width::Dword => Some(Self::Dword),
+            Width::Qword => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct RegView {
+    pub slot: RegSlot,
+    pub width: IntWidth,
+    pub shift: u8,
+}
+
+/// Branchless SIB + displacement address.
+/// Invariant: `base <= 8`, `index <= 8`, `scale_shift <= 3`.
+/// Evaluated against `regs: &[u32; 9]` where `regs[8] == 0`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct MemAddr {
+    displacement: u32,
+    base: u8,
+    index: u8,
+    scale_shift: u8,
+}
+impl MemAddr {
+    pub const fn new(base: Option<RegSlot>, index: Option<RegSlot>, scale: u32, displacement: u32) -> Option<Self> {
+        let scale_shift = match scale {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => return None,
+        };
+        let base = match base {
+            Some(slot) => slot.raw(),
+            None => REG_NONE,
+        };
+        let index = match index {
+            Some(slot) => slot.raw(),
+            None => REG_NONE,
+        };
+        Some(Self {
+            displacement,
+            base,
+            index,
+            scale_shift,
+        })
+    }
+
+    #[inline(always)]
+    pub fn evaluate(self, regs: &[u32; 9]) -> u32 {
+        regs[self.base as usize]
+            .wrapping_add(regs[self.index as usize] << self.scale_shift)
+            .wrapping_add(self.displacement)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum Cond {
+    E,
+    Ne,
+    A,
+    Ae,
+    B,
+    Be,
+    G,
+    Ge,
+    L,
+    Le,
+    O,
+    No,
+    S,
+    Ns,
+    P,
+    Np,
+    Ecxz,
+    Cxz,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum LoopKind {
+    Loop,
+    Loope,
+    Loopne,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum SimdOp {
+    Pxor,
+    Por,
+    Pand,
+    Pandn,
+    Paddb,
+    Paddw,
+    Paddd,
+    Psubb,
+    Psubw,
+    Psubd,
+    Pmullw,
+    Pmulhw,
+    Pmulhuw,
+    Punpcklbw,
+    Punpcklwd,
+    Punpckldq,
+    Punpckhbw,
+    Punpckhwd,
+    Punpckhdq,
+    Packuswb,
+    Packsswb,
+    Packssdw,
+    Psrlw,
+    Psrld,
+    Psrlq,
+    Psllw,
+    Pslld,
+    Psllq,
+    Psraw,
+    Psrad,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum AluOp {
+    Add,
+    Adc,
+    Sub,
+    Sbb,
+    Cmp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum LogicOp {
+    And,
+    Or,
+    Xor,
+    Test,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum ShiftOp {
+    Shl,
+    Shr,
+    Sar,
+    Rol,
+    Ror,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum StringOp {
+    Movs,
+    Stos,
+    Lods,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Operand {
+    Reg(RegView),
+    Mmx(MmxSlot),
+    Mem(MemAddr, Width),
+    Imm(u64, Width),
+}
+impl Operand {
+    #[inline(always)]
+    pub const fn width(self) -> Width {
+        match self {
+            Self::Reg(view) => view.width.to_width(),
+            Self::Mmx(_) => Width::Qword,
+            Self::Mem(_, width) | Self::Imm(_, width) => width,
+        }
+    }
+    #[inline(always)]
+    pub const fn is_mem(self) -> bool {
+        matches!(self, Self::Mem(_, _))
+    }
+}
+
+/// Compact hot-path instruction (16 bytes).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MicroOp {
+    Nop,
+    // 32-bit GPR movement
+    MovR32R32 { dst: RegSlot, src: RegSlot },
+    MovR32Imm { dst: RegSlot, imm: u32 },
+    MovR32Mem32 { dst: RegSlot, addr: MemAddr },
+    MovMem32R32 { addr: MemAddr, src: RegSlot },
+    MovMem32Imm { addr: MemAddr, imm: u32 },
+    MovzxR32Mem8 { dst: RegSlot, addr: MemAddr },
+    MovzxR32Mem16 { dst: RegSlot, addr: MemAddr },
+    Lea32 { dst: RegSlot, addr: MemAddr },
+    PushR32(RegSlot),
+    PopR32(RegSlot),
+    // MMX movement & SIMD
+    MovdMmR32 { dst: MmxSlot, src: RegSlot },
+    MovdR32Mm { dst: RegSlot, src: MmxSlot },
+    MovdMmMem32 { dst: MmxSlot, addr: MemAddr },
+    MovdMem32Mm { addr: MemAddr, src: MmxSlot },
+    MovqMmMm { dst: MmxSlot, src: MmxSlot },
+    MovqMmMem64 { dst: MmxSlot, addr: MemAddr },
+    MovqMem64Mm { addr: MemAddr, src: MmxSlot },
+    SimdMmMm { op: SimdOp, dst: MmxSlot, src: MmxSlot },
+    SimdMmMem { op: SimdOp, dst: MmxSlot, addr: MemAddr },
+    SimdMmImm { op: SimdOp, dst: MmxSlot, imm: u8 },
+    // 32-bit ALU with dead-flag elimination
+    AddR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
+    AddR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    SubR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
+    SubR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    CmpR32R32 { lhs: RegSlot, rhs: RegSlot },
+    CmpR32Imm { lhs: RegSlot, imm: u32 },
+    IncR32 { dst: RegSlot, flags: bool },
+    DecR32 { dst: RegSlot, flags: bool },
+    AndR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
+    AndR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    OrR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
+    OrR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    XorR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
+    XorR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    TestR32R32 { lhs: RegSlot, rhs: RegSlot },
+    TestR32Imm { lhs: RegSlot, imm: u32 },
+    ShlR32Imm { dst: RegSlot, count: u8, flags: bool },
+    ShrR32Imm { dst: RegSlot, count: u8, flags: bool },
+    SarR32Imm { dst: RegSlot, count: u8, flags: bool },
+    // Generic / rare instructions stored in block's `cold` table.
+    Cold(u16),
+}
+
+const _: () = assert!(std::mem::size_of::<MicroOp>() <= 16);
+
+#[derive(Clone, Debug)]
+pub(super) enum ColdOp {
+    Mov { dst: Operand, src: Operand, mask32: bool },
+    Movsx { dst: Operand, src: Operand, src_width: IntWidth },
+    Lea { dst: Operand, addr: MemAddr },
+    Xchg { a: Operand, b: Operand },
+    Push { src: Operand, width: IntWidth },
+    Pop { dst: Operand, width: IntWidth },
+    Pushfd,
+    Popfd,
+    Pushad,
+    Popad,
+    Clc,
+    Stc,
+    Cmc,
+    Cld,
+    Std,
+    Alu { op: AluOp, dst: Operand, src: Operand, width: IntWidth, flags: bool },
+    IncDec { dst: Operand, width: IntWidth, dec: bool, flags: bool },
+    Neg { dst: Operand, width: IntWidth, flags: bool },
+    Not { dst: Operand },
+    Logic { op: LogicOp, dst: Operand, src: Operand, width: IntWidth, flags: bool },
+    Shift { op: ShiftOp, dst: Operand, count: Operand, width: IntWidth },
+    Bswap { dst: Operand },
+    Cdq,
+    Cwde,
+    Cwd,
+    Cbw,
+    Mul { signed: bool, dst: Option<Operand>, lhs: Option<Operand>, rhs: Operand, width: IntWidth },
+    Div { signed: bool, divisor: Operand, width: IntWidth },
+    Leave,
+    String { op: StringOp, width: IntWidth, repeated: bool },
+    Trap(Box<str>),
+}
+
+/// Control-flow terminator at the end of a basic block, with inline BlockId chaining.
+#[derive(Clone, Debug)]
+pub(super) enum Terminator {
+    /// Block stopped without a control-flow instruction (64-op cap or deferred decode failure).
+    Fallthrough {
+        next_ip: u32,
+        target: Option<BlockId>,
+    },
+    JumpDirect {
+        target_ip: u32,
+        target: Option<BlockId>,
+    },
+    JumpIndirect {
+        src: Operand,
+    },
+    Branch {
+        cond: Cond,
+        taken_ip: u32,
+        fallthrough_ip: u32,
+        taken: Option<BlockId>,
+        fallthrough: Option<BlockId>,
+    },
+    Loop {
+        kind: LoopKind,
+        taken_ip: u32,
+        fallthrough_ip: u32,
+        taken: Option<BlockId>,
+        fallthrough: Option<BlockId>,
+    },
+    CallDirect {
+        target_ip: u32,
+        return_ip: u32,
+        target: Option<BlockId>,
+    },
+    CallIndirect {
+        src: Operand,
+        return_ip: u32,
+    },
+    Ret {
+        pop_bytes: u32,
+    },
+    /// Terminator itself had an unsupported form; traps when reached.
+    Trap {
+        ip: u32,
+        message: Box<str>,
+    },
+}
+
+pub(super) struct CompiledBlock {
+    pub ops: Box<[MicroOp]>,
+    pub cold: Box<[ColdOp]>,
+    /// Guest IP of each instruction in `ops`, plus terminator IP if `has_terminator_step`.
+    pub ips: Box<[u32]>,
+    /// Next IP after each instruction in `ops` (used only on mid-block SMC exit).
+    pub next_ips: Box<[u32]>,
+    /// Total guest instructions in this block (including terminator if it is an x86 instruction).
+    pub step_count: u32,
+    pub has_terminator_step: bool,
+    pub terminator: Terminator,
+}

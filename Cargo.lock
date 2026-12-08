@@ -2160,10 +2160,12 @@ name = "shiinario_scenario"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base16ct",
  "encoding_rs",
  "iced-x86",
  "serde",
  "serde_json",
+ "sha2",
  "shiinario_core",
 ]
 
