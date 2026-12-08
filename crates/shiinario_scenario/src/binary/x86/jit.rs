@@ -2,7 +2,7 @@
 use super::ir::{ColdOp, IntWidth, RegSlot, ShiftOp};
 use super::memory::{JitTlbEntry, Memory, Width};
 use super::{AF, CF, CpuState, FlagState, OF, STEP_LIMIT, zsp_bits};
-use anyhow::{Result, bail};
+use dynasmrt::{AssemblyOffset, ExecutableBuffer};
 use std::marker::PhantomData;
 use std::mem::offset_of;
 
@@ -42,138 +42,23 @@ pub(super) const OFF_TLB: i32 = offset_of!(JitContext<'_, '_>, tlb) as i32;
 
 pub(super) type JitEntryFn = unsafe extern "C" fn(*mut JitContext<'_, '_>);
 
-/// Owns a page-aligned W^X (RW -> RX) executable memory mapping.
+/// Owns a W^X executable mapping built by `dynasmrt`.
 pub(super) struct ExecBuffer {
-    ptr: *mut u8,
-    mapped_len: usize,
+    buf: ExecutableBuffer,
+    entry: AssemblyOffset,
 }
 impl ExecBuffer {
-    pub fn allocate(code: &[u8]) -> Result<Self> {
-        let mapped_len = code.len().max(1).next_multiple_of(4096);
-        let ptr = alloc_wx(code, mapped_len)?;
-        Ok(Self { ptr, mapped_len })
+    pub fn new(buf: ExecutableBuffer, entry: AssemblyOffset) -> Self {
+        Self { buf, entry }
     }
 
     #[inline(always)]
     pub fn entry(&self) -> JitEntryFn {
-        // SAFETY: `self.ptr` is a valid RX mapping containing the compiled `extern "C"` entry.
-        unsafe { std::mem::transmute::<*mut u8, JitEntryFn>(self.ptr) }
+        // SAFETY: `self.entry` points to the compiled `extern "C"` prologue inside
+        // `self.buf`, which `dynasmrt::ExecutableBuffer` keeps mapped RX for `&self`.
+        unsafe { std::mem::transmute::<*const u8, JitEntryFn>(self.buf.ptr(self.entry)) }
     }
 }
-impl Drop for ExecBuffer {
-    fn drop(&mut self) {
-        free_wx(self.ptr, self.mapped_len);
-    }
-}
-
-#[cfg(unix)]
-fn alloc_wx(code: &[u8], mapped_len: usize) -> Result<*mut u8> {
-    const PROT_READ: i32 = 1;
-    const PROT_WRITE: i32 = 2;
-    const PROT_EXEC: i32 = 4;
-    const MAP_PRIVATE: i32 = 2;
-    #[cfg(target_os = "linux")]
-    const MAP_ANONYMOUS: i32 = 0x20;
-    #[cfg(not(target_os = "linux"))]
-    const MAP_ANONYMOUS: i32 = 0x1000;
-
-    unsafe extern "C" {
-        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
-        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-        fn munmap(addr: *mut u8, len: usize) -> i32;
-    }
-
-    let ptr = unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            mapped_len,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if ptr.is_null() || ptr as usize == usize::MAX {
-        bail!("JIT mmap allocation failed");
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
-        if mprotect(ptr, mapped_len, PROT_READ | PROT_EXEC) != 0 {
-            let _ = munmap(ptr, mapped_len);
-            bail!("JIT mprotect RX transition failed");
-        }
-    }
-    Ok(ptr)
-}
-
-#[cfg(unix)]
-fn free_wx(ptr: *mut u8, mapped_len: usize) {
-    unsafe extern "C" {
-        fn munmap(addr: *mut u8, len: usize) -> i32;
-    }
-    unsafe {
-        let _ = munmap(ptr, mapped_len);
-    }
-}
-
-#[cfg(windows)]
-fn alloc_wx(code: &[u8], mapped_len: usize) -> Result<*mut u8> {
-    const MEM_COMMIT_RESERVE: u32 = 0x3000;
-    const PAGE_READWRITE: u32 = 0x04;
-    const PAGE_EXECUTE_READ: u32 = 0x20;
-    const MEM_RELEASE: u32 = 0x8000;
-
-    unsafe extern "system" {
-        fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
-        fn VirtualProtect(
-            addr: *mut u8,
-            size: usize,
-            new_protect: u32,
-            old_protect: *mut u32,
-        ) -> i32;
-        fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
-    }
-
-    let ptr = unsafe {
-        VirtualAlloc(
-            std::ptr::null_mut(),
-            mapped_len,
-            MEM_COMMIT_RESERVE,
-            PAGE_READWRITE,
-        )
-    };
-    if ptr.is_null() {
-        bail!("JIT VirtualAlloc failed");
-    }
-    let mut old_protect = 0u32;
-    unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
-        if VirtualProtect(ptr, mapped_len, PAGE_EXECUTE_READ, &mut old_protect) == 0 {
-            let _ = VirtualFree(ptr, 0, MEM_RELEASE);
-            bail!("JIT VirtualProtect RX transition failed");
-        }
-    }
-    Ok(ptr)
-}
-
-#[cfg(windows)]
-fn free_wx(ptr: *mut u8, _mapped_len: usize) {
-    const MEM_RELEASE: u32 = 0x8000;
-    unsafe extern "system" {
-        fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
-    }
-    unsafe {
-        let _ = VirtualFree(ptr, 0, MEM_RELEASE);
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn alloc_wx(_code: &[u8], _mapped_len: usize) -> Result<*mut u8> {
-    bail!("JIT W^X memory is unavailable on this platform")
-}
-
-#[cfg(not(any(unix, windows)))]
-fn free_wx(_ptr: *mut u8, _mapped_len: usize) {}
 
 /// Compiled native code for a connected multi-block region.
 pub(super) struct JitRegion {
