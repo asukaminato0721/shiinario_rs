@@ -155,6 +155,26 @@ impl MemAddr {
             .wrapping_add(regs[self.index as usize] << self.scale_shift)
             .wrapping_add(self.displacement)
     }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub const fn base_raw(self) -> u8 {
+        self.base
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub const fn index_raw(self) -> u8 {
+        self.index
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub const fn scale_shift_raw(self) -> u8 {
+        self.scale_shift
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub const fn displacement_raw(self) -> u32 {
+        self.displacement
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -312,14 +332,18 @@ pub(super) enum MicroOp {
     AddR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
     AddR32Imm { dst: RegSlot, imm: u32, flags: bool },
     AddR32Mem32 { dst: RegSlot, addr: MemAddr, flags: bool },
+    AddMem32R32 { addr: MemAddr, src: RegSlot, flags: bool },
     SubR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
     SubR32Imm { dst: RegSlot, imm: u32, flags: bool },
     SubR32Mem32 { dst: RegSlot, addr: MemAddr, flags: bool },
+    SubMem32R32 { addr: MemAddr, src: RegSlot, flags: bool },
     CmpR32R32 { lhs: RegSlot, rhs: RegSlot },
     CmpR32Imm { lhs: RegSlot, imm: u32 },
     CmpR32Mem32 { lhs: RegSlot, addr: MemAddr },
     IncR32 { dst: RegSlot, flags: bool },
     DecR32 { dst: RegSlot, flags: bool },
+    IncMem32 { addr: MemAddr, flags: bool },
+    DecMem32 { addr: MemAddr, flags: bool },
     AndR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
     AndR32Imm { dst: RegSlot, imm: u32, flags: bool },
     OrR32R32 { dst: RegSlot, src: RegSlot, flags: bool },

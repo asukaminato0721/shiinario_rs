@@ -1,0 +1,443 @@
+//! W^X executable code buffer, JIT execution context, and FFI slow-path helpers.
+use super::ir::{ColdOp, IntWidth, RegSlot, ShiftOp};
+use super::memory::{JitTlbEntry, Memory, Width};
+use super::{AF, CF, CpuState, FlagState, OF, STEP_LIMIT, zsp_bits};
+use anyhow::{Result, bail};
+use std::marker::PhantomData;
+use std::mem::offset_of;
+
+pub(super) const STATUS_OK: u32 = 0;
+pub(super) const STATUS_RETURNED: u32 = 1;
+pub(super) const STATUS_CONTINUE: u32 = 2;
+pub(super) const STATUS_SMC: u32 = 3;
+pub(super) const STATUS_STEP_LIMIT: u32 = 4;
+pub(super) const STATUS_ERROR: u32 = 5;
+
+/// ABI-stable execution context passed to JIT-compiled regions in `RBX`.
+#[repr(C)]
+pub(super) struct JitContext<'a, 'b> {
+    pub regs: [u32; 8],
+    pub mmx: [u64; 8],
+    pub eflags: u32,
+    pub status: u32,
+    pub steps_remaining: i64,
+    pub exit_ip: u32,
+    pub _pad: u32,
+    pub tlb: *mut JitTlbEntry,
+    pub cpu: *mut CpuState,
+    pub memory: *mut Memory<'a>,
+    pub error: *mut Option<anyhow::Error>,
+    pub code_revision: u64,
+    pub cold_ops: *const ColdOp,
+    _marker: PhantomData<&'b ()>,
+}
+
+pub(super) const OFF_REGS: i32 = offset_of!(JitContext<'_, '_>, regs) as i32;
+pub(super) const OFF_MMX: i32 = offset_of!(JitContext<'_, '_>, mmx) as i32;
+pub(super) const OFF_EFLAGS: i32 = offset_of!(JitContext<'_, '_>, eflags) as i32;
+pub(super) const OFF_STATUS: i32 = offset_of!(JitContext<'_, '_>, status) as i32;
+pub(super) const OFF_STEPS: i32 = offset_of!(JitContext<'_, '_>, steps_remaining) as i32;
+pub(super) const OFF_EXIT_IP: i32 = offset_of!(JitContext<'_, '_>, exit_ip) as i32;
+pub(super) const OFF_TLB: i32 = offset_of!(JitContext<'_, '_>, tlb) as i32;
+
+pub(super) type JitEntryFn = unsafe extern "C" fn(*mut JitContext<'_, '_>);
+
+/// Owns a page-aligned W^X (RW -> RX) executable memory mapping.
+pub(super) struct ExecBuffer {
+    ptr: *mut u8,
+    mapped_len: usize,
+}
+impl ExecBuffer {
+    pub fn allocate(code: &[u8]) -> Result<Self> {
+        let mapped_len = code.len().max(1).next_multiple_of(4096);
+        let ptr = alloc_wx(code, mapped_len)?;
+        Ok(Self { ptr, mapped_len })
+    }
+
+    #[inline(always)]
+    pub fn entry(&self) -> JitEntryFn {
+        // SAFETY: `self.ptr` is a valid RX mapping containing the compiled `extern "C"` entry.
+        unsafe { std::mem::transmute::<*mut u8, JitEntryFn>(self.ptr) }
+    }
+}
+impl Drop for ExecBuffer {
+    fn drop(&mut self) {
+        free_wx(self.ptr, self.mapped_len);
+    }
+}
+
+#[cfg(unix)]
+fn alloc_wx(code: &[u8], mapped_len: usize) -> Result<*mut u8> {
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const PROT_EXEC: i32 = 4;
+    const MAP_PRIVATE: i32 = 2;
+    #[cfg(target_os = "linux")]
+    const MAP_ANONYMOUS: i32 = 0x20;
+    #[cfg(not(target_os = "linux"))]
+    const MAP_ANONYMOUS: i32 = 0x1000;
+
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            mapped_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if ptr.is_null() || ptr as usize == usize::MAX {
+        bail!("JIT mmap allocation failed");
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+        if mprotect(ptr, mapped_len, PROT_READ | PROT_EXEC) != 0 {
+            let _ = munmap(ptr, mapped_len);
+            bail!("JIT mprotect RX transition failed");
+        }
+    }
+    Ok(ptr)
+}
+
+#[cfg(unix)]
+fn free_wx(ptr: *mut u8, mapped_len: usize) {
+    unsafe extern "C" {
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    unsafe {
+        let _ = munmap(ptr, mapped_len);
+    }
+}
+
+#[cfg(windows)]
+fn alloc_wx(code: &[u8], mapped_len: usize) -> Result<*mut u8> {
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const MEM_RELEASE: u32 = 0x8000;
+
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+        fn VirtualProtect(
+            addr: *mut u8,
+            size: usize,
+            new_protect: u32,
+            old_protect: *mut u32,
+        ) -> i32;
+        fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+    }
+
+    let ptr = unsafe {
+        VirtualAlloc(
+            std::ptr::null_mut(),
+            mapped_len,
+            MEM_COMMIT_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if ptr.is_null() {
+        bail!("JIT VirtualAlloc failed");
+    }
+    let mut old_protect = 0u32;
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+        if VirtualProtect(ptr, mapped_len, PAGE_EXECUTE_READ, &mut old_protect) == 0 {
+            let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+            bail!("JIT VirtualProtect RX transition failed");
+        }
+    }
+    Ok(ptr)
+}
+
+#[cfg(windows)]
+fn free_wx(ptr: *mut u8, _mapped_len: usize) {
+    const MEM_RELEASE: u32 = 0x8000;
+    unsafe extern "system" {
+        fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+    }
+    unsafe {
+        let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn alloc_wx(_code: &[u8], _mapped_len: usize) -> Result<*mut u8> {
+    bail!("JIT W^X memory is unavailable on this platform")
+}
+
+#[cfg(not(any(unix, windows)))]
+fn free_wx(_ptr: *mut u8, _mapped_len: usize) {}
+
+/// Compiled native code for a connected multi-block region.
+pub(super) struct JitRegion {
+    pub buffer: ExecBuffer,
+    pub cold_ops: Box<[ColdOp]>,
+    pub _trap_messages: Box<[Box<str>]>,
+}
+
+pub(super) enum JitOutcome {
+    Returned,
+    ContinueAt(u32),
+    Smc(u32),
+    StepLimit(u32),
+    Error(anyhow::Error),
+}
+
+impl JitRegion {
+    pub fn run(&self, state: &mut CpuState, memory: &mut Memory<'_>) -> JitOutcome {
+        let mut error_slot: Option<anyhow::Error> = None;
+        let tlb_ptr = memory.jit_tlb_ptr();
+        let initial_rev = memory.code_revision;
+        let mut ctx = JitContext {
+            regs: [
+                state.regs[0],
+                state.regs[1],
+                state.regs[2],
+                state.regs[3],
+                state.regs[4],
+                state.regs[5],
+                state.regs[6],
+                state.regs[7],
+            ],
+            mmx: state.mmx,
+            eflags: state.flags.materialize(),
+            status: STATUS_OK,
+            steps_remaining: (STEP_LIMIT.saturating_sub(state.steps)) as i64,
+            exit_ip: state.ip,
+            _pad: 0,
+            tlb: tlb_ptr,
+            cpu: std::ptr::from_mut(state),
+            memory: std::ptr::from_mut(memory),
+            error: std::ptr::from_mut(&mut error_slot),
+            code_revision: initial_rev,
+            cold_ops: self.cold_ops.as_ptr(),
+            _marker: PhantomData,
+        };
+
+        let entry = self.buffer.entry();
+        // SAFETY: `ctx` is live and properly aligned for the entire call;
+        // `JitRegion` owns `buffer` and `cold_ops` for the call duration.
+        unsafe {
+            entry(std::ptr::from_mut(&mut ctx));
+        }
+
+        state.regs[..8].copy_from_slice(&ctx.regs);
+        state.regs[8] = 0;
+        state.mmx = ctx.mmx;
+        state.flags = FlagState::Materialized(ctx.eflags);
+        let remaining = ctx.steps_remaining.max(0) as u64;
+        state.steps = STEP_LIMIT.saturating_sub(remaining);
+        state.ip = ctx.exit_ip;
+
+        match ctx.status {
+            STATUS_RETURNED => JitOutcome::Returned,
+            STATUS_CONTINUE => JitOutcome::ContinueAt(ctx.exit_ip),
+            STATUS_SMC => JitOutcome::Smc(ctx.exit_ip),
+            STATUS_STEP_LIMIT => JitOutcome::StepLimit(ctx.exit_ip),
+            _ => {
+                let err = error_slot.unwrap_or_else(|| {
+                    anyhow::anyhow!("native x86 JIT failed at {:#x}", ctx.exit_ip)
+                });
+                JitOutcome::Error(err)
+            }
+        }
+    }
+}
+
+/// Slow-path memory read called from JIT on TLB miss or flag-bank access.
+pub(super) extern "C" fn helper_read(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    addr: u64,
+    width_bytes: u64,
+    fault_ip: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let memory = unsafe { &mut *ctx.memory };
+    let Some(width) = Width::from_bytes(width_bytes as usize) else {
+        ctx.status = STATUS_ERROR;
+        ctx.exit_ip = fault_ip as u32;
+        unsafe {
+            *ctx.error = Some(anyhow::anyhow!(
+                "native x86 {:#x}: invalid read width",
+                fault_ip as u32
+            ));
+        }
+        return 0;
+    };
+    match memory.read(addr as u32, width) {
+        Ok(value) => value,
+        Err(err) => {
+            ctx.status = STATUS_ERROR;
+            ctx.exit_ip = fault_ip as u32;
+            unsafe {
+                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
+            }
+            0
+        }
+    }
+}
+
+/// Slow-path memory write called from JIT on TLB miss, CoW promotion, flag access, or SMC.
+/// `width_and_ip` packs `(fault_ip << 32) | width_bytes`.
+pub(super) extern "C" fn helper_write(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    addr: u64,
+    width_and_ip: u64,
+    value: u64,
+) {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let memory = unsafe { &mut *ctx.memory };
+    let width_bytes = (width_and_ip & 0xffff_ffff) as usize;
+    let fault_ip = (width_and_ip >> 32) as u32;
+    let Some(width) = Width::from_bytes(width_bytes) else {
+        ctx.status = STATUS_ERROR;
+        ctx.exit_ip = fault_ip;
+        unsafe {
+            *ctx.error = Some(anyhow::anyhow!(
+                "native x86 {fault_ip:#x}: invalid write width"
+            ));
+        }
+        return;
+    };
+    match memory.write_for_jit(addr as u32, width, value) {
+        Ok(()) => {
+            if memory.code_revision != ctx.code_revision {
+                ctx.status = STATUS_SMC;
+            }
+        }
+        Err(err) => {
+            ctx.status = STATUS_ERROR;
+            ctx.exit_ip = fault_ip;
+            unsafe {
+                *ctx.error = Some(err.context(format!("native x86 {fault_ip:#x}")));
+            }
+        }
+    }
+}
+
+/// Cold instruction fallback called from JIT (all guest regs/mmx/eflags/steps synced in `ctx`).
+pub(super) extern "C" fn helper_cold(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    cold_index: u64,
+    fault_ip: u64,
+    _unused: u64,
+) {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let cpu = unsafe { &mut *ctx.cpu };
+    let memory = unsafe { &mut *ctx.memory };
+    let cold_op = unsafe { &*ctx.cold_ops.add(cold_index as usize) };
+
+    cpu.regs[..8].copy_from_slice(&ctx.regs);
+    cpu.regs[8] = 0;
+    cpu.mmx = ctx.mmx;
+    cpu.flags = FlagState::Materialized(ctx.eflags);
+    let remaining = ctx.steps_remaining.max(0) as u64;
+    cpu.steps = STEP_LIMIT.saturating_sub(remaining);
+
+    let result = cpu.exec_cold(cold_op, memory);
+
+    ctx.regs.copy_from_slice(&cpu.regs[..8]);
+    ctx.mmx = cpu.mmx;
+    ctx.eflags = cpu.flags.materialize();
+    ctx.steps_remaining = (STEP_LIMIT.saturating_sub(cpu.steps)) as i64;
+
+    match result {
+        Ok(()) => {
+            if memory.code_revision != ctx.code_revision {
+                ctx.status = STATUS_SMC;
+            }
+        }
+        Err(err) => {
+            ctx.status = STATUS_ERROR;
+            ctx.exit_ip = fault_ip as u32;
+            unsafe {
+                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
+            }
+        }
+    }
+}
+
+/// Exact shift-with-flags helper for `Shl/Shr/Sar { flags: true }` preserving AF and OF when count != 1.
+/// `op_and_count` packs `(ShiftOp as u8) | ((count as u64) << 8)`.
+pub(super) extern "C" fn helper_shift_flags(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    op_and_count: u64,
+    reg_index: u64,
+    _unused: u64,
+) {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let op_kind = (op_and_count & 0xff) as u8;
+    let count = ((op_and_count >> 8) & 31) as u32;
+    let slot = (reg_index as usize) & 7;
+    let v = ctx.regs[slot];
+    let (res, cf, of_one) = if op_kind == ShiftOp::Shl as u8 {
+        let res = v << count;
+        let cf = (v & (1u32 << (32 - count))) != 0;
+        let of = ((res & 0x8000_0000) != 0) ^ cf;
+        (res, cf, of)
+    } else if op_kind == ShiftOp::Shr as u8 {
+        let res = v >> count;
+        let cf = (v & (1u32 << (count - 1))) != 0;
+        let of = (v & 0x8000_0000) != 0;
+        (res, cf, of)
+    } else {
+        let res = ((v as i32) >> count) as u32;
+        let cf = (((v as i32) >> (count - 1)) & 1) != 0;
+        (res, cf, false)
+    };
+    ctx.regs[slot] = res;
+    let mut bits = (ctx.eflags & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
+    if cf {
+        bits |= CF;
+    }
+    if count == 1 {
+        bits &= !OF;
+        if of_one {
+            bits |= OF;
+        }
+    }
+    ctx.eflags = bits;
+}
+
+/// Deferred terminator trap helper.
+pub(super) extern "C" fn helper_trap(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    fault_ip: u64,
+    msg_ptr: u64,
+    msg_len: u64,
+) {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let bytes = unsafe { std::slice::from_raw_parts(msg_ptr as *const u8, msg_len as usize) };
+    let msg = std::str::from_utf8(bytes).unwrap_or("unsupported native x86 instruction");
+    ctx.status = STATUS_ERROR;
+    ctx.exit_ip = fault_ip as u32;
+    unsafe {
+        *ctx.error = Some(anyhow::anyhow!("native x86 {:#x}: {msg}", fault_ip as u32));
+    }
+}
+
+/// Helper for indirect jump/call operand read (only used when terminator is JumpIndirect/CallIndirect).
+pub(super) extern "C" fn helper_read_reg_view(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    slot_shift_width: u64,
+    _a2: u64,
+    _a3: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let slot = (slot_shift_width & 7) as usize;
+    let shift = ((slot_shift_width >> 8) & 31) as u32;
+    let width = match (slot_shift_width >> 16) & 7 {
+        1 => IntWidth::Byte,
+        2 => IntWidth::Word,
+        _ => IntWidth::Dword,
+    };
+    let _ = RegSlot::EAX;
+    u64::from((ctx.regs[slot] >> shift) & width.mask32())
+}

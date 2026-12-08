@@ -8,9 +8,9 @@ pub(super) const STACK_SIZE: usize = 64 * 1024;
 pub(super) const FLAGS_BASE: u32 = STACK_BASE + STACK_SIZE as u32;
 const MAPPED_LIMIT: usize = 256 * 1024 * 1024;
 
-const PAGE_SHIFT: u32 = 12;
+pub(super) const PAGE_SHIFT: u32 = 12;
 const TLB_BITS: u32 = 8;
-const TLB_SIZE: usize = 1 << TLB_BITS;
+pub(super) const TLB_SIZE: usize = 1 << TLB_BITS;
 const INVALID_PAGE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,7 +118,45 @@ impl Segment<'_> {
     fn fast_writable(&self) -> bool {
         self.storage.is_owned() && !self.executable
     }
+    #[inline(always)]
+    fn jit_writable(&self) -> bool {
+        self.fast_writable()
+            && match self.backing {
+                Backing::Stack => true,
+                Backing::Vm => self.dirty_start == 0 && self.dirty_end == self.storage.len(),
+                Backing::Flags => false,
+            }
+    }
 }
+
+/// Flat 32-byte TLB entry read directly by JIT-compiled code.
+/// Invariant: whenever `page != u32::MAX`, `host_ptr` points to a live buffer
+/// of `seg_len` bytes at guest `seg_base`. `writable == 1` only when storage is
+/// `Owned`, `!executable`, and dirty tracking is already covered (`Stack` or full-dirty `Vm`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct JitTlbEntry {
+    pub page: u32,
+    pub writable: u32,
+    pub seg_base: u32,
+    pub seg_len: u32,
+    pub host_ptr: *mut u8,
+    pub _pad: usize,
+}
+#[cfg(target_arch = "x86_64")]
+impl JitTlbEntry {
+    const EMPTY: Self = Self {
+        page: INVALID_PAGE,
+        writable: 0,
+        seg_base: 0,
+        seg_len: 0,
+        host_ptr: std::ptr::null_mut(),
+        _pad: 0,
+    };
+}
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(std::mem::size_of::<JitTlbEntry>() == 32);
 
 /// Direct-mapped software TLB entry for non-flag segments.
 /// Invariant: every valid entry refers to a mapped, non-flag segment at
@@ -154,6 +192,8 @@ pub(super) struct Memory<'a> {
     vm: &'a BinaryVm,
     segments: Vec<Segment<'a>>,
     tlb: [TlbEntry; TLB_SIZE],
+    #[cfg(target_arch = "x86_64")]
+    jit_tlb: [JitTlbEntry; TLB_SIZE],
     mapped: usize,
     pub code_revision: u64,
 }
@@ -184,28 +224,54 @@ impl<'a> Memory<'a> {
                 },
             ],
             tlb: [TlbEntry::EMPTY; TLB_SIZE],
+            #[cfg(target_arch = "x86_64")]
+            jit_tlb: [JitTlbEntry::EMPTY; TLB_SIZE],
             mapped: STACK_SIZE + CELLS * 4,
             code_revision: 0,
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub fn jit_tlb_ptr(&mut self) -> *mut JitTlbEntry {
+        self.jit_tlb.as_mut_ptr()
     }
 
     #[inline(always)]
     fn insert_tlb(&mut self, address: u32, segment_id: SegmentId) {
         let segment = &self.segments[segment_id.0];
         let page = address >> PAGE_SHIFT;
-        self.tlb[tlb_index(page)] = TlbEntry {
+        let idx = tlb_index(page);
+        let seg_len = segment.storage.len();
+        self.tlb[idx] = TlbEntry {
             page,
             segment: segment_id,
             seg_base: segment.base,
-            seg_len: segment.storage.len(),
+            seg_len,
             fast_writable: segment.fast_writable(),
         };
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.jit_tlb[idx] = JitTlbEntry {
+                page,
+                writable: u32::from(segment.jit_writable()),
+                seg_base: segment.base,
+                seg_len: seg_len as u32,
+                host_ptr: segment.storage.as_slice().as_ptr().cast_mut(),
+                _pad: 0,
+            };
+        }
     }
 
     fn invalidate_tlb_for(&mut self, segment_id: SegmentId) {
-        for entry in &mut self.tlb {
+        for (idx, entry) in self.tlb.iter_mut().enumerate() {
             if entry.page != INVALID_PAGE && entry.segment == segment_id {
                 entry.fast_writable = false;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // Clear JIT entry so stale host_ptr or writable bit can never be used.
+                    self.jit_tlb[idx] = JitTlbEntry::EMPTY;
+                }
             }
         }
     }
@@ -460,6 +526,7 @@ impl<'a> Memory<'a> {
             return Ok(());
         }
         let (id, offset) = self.locate_slow(address, len)?;
+        let was_owned = self.segments[id.0].storage.is_owned();
         let segment = &mut self.segments[id.0];
         let bytes = segment.storage.make_owned();
         bytes[offset..offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
@@ -468,6 +535,45 @@ impl<'a> Memory<'a> {
             self.code_revision = self.code_revision.wrapping_add(1);
         }
         segment.mark_dirty(offset, len);
+        if !was_owned {
+            self.invalidate_tlb_for(id);
+        }
+        self.insert_tlb(address, id);
+        Ok(())
+    }
+
+    /// Slow-path write invoked from JIT code: promotes non-executable `Vm` segments
+    /// to full-dirty owned buffers so all subsequent writes hit the fast JIT TLB.
+    #[cfg(target_arch = "x86_64")]
+    pub fn write_for_jit(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
+        let len = width.bytes();
+        if let Some(offset) = self.flag_offset(address, len)? {
+            for byte in 0..len {
+                self.write_u32(
+                    FLAGS_BASE + ((offset + byte) * 4) as u32,
+                    ((value >> (byte * 8)) & 255) as u32,
+                )?;
+            }
+            return Ok(());
+        }
+        let (id, offset) = self.locate_slow(address, len)?;
+        let was_owned = self.segments[id.0].storage.is_owned();
+        let segment = &mut self.segments[id.0];
+        let seg_len = segment.storage.len();
+        let bytes = segment.storage.make_owned();
+        bytes[offset..offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
+        let executable = segment.executable;
+        if executable {
+            self.code_revision = self.code_revision.wrapping_add(1);
+            segment.mark_dirty(offset, len);
+        } else if matches!(segment.backing, Backing::Vm) {
+            segment.mark_dirty(0, seg_len);
+        } else {
+            segment.mark_dirty(offset, len);
+        }
+        if !was_owned {
+            self.invalidate_tlb_for(id);
+        }
         self.insert_tlb(address, id);
         Ok(())
     }
@@ -495,13 +601,18 @@ impl<'a> Memory<'a> {
             if !disjoint {
                 return Ok(false);
             }
+            let was_owned = self.segments[dst_id.0].storage.is_owned();
             let segment = &mut self.segments[dst_id.0];
             let bytes = segment.storage.make_owned();
             bytes.copy_within(src_off..src_off + byte_len, dst_off);
             segment.mark_dirty(dst_off, byte_len);
+            if !was_owned {
+                self.invalidate_tlb_for(dst_id);
+            }
             self.insert_tlb(dst, dst_id);
             return Ok(true);
         }
+        let was_owned = self.segments[dst_id.0].storage.is_owned();
         let _ = self.segments[dst_id.0].storage.make_owned();
         let (src_seg, dst_seg) = if src_id.0 < dst_id.0 {
             let (left, right) = self.segments.split_at_mut(dst_id.0);
@@ -514,6 +625,9 @@ impl<'a> Memory<'a> {
         let dst_bytes = dst_seg.storage.make_owned();
         dst_bytes[dst_off..dst_off + byte_len].copy_from_slice(src_slice);
         dst_seg.mark_dirty(dst_off, byte_len);
+        if !was_owned {
+            self.invalidate_tlb_for(dst_id);
+        }
         self.insert_tlb(dst, dst_id);
         Ok(true)
     }
@@ -536,6 +650,7 @@ impl<'a> Memory<'a> {
         if self.segments[dst_id.0].executable {
             return Ok(false);
         }
+        let was_owned = self.segments[dst_id.0].storage.is_owned();
         let segment = &mut self.segments[dst_id.0];
         let bytes = segment.storage.make_owned();
         let target = &mut bytes[dst_off..dst_off + byte_len];
@@ -556,6 +671,9 @@ impl<'a> Memory<'a> {
             Width::Qword => return Ok(false),
         }
         segment.mark_dirty(dst_off, byte_len);
+        if !was_owned {
+            self.invalidate_tlb_for(dst_id);
+        }
         self.insert_tlb(dst, dst_id);
         Ok(true)
     }
