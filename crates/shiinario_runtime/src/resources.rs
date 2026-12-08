@@ -2527,6 +2527,27 @@ mod tests {
         );
     }
     #[test]
+    fn raw_image_memory_includes_zeroed_trailing_guard_row_for_bilinear_taps() {
+        let mut resources = Resources::default();
+        resources.create_image(10, 4, 3, 4, 1).unwrap();
+        let stride = resources.image_stride(10, 0).unwrap() as usize;
+        let (memory, last_pixel_offset) = resources.image_pixels(10, 0, [3, 2]).unwrap();
+        // Bilinear 2x2 taps at the bottom-right pixel read +4, +stride, and +stride+4.
+        assert_eq!(memory.read(last_pixel_offset + 4, 4).unwrap(), [0; 4]);
+        assert_eq!(memory.read(last_pixel_offset + stride, 4).unwrap(), [0; 4]);
+        assert_eq!(
+            memory.read(last_pixel_offset + stride + 4, 4).unwrap(),
+            [0; 4]
+        );
+        // Writing pixel (0, 0) round-trips through `sync_raw_images` with exact dimensions.
+        let (_, first_offset) = resources.image_pixels(10, 0, [0, 0]).unwrap();
+        memory.write(first_offset, &[255, 10, 20, 30]).unwrap();
+        resources.sync_raw_images().unwrap();
+        let surface = resources.frame(10, 0).unwrap().surface;
+        assert_eq!((surface.width, surface.height), (4, 3));
+        assert_eq!(&surface.rgba[..4], &[30, 20, 10, 255]);
+    }
+    #[test]
     fn clearing_surface_zeros_pixels_and_row_padding_in_shared_memory() {
         let mut resources = Resources::default();
         resources.create_surface(1, 1, 2, 0).unwrap();

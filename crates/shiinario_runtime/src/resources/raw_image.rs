@@ -7,11 +7,12 @@ pub(super) struct RawFrame {
     size: [u32; 2],
     bpp: usize,
     pub stride: usize,
+    pixel_bytes: usize,
     synced: Cell<u64>,
 }
 impl RawFrame {
     pub fn surface(&self) -> Result<Surface> {
-        let bytes = self.memory.read(0, self.memory.len())?;
+        let bytes = self.memory.read(0, self.pixel_bytes)?;
         let mut rgba = Vec::with_capacity(self.size[0] as usize * self.size[1] as usize * 4);
         for row in bytes.chunks_exact(self.stride) {
             for pixel in row[8..].chunks_exact(self.bpp) {
@@ -29,7 +30,7 @@ impl RawFrame {
         })
     }
     fn store(&self, surface: &Surface) -> Result<()> {
-        let mut bytes = self.memory.read(0, self.memory.len())?;
+        let mut bytes = self.memory.read(0, self.pixel_bytes)?;
         for (row, pixels) in bytes
             .chunks_exact_mut(self.stride)
             .zip(surface.rgba.chunks_exact(self.size[0] as usize * 4))
@@ -110,7 +111,18 @@ impl Resources {
         let offset =
             position[1] as usize * stride + 8 + position[0] as usize * *bytes_per_pixel as usize;
         if !self.raw_frames.contains_key(&(image, frame)) {
-            let length = stride * surface.height as usize;
+            let pixel_bytes = stride
+                .checked_mul(surface.height as usize)
+                .context("raw image size overflow")?;
+            // Native x86 2x2 bilinear filters (e.g. subpixel shift/scale) read
+            // `[esi + 4]`, `[esi + stride]`, and `[esi + stride + 4]` even on
+            // the right/bottom border pixels. Provide one zeroed trailing guard
+            // row (+8 bytes) beyond the visible pixel rows so border taps stay
+            // in-bounds without affecting `RawFrame::surface()`.
+            let length = pixel_bytes
+                .checked_add(stride)
+                .and_then(|n| n.checked_add(8))
+                .context("raw image size overflow")?;
             ensure!(
                 self.resident + length <= LIMIT,
                 "raw image exceeds resource budget"
@@ -120,6 +132,7 @@ impl Resources {
                 size: [surface.width, surface.height],
                 bpp: *bytes_per_pixel as usize,
                 stride,
+                pixel_bytes,
                 synced: Cell::new(0),
             };
             // Native 410f70 stores the row flags/byte count and pixel count.
