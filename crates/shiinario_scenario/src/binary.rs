@@ -5040,37 +5040,52 @@ impl BinaryVm {
                 writes.push((destinations[0], dividend / divisor));
                 writes.push((destinations[1], dividend % divisor));
             },
-            0x01f4 | 0x01fe => scan::Layout::Conditional => {
+            0x01f4 | 0x01fe | 0x01ff => scan::Layout::Conditional => {
                 let left = self.read(&mut cursor)?;
                 let comparison = cursor.byte()?;
                 let right = self.read(&mut cursor)?;
                 let target = cursor.dword()? as usize;
                 ensure!(
-                    opcode != 0x01fe || comparison <= 5,
-                    "unsupported signed comparison {comparison:#x}"
+                    opcode == 0x01f4 || comparison <= 5,
+                    "unsupported comparison {comparison:#x} for opcode {opcode:#06x}"
                 );
-                // 0x1f4 compares unsigned; 0x1fe compares signed. Predicates are
-                // the jump condition (the inverse of a compiler's source 'if').
-                let less = if opcode == 0x1f4 {
-                    left < right
+                // 0x1f4 compares unsigned, 0x1fe compares signed, and 0x1ff compares
+                // IEEE-754 f32 bits. Predicates are the jump condition (the inverse
+                // of a compiler's source 'if').
+                let branch = if opcode == 0x01ff {
+                    let a = f32::from_bits(left);
+                    let b = f32::from_bits(right);
+                    match comparison {
+                        0 => a != b,
+                        1 => a == b,
+                        2 => a < b,
+                        3 => a <= b,
+                        4 => a > b,
+                        5 => a >= b,
+                        _ => unreachable!("validated float comparison"),
+                    }
                 } else {
-                    (left as i32) < (right as i32)
-                };
-                let greater = if opcode == 0x1f4 {
-                    left > right
-                } else {
-                    (left as i32) > (right as i32)
-                };
-                let branch = match comparison {
-                    0 => left != right,
-                    1 => left == right,
-                    2 => less,
-                    3 => !greater,
-                    4 => greater,
-                    5 => !less,
-                    6 => left & right == 0,
-                    7 => left == 0 && right == 0,
-                    _ => bail!("unsupported comparison {comparison:#x}"),
+                    let less = if opcode == 0x1f4 {
+                        left < right
+                    } else {
+                        (left as i32) < (right as i32)
+                    };
+                    let greater = if opcode == 0x1f4 {
+                        left > right
+                    } else {
+                        (left as i32) > (right as i32)
+                    };
+                    match comparison {
+                        0 => left != right,
+                        1 => left == right,
+                        2 => less,
+                        3 => !greater,
+                        4 => greater,
+                        5 => !less,
+                        6 => left & right == 0,
+                        7 => left == 0 && right == 0,
+                        _ => bail!("unsupported comparison {comparison:#x}"),
+                    }
                 };
                 if branch {
                     ensure!(
