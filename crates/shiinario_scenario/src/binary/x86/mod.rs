@@ -1,23 +1,26 @@
 //! Bounded 32-bit x86 interpretation for SCN 0276. No native host code executes.
+mod ir;
+mod lower;
 mod memory;
-mod prepared;
 mod simd;
+
 use super::{BinaryVm, MemoryRange, task_bank_base};
 use anyhow::{Context, Result, bail, ensure};
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
+use ir::{
+    AluOp, BlockId, ColdOp, CompiledBlock, Cond, IntWidth, LogicOp, LoopKind, MicroOp, Operand,
+    RegSlot, RegView, ShiftOp, StringOp, Terminator,
+};
 use memory::{FLAGS_BASE, Memory, STACK_BASE, STACK_SIZE};
-use prepared::{Operand, Prepared};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
-#[cfg(test)]
-#[path = "/tmp/shiinario-x86-reference/mod.rs"]
-mod reference_probe;
-#[cfg(test)]
-use super::{CELLS, bank_base};
 
 const RETURN: u32 = 0xffff_fff0;
 const STEP_LIMIT: u64 = 100_000_000;
+const DECODE_LIMIT: usize = 16384;
+const MAX_BLOCK_LEN: usize = 64;
+
 const CF: u32 = 1;
 const PF: u32 = 4;
 const AF: u32 = 16;
@@ -25,19 +28,152 @@ const ZF: u32 = 64;
 const SF: u32 = 128;
 const DF: u32 = 1024;
 const OF: u32 = 2048;
-const EAX: usize = 0;
-const ECX: usize = 1;
-const EDX: usize = 2;
-const ESP: usize = 4;
-const EBP: usize = 5;
-const ESI: usize = 6;
-const EDI: usize = 7;
+const ALU_FLAG_MASK: u32 = CF | PF | AF | ZF | SF | OF;
+
+#[derive(Default)]
+struct AddrHasher(u64);
+impl Hasher for AddrHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+type AddrMap<V> = HashMap<u32, V, BuildHasherDefault<AddrHasher>>;
+
+/// Persistent cross-call block cache owned by `BinaryVm`.
+/// Invariant: cached blocks are reused only after verifying every decoded code
+/// byte slice still matches VM memory identically.
+#[derive(Default)]
+pub(super) struct CodeCache {
+    blocks: Vec<CompiledBlock>,
+    index: AddrMap<BlockId>,
+    verified_slices: Vec<(u32, Box<[u8]>)>,
+    decoded_instructions: usize,
+}
+impl CodeCache {
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.index.clear();
+        self.verified_slices.clear();
+        self.decoded_instructions = 0;
+    }
+
+    fn verify_against(&mut self, memory: &mut Memory<'_>) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let still_valid = self
+            .verified_slices
+            .iter()
+            .all(|(addr, bytes)| memory.verify_executable_bytes(*addr, bytes));
+        if !still_valid {
+            self.clear();
+        }
+    }
+
+    fn get_or_compile(
+        &mut self,
+        start_ip: u32,
+        memory: &mut Memory<'_>,
+        call_decoded: &mut usize,
+    ) -> Result<BlockId> {
+        if let Some(&id) = self.index.get(&start_ip) {
+            return Ok(id);
+        }
+        if self.decoded_instructions + MAX_BLOCK_LEN > DECODE_LIMIT && *call_decoded == 0 {
+            self.clear();
+        }
+        let mut instructions = Vec::with_capacity(16);
+        let mut raw_bytes = Vec::with_capacity(64);
+        let mut address = start_ip;
+        let mut finished = false;
+        while !finished && instructions.len() < MAX_BLOCK_LEN {
+            match decode_one(address, memory, call_decoded) {
+                Ok((instruction, byte_len)) => {
+                    let bytes = memory.instruction(address)?;
+                    raw_bytes.extend_from_slice(&bytes[..byte_len]);
+                    address = instruction.next_ip32();
+                    finished = instruction.flow_control() != FlowControl::Next;
+                    instructions.push(instruction);
+                }
+                Err(error) => {
+                    if instructions.is_empty() {
+                        return Err(error);
+                    }
+                    // Report a later decode failure only after earlier steps run.
+                    finished = true;
+                }
+            }
+        }
+        let compiled = lower::lower_block(&instructions);
+        let id = BlockId(self.blocks.len() as u32);
+        self.decoded_instructions += instructions.len();
+        self.verified_slices
+            .push((start_ip, raw_bytes.into_boxed_slice()));
+        self.blocks.push(compiled);
+        self.index.insert(start_ip, id);
+        Ok(id)
+    }
+
+    fn patch_edge(&mut self, from: BlockId, edge: EdgeSlot, to: BlockId) {
+        let term = &mut self.blocks[from.0 as usize].terminator;
+        match (term, edge) {
+            (Terminator::Fallthrough { target, .. }, EdgeSlot::Primary)
+            | (Terminator::JumpDirect { target, .. }, EdgeSlot::Primary)
+            | (Terminator::CallDirect { target, .. }, EdgeSlot::Primary) => {
+                *target = Some(to);
+            }
+            (Terminator::Branch { taken, .. }, EdgeSlot::Taken)
+            | (Terminator::Loop { taken, .. }, EdgeSlot::Taken) => {
+                *taken = Some(to);
+            }
+            (Terminator::Branch { fallthrough, .. }, EdgeSlot::Fallthrough)
+            | (Terminator::Loop { fallthrough, .. }, EdgeSlot::Fallthrough) => {
+                *fallthrough = Some(to);
+            }
+            _ => {}
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
-struct RegisterView {
-    slot: usize,
-    width: usize,
-    shift: u32,
+enum EdgeSlot {
+    Primary,
+    Taken,
+    Fallthrough,
+}
+
+fn decode_one(
+    address: u32,
+    memory: &mut Memory<'_>,
+    call_decoded: &mut usize,
+) -> Result<(Instruction, usize)> {
+    ensure!(
+        *call_decoded < DECODE_LIMIT,
+        "native x86 decoded instruction limit exceeded"
+    );
+    let bytes = memory.instruction(address)?;
+    let instruction = Decoder::with_ip(32, bytes, u64::from(address), DecoderOptions::NONE).decode();
+    ensure!(
+        !instruction.is_invalid(),
+        "invalid native x86 instruction at {address:#x}"
+    );
+    ensure!(
+        !instruction.has_lock_prefix(),
+        "native x86 LOCK is unsupported"
+    );
+    *call_decoded += 1;
+    Ok((instruction, instruction.len()))
 }
 
 pub(super) enum Write {
@@ -57,72 +193,1527 @@ impl Write {
         }
     }
 }
-fn register_view(register: Register) -> Result<RegisterView> {
-    use Register::*;
-    let (slot, width, shift) = match register {
-        EAX => (0, 4, 0),
-        ECX => (1, 4, 0),
-        EDX => (2, 4, 0),
-        EBX => (3, 4, 0),
-        ESP => (4, 4, 0),
-        EBP => (5, 4, 0),
-        ESI => (6, 4, 0),
-        EDI => (7, 4, 0),
-        AX => (0, 2, 0),
-        CX => (1, 2, 0),
-        DX => (2, 2, 0),
-        BX => (3, 2, 0),
-        SP => (4, 2, 0),
-        BP => (5, 2, 0),
-        SI => (6, 2, 0),
-        DI => (7, 2, 0),
-        AL => (0, 1, 0),
-        CL => (1, 1, 0),
-        DL => (2, 1, 0),
-        BL => (3, 1, 0),
-        AH => (0, 1, 8),
-        CH => (1, 1, 8),
-        DH => (2, 1, 8),
-        BH => (3, 1, 8),
-        _ => bail!("unsupported native x86 register {register:?}"),
-    };
-    Ok(RegisterView { slot, width, shift })
-}
-fn mask(width: usize) -> u64 {
-    if width == 8 {
-        u64::MAX
-    } else {
-        (1u64 << (width * 8)) - 1
+
+#[inline(always)]
+fn zsp_bits(value: u32, width: IntWidth) -> u32 {
+    let mut bits = 0u32;
+    if value == 0 {
+        bits |= ZF;
     }
-}
-fn signed(value: u64, width: usize) -> i64 {
-    ((value << (64 - width * 8)) as i64) >> (64 - width * 8)
+    if (value & width.sign_bit32()) != 0 {
+        bits |= SF;
+    }
+    if (value as u8).count_ones().is_multiple_of(2) {
+        bits |= PF;
+    }
+    bits
 }
 
-struct Cpu<'a> {
-    memory: Memory<'a>,
-    registers: [u32; 8],
+/// Lazy arithmetic EFLAGS representation (DF is stored separately).
+/// Invariant: `a`, `b`, `res` are masked to `width.mask32()`.
+#[derive(Clone, Copy, Debug)]
+enum FlagState {
+    Materialized(u32),
+    Add {
+        a: u32,
+        b: u32,
+        res: u32,
+        width: IntWidth,
+    },
+    Sub {
+        a: u32,
+        b: u32,
+        res: u32,
+        width: IntWidth,
+    },
+    Inc {
+        a: u32,
+        res: u32,
+        width: IntWidth,
+        cf: bool,
+    },
+    Dec {
+        a: u32,
+        res: u32,
+        width: IntWidth,
+        cf: bool,
+    },
+    Logic {
+        res: u32,
+        width: IntWidth,
+    },
+}
+impl FlagState {
+    #[inline(always)]
+    fn cf(self) -> bool {
+        match self {
+            Self::Materialized(bits) => (bits & CF) != 0,
+            Self::Add { a, b, width, .. } => u64::from(a) + u64::from(b) > width.mask64(),
+            Self::Sub { a, b, .. } => a < b,
+            Self::Inc { cf, .. } | Self::Dec { cf, .. } => cf,
+            Self::Logic { .. } => false,
+        }
+    }
+
+    #[inline(always)]
+    fn zf(self) -> bool {
+        match self {
+            Self::Materialized(bits) => (bits & ZF) != 0,
+            Self::Add { res, .. }
+            | Self::Sub { res, .. }
+            | Self::Inc { res, .. }
+            | Self::Dec { res, .. }
+            | Self::Logic { res, .. } => res == 0,
+        }
+    }
+
+    #[inline(always)]
+    fn sf(self) -> bool {
+        match self {
+            Self::Materialized(bits) => (bits & SF) != 0,
+            Self::Add { res, width, .. }
+            | Self::Sub { res, width, .. }
+            | Self::Inc { res, width, .. }
+            | Self::Dec { res, width, .. }
+            | Self::Logic { res, width } => (res & width.sign_bit32()) != 0,
+        }
+    }
+
+    #[inline]
+    fn materialize(self) -> u32 {
+        match self {
+            Self::Materialized(bits) => bits,
+            Self::Add { a, b, res, width } => {
+                let mut bits = zsp_bits(res, width);
+                if u64::from(a) + u64::from(b) > width.mask64() {
+                    bits |= CF;
+                }
+                if (!(a ^ b) & (a ^ res) & width.sign_bit32()) != 0 {
+                    bits |= OF;
+                }
+                if ((a ^ b ^ res) & 16) != 0 {
+                    bits |= AF;
+                }
+                bits
+            }
+            Self::Sub { a, b, res, width } => {
+                let mut bits = zsp_bits(res, width);
+                if a < b {
+                    bits |= CF;
+                }
+                if ((a ^ b) & (a ^ res) & width.sign_bit32()) != 0 {
+                    bits |= OF;
+                }
+                if ((a ^ b ^ res) & 16) != 0 {
+                    bits |= AF;
+                }
+                bits
+            }
+            Self::Inc { a, res, width, cf } => {
+                let mut bits = zsp_bits(res, width);
+                if cf {
+                    bits |= CF;
+                }
+                if (!(a ^ 1) & (a ^ res) & width.sign_bit32()) != 0 {
+                    bits |= OF;
+                }
+                if ((a ^ 1 ^ res) & 16) != 0 {
+                    bits |= AF;
+                }
+                bits
+            }
+            Self::Dec { a, res, width, cf } => {
+                let mut bits = zsp_bits(res, width);
+                if cf {
+                    bits |= CF;
+                }
+                if ((a ^ 1) & (a ^ res) & width.sign_bit32()) != 0 {
+                    bits |= OF;
+                }
+                if ((a ^ 1 ^ res) & 16) != 0 {
+                    bits |= AF;
+                }
+                bits
+            }
+            Self::Logic { res, width } => zsp_bits(res, width),
+        }
+    }
+
+    #[inline(always)]
+    fn eval_cond(self, cond: Cond, regs: &[u32; 9]) -> bool {
+        use Cond::*;
+        match cond {
+            E => self.zf(),
+            Ne => !self.zf(),
+            B => self.cf(),
+            Ae => !self.cf(),
+            Be => match self {
+                Self::Sub { a, b, .. } => a <= b,
+                _ => self.cf() || self.zf(),
+            },
+            A => match self {
+                Self::Sub { a, b, .. } => a > b,
+                _ => !self.cf() && !self.zf(),
+            },
+            L => match self {
+                Self::Sub { a, b, width, .. } => width.signed(a) < width.signed(b),
+                Self::Logic { res, width } => (res & width.sign_bit32()) != 0,
+                _ => {
+                    let f = self.materialize();
+                    ((f & SF) != 0) != ((f & OF) != 0)
+                }
+            },
+            Ge => match self {
+                Self::Sub { a, b, width, .. } => width.signed(a) >= width.signed(b),
+                Self::Logic { res, width } => (res & width.sign_bit32()) == 0,
+                _ => {
+                    let f = self.materialize();
+                    ((f & SF) != 0) == ((f & OF) != 0)
+                }
+            },
+            Le => match self {
+                Self::Sub { a, b, width, .. } => width.signed(a) <= width.signed(b),
+                Self::Logic { res, width } => res == 0 || (res & width.sign_bit32()) != 0,
+                _ => {
+                    let f = self.materialize();
+                    (f & ZF) != 0 || (((f & SF) != 0) != ((f & OF) != 0))
+                }
+            },
+            G => match self {
+                Self::Sub { a, b, width, .. } => width.signed(a) > width.signed(b),
+                Self::Logic { res, width } => res != 0 && (res & width.sign_bit32()) == 0,
+                _ => {
+                    let f = self.materialize();
+                    (f & ZF) == 0 && (((f & SF) != 0) == ((f & OF) != 0))
+                }
+            },
+            S => self.sf(),
+            Ns => !self.sf(),
+            O => (self.materialize() & OF) != 0,
+            No => (self.materialize() & OF) == 0,
+            P => (self.materialize() & PF) != 0,
+            Np => (self.materialize() & PF) == 0,
+            Ecxz => regs[RegSlot::ECX.index()] == 0,
+            Cxz => (regs[RegSlot::ECX.index()] as u16) == 0,
+        }
+    }
+}
+
+struct CpuState {
+    /// Registers 0..8 are EAX..EDI; slot 8 is invariant 0 for branchless `MemAddr`.
+    regs: [u32; 9],
     mmx: [u64; 8],
-    flags: u32,
+    flags: FlagState,
+    df: bool,
+    extra_flags: u32,
     ip: u32,
     steps: u64,
-    cache: BTreeMap<u32, Arc<[Prepared]>>,
-    decoded: usize,
-    code_revision: u64,
 }
+impl CpuState {
+    fn new(entry_ip: u32) -> Self {
+        Self {
+            regs: [0; 9],
+            mmx: [0; 8],
+            flags: FlagState::Materialized(0),
+            df: false,
+            extra_flags: 0x202,
+            ip: entry_ip,
+            steps: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn charge(&mut self) -> Result<()> {
+        ensure!(
+            self.steps < STEP_LIMIT,
+            "native x86 execution exceeds {STEP_LIMIT} steps"
+        );
+        self.steps += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn charge_many(&mut self, count: u64) -> Result<()> {
+        ensure!(
+            self.steps.checked_add(count).is_some_and(|s| s <= STEP_LIMIT),
+            "native x86 execution exceeds {STEP_LIMIT} steps"
+        );
+        self.steps += count;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn full_eflags(&self) -> u32 {
+        (self.extra_flags & !(ALU_FLAG_MASK | DF))
+            | self.flags.materialize()
+            | if self.df { DF } else { 0 }
+            | 2
+    }
+
+    #[inline(always)]
+    fn set_full_eflags(&mut self, value: u32) {
+        let value = value | 2;
+        self.df = (value & DF) != 0;
+        self.flags = FlagState::Materialized(value & ALU_FLAG_MASK);
+        self.extra_flags = value & !(ALU_FLAG_MASK | DF);
+    }
+
+    #[inline(always)]
+    fn read_reg(&self, view: RegView) -> u32 {
+        (self.regs[view.slot.index()] >> view.shift) & view.width.mask32()
+    }
+
+    #[inline(always)]
+    fn write_reg(&mut self, view: RegView, value: u32) {
+        let bits = view.width.mask32() << view.shift;
+        let slot = &mut self.regs[view.slot.index()];
+        *slot = (*slot & !bits) | ((value << view.shift) & bits);
+    }
+
+    #[inline(always)]
+    fn read_op(&self, memory: &mut Memory<'_>, operand: Operand) -> Result<u64> {
+        match operand {
+            Operand::Reg(view) => Ok(u64::from(self.read_reg(view))),
+            Operand::Mmx(slot) => Ok(self.mmx[slot.index()]),
+            Operand::Mem(addr, width) => memory.read(addr.evaluate(&self.regs), width),
+            Operand::Imm(value, _) => Ok(value),
+        }
+    }
+
+    #[inline(always)]
+    fn write_op(&mut self, memory: &mut Memory<'_>, operand: Operand, value: u64) -> Result<()> {
+        match operand {
+            Operand::Reg(view) => {
+                self.write_reg(view, value as u32);
+                Ok(())
+            }
+            Operand::Mmx(slot) => {
+                self.mmx[slot.index()] = value;
+                Ok(())
+            }
+            Operand::Mem(addr, width) => memory.write(addr.evaluate(&self.regs), width, value),
+            Operand::Imm(_, _) => bail!("unsupported native x86 destination"),
+        }
+    }
+
+    #[inline(always)]
+    fn push32(&mut self, memory: &mut Memory<'_>, value: u32) -> Result<()> {
+        let esp = self.regs[RegSlot::ESP.index()].wrapping_sub(4);
+        self.regs[RegSlot::ESP.index()] = esp;
+        memory.write_u32(esp, value)
+    }
+
+    #[inline(always)]
+    fn pop32(&mut self, memory: &mut Memory<'_>) -> Result<u32> {
+        let esp = self.regs[RegSlot::ESP.index()];
+        let value = memory.read_u32(esp)?;
+        self.regs[RegSlot::ESP.index()] = esp.wrapping_add(4);
+        Ok(value)
+    }
+
+    #[inline(always)]
+    fn push(&mut self, memory: &mut Memory<'_>, value: u64, width: IntWidth) -> Result<()> {
+        let esp = self.regs[RegSlot::ESP.index()].wrapping_sub(width.bytes() as u32);
+        self.regs[RegSlot::ESP.index()] = esp;
+        memory.write(esp, width.to_width(), value)
+    }
+
+    #[inline(always)]
+    fn pop(&mut self, memory: &mut Memory<'_>, width: IntWidth) -> Result<u64> {
+        let esp = self.regs[RegSlot::ESP.index()];
+        let value = memory.read(esp, width.to_width())?;
+        self.regs[RegSlot::ESP.index()] = esp.wrapping_add(width.bytes() as u32);
+        Ok(value)
+    }
+
+    fn arithmetic_with_carry(
+        &mut self,
+        a: u32,
+        b: u32,
+        carry: bool,
+        width: IntWidth,
+        subtract: bool,
+        update_flags: bool,
+    ) -> u32 {
+        let mask = width.mask32();
+        let a = a & mask;
+        let b = b & mask;
+        if !carry {
+            let res = if subtract {
+                a.wrapping_sub(b) & mask
+            } else {
+                a.wrapping_add(b) & mask
+            };
+            if update_flags {
+                self.flags = if subtract {
+                    FlagState::Sub { a, b, res, width }
+                } else {
+                    FlagState::Add { a, b, res, width }
+                };
+            }
+            return res;
+        }
+        let amount = u64::from(b) + 1;
+        let a64 = u64::from(a);
+        let result64 = if subtract {
+            a64.wrapping_sub(amount)
+        } else {
+            a64 + amount
+        };
+        let res = (result64 as u32) & mask;
+        if update_flags {
+            let sign = width.sign_bit32();
+            let mut bits = zsp_bits(res, width);
+            let cf = if subtract {
+                a64 < amount
+            } else {
+                result64 > width.mask64()
+            };
+            if cf {
+                bits |= CF;
+            }
+            let of = if subtract {
+                ((a ^ b) & (a ^ res) & sign) != 0
+            } else {
+                (!(a ^ b) & (a ^ res) & sign) != 0
+            };
+            if of {
+                bits |= OF;
+            }
+            if ((a ^ b ^ res) & 16) != 0 {
+                bits |= AF;
+            }
+            self.flags = FlagState::Materialized(bits);
+        }
+        res
+    }
+
+    #[inline(always)]
+    fn exec_micro(
+        &mut self,
+        op: MicroOp,
+        cold: &[ColdOp],
+        memory: &mut Memory<'_>,
+    ) -> Result<()> {
+        match op {
+            MicroOp::Nop => Ok(()),
+            MicroOp::MovR32R32 { dst, src } => {
+                self.regs[dst.index()] = self.regs[src.index()];
+                Ok(())
+            }
+            MicroOp::MovR32Imm { dst, imm } => {
+                self.regs[dst.index()] = imm;
+                Ok(())
+            }
+            MicroOp::MovR32Mem32 { dst, addr } => {
+                self.regs[dst.index()] = memory.read_u32(addr.evaluate(&self.regs))?;
+                Ok(())
+            }
+            MicroOp::MovMem32R32 { addr, src } => {
+                memory.write_u32(addr.evaluate(&self.regs), self.regs[src.index()])
+            }
+            MicroOp::MovMem32Imm { addr, imm } => {
+                memory.write_u32(addr.evaluate(&self.regs), imm)
+            }
+            MicroOp::MovzxR32Mem8 { dst, addr } => {
+                self.regs[dst.index()] = u32::from(memory.read_u8(addr.evaluate(&self.regs))?);
+                Ok(())
+            }
+            MicroOp::MovzxR32Mem16 { dst, addr } => {
+                self.regs[dst.index()] = u32::from(memory.read_u16(addr.evaluate(&self.regs))?);
+                Ok(())
+            }
+            MicroOp::Lea32 { dst, addr } => {
+                self.regs[dst.index()] = addr.evaluate(&self.regs);
+                Ok(())
+            }
+            MicroOp::PushR32(src) => self.push32(memory, self.regs[src.index()]),
+            MicroOp::PopR32(dst) => {
+                self.regs[dst.index()] = self.pop32(memory)?;
+                Ok(())
+            }
+            MicroOp::MovdMmR32 { dst, src } => {
+                self.mmx[dst.index()] = u64::from(self.regs[src.index()]);
+                Ok(())
+            }
+            MicroOp::MovdR32Mm { dst, src } => {
+                self.regs[dst.index()] = self.mmx[src.index()] as u32;
+                Ok(())
+            }
+            MicroOp::MovdMmMem32 { dst, addr } => {
+                self.mmx[dst.index()] = u64::from(memory.read_u32(addr.evaluate(&self.regs))?);
+                Ok(())
+            }
+            MicroOp::MovdMem32Mm { addr, src } => {
+                memory.write_u32(addr.evaluate(&self.regs), self.mmx[src.index()] as u32)
+            }
+            MicroOp::MovqMmMm { dst, src } => {
+                self.mmx[dst.index()] = self.mmx[src.index()];
+                Ok(())
+            }
+            MicroOp::MovqMmMem64 { dst, addr } => {
+                self.mmx[dst.index()] = memory.read_u64(addr.evaluate(&self.regs))?;
+                Ok(())
+            }
+            MicroOp::MovqMem64Mm { addr, src } => {
+                memory.write_u64(addr.evaluate(&self.regs), self.mmx[src.index()])
+            }
+            MicroOp::SimdMmMm { op, dst, src } => {
+                let a = self.mmx[dst.index()];
+                let b = self.mmx[src.index()];
+                self.mmx[dst.index()] = simd::evaluate(op, a, b);
+                Ok(())
+            }
+            MicroOp::SimdMmMem { op, dst, addr } => {
+                let a = self.mmx[dst.index()];
+                let b = memory.read_u64(addr.evaluate(&self.regs))?;
+                self.mmx[dst.index()] = simd::evaluate(op, a, b);
+                Ok(())
+            }
+            MicroOp::SimdMmImm { op, dst, imm } => {
+                let a = self.mmx[dst.index()];
+                self.mmx[dst.index()] = simd::evaluate(op, a, u64::from(imm));
+                Ok(())
+            }
+            MicroOp::AddR32R32 { dst, src, flags } => {
+                let a = self.regs[dst.index()];
+                let b = self.regs[src.index()];
+                let res = a.wrapping_add(b);
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Add {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::AddR32Imm { dst, imm, flags } => {
+                let a = self.regs[dst.index()];
+                let res = a.wrapping_add(imm);
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Add {
+                        a,
+                        b: imm,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::SubR32R32 { dst, src, flags } => {
+                let a = self.regs[dst.index()];
+                let b = self.regs[src.index()];
+                let res = a.wrapping_sub(b);
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Sub {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::SubR32Imm { dst, imm, flags } => {
+                let a = self.regs[dst.index()];
+                let res = a.wrapping_sub(imm);
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Sub {
+                        a,
+                        b: imm,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::CmpR32R32 { lhs, rhs } => {
+                let a = self.regs[lhs.index()];
+                let b = self.regs[rhs.index()];
+                self.flags = FlagState::Sub {
+                    a,
+                    b,
+                    res: a.wrapping_sub(b),
+                    width: IntWidth::Dword,
+                };
+                Ok(())
+            }
+            MicroOp::CmpR32Imm { lhs, imm } => {
+                let a = self.regs[lhs.index()];
+                self.flags = FlagState::Sub {
+                    a,
+                    b: imm,
+                    res: a.wrapping_sub(imm),
+                    width: IntWidth::Dword,
+                };
+                Ok(())
+            }
+            MicroOp::IncR32 { dst, flags } => {
+                let a = self.regs[dst.index()];
+                let res = a.wrapping_add(1);
+                self.regs[dst.index()] = res;
+                if flags {
+                    let cf = self.flags.cf();
+                    self.flags = FlagState::Inc {
+                        a,
+                        res,
+                        width: IntWidth::Dword,
+                        cf,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::DecR32 { dst, flags } => {
+                let a = self.regs[dst.index()];
+                let res = a.wrapping_sub(1);
+                self.regs[dst.index()] = res;
+                if flags {
+                    let cf = self.flags.cf();
+                    self.flags = FlagState::Dec {
+                        a,
+                        res,
+                        width: IntWidth::Dword,
+                        cf,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::AndR32R32 { dst, src, flags } => {
+                let res = self.regs[dst.index()] & self.regs[src.index()];
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::AndR32Imm { dst, imm, flags } => {
+                let res = self.regs[dst.index()] & imm;
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::OrR32R32 { dst, src, flags } => {
+                let res = self.regs[dst.index()] | self.regs[src.index()];
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::OrR32Imm { dst, imm, flags } => {
+                let res = self.regs[dst.index()] | imm;
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::XorR32R32 { dst, src, flags } => {
+                let res = self.regs[dst.index()] ^ self.regs[src.index()];
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::XorR32Imm { dst, imm, flags } => {
+                let res = self.regs[dst.index()] ^ imm;
+                self.regs[dst.index()] = res;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                Ok(())
+            }
+            MicroOp::TestR32R32 { lhs, rhs } => {
+                let res = self.regs[lhs.index()] & self.regs[rhs.index()];
+                self.flags = FlagState::Logic {
+                    res,
+                    width: IntWidth::Dword,
+                };
+                Ok(())
+            }
+            MicroOp::TestR32Imm { lhs, imm } => {
+                let res = self.regs[lhs.index()] & imm;
+                self.flags = FlagState::Logic {
+                    res,
+                    width: IntWidth::Dword,
+                };
+                Ok(())
+            }
+            MicroOp::ShlR32Imm { dst, count, flags } => {
+                let v = self.regs[dst.index()];
+                let res = v << count;
+                self.regs[dst.index()] = res;
+                if flags {
+                    let cf = (v & (1u32 << (32 - count))) != 0;
+                    let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
+                    if cf {
+                        bits |= CF;
+                    }
+                    if count == 1 {
+                        bits &= !OF;
+                        if ((res & 0x8000_0000) != 0) ^ cf {
+                            bits |= OF;
+                        }
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::ShrR32Imm { dst, count, flags } => {
+                let v = self.regs[dst.index()];
+                let res = v >> count;
+                self.regs[dst.index()] = res;
+                if flags {
+                    let cf = (v & (1u32 << (count - 1))) != 0;
+                    let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
+                    if cf {
+                        bits |= CF;
+                    }
+                    if count == 1 {
+                        bits &= !OF;
+                        if (v & 0x8000_0000) != 0 {
+                            bits |= OF;
+                        }
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::SarR32Imm { dst, count, flags } => {
+                let v = self.regs[dst.index()];
+                let res = ((v as i32) >> count) as u32;
+                self.regs[dst.index()] = res;
+                if flags {
+                    let cf = (((v as i32) >> (count - 1)) & 1) != 0;
+                    let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
+                    if cf {
+                        bits |= CF;
+                    }
+                    if count == 1 {
+                        bits &= !OF;
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::Cold(idx) => self.exec_cold(&cold[idx as usize], memory),
+        }
+    }
+
+    #[cold]
+    fn exec_cold(&mut self, op: &ColdOp, memory: &mut Memory<'_>) -> Result<()> {
+        match *op {
+            ColdOp::Mov { dst, src, mask32 } => {
+                let value = self.read_op(memory, src)?;
+                let value = if mask32 {
+                    value & u64::from(u32::MAX)
+                } else {
+                    value
+                };
+                self.write_op(memory, dst, value)
+            }
+            ColdOp::Movsx {
+                dst,
+                src,
+                src_width,
+            } => {
+                let value = self.read_op(memory, src)? as u32;
+                self.write_op(memory, dst, i64::from(src_width.signed(value)) as u64)
+            }
+            ColdOp::Lea { dst, addr } => {
+                let value = addr.evaluate(&self.regs);
+                self.write_op(memory, dst, u64::from(value))
+            }
+            ColdOp::Xchg { a, b } => {
+                let va = self.read_op(memory, a)?;
+                let vb = self.read_op(memory, b)?;
+                self.write_op(memory, a, vb)?;
+                self.write_op(memory, b, va)
+            }
+            ColdOp::Push { src, width } => {
+                let value = self.read_op(memory, src)?;
+                self.push(memory, value, width)
+            }
+            ColdOp::Pop { dst, width } => {
+                let value = self.pop(memory, width)?;
+                self.write_op(memory, dst, value)
+            }
+            ColdOp::Pushfd => self.push32(memory, self.full_eflags()),
+            ColdOp::Popfd => {
+                let value = self.pop32(memory)?;
+                self.set_full_eflags(value);
+                Ok(())
+            }
+            ColdOp::Pushad => {
+                let snapshot = [
+                    self.regs[0],
+                    self.regs[1],
+                    self.regs[2],
+                    self.regs[3],
+                    self.regs[4],
+                    self.regs[5],
+                    self.regs[6],
+                    self.regs[7],
+                ];
+                for value in snapshot {
+                    self.push32(memory, value)?;
+                }
+                Ok(())
+            }
+            ColdOp::Popad => {
+                for slot in (0..8).rev() {
+                    let value = self.pop32(memory)?;
+                    if slot != RegSlot::ESP.index() {
+                        self.regs[slot] = value;
+                    }
+                }
+                Ok(())
+            }
+            ColdOp::Clc => {
+                let bits = self.flags.materialize() & !CF;
+                self.flags = FlagState::Materialized(bits);
+                Ok(())
+            }
+            ColdOp::Stc => {
+                let bits = self.flags.materialize() | CF;
+                self.flags = FlagState::Materialized(bits);
+                Ok(())
+            }
+            ColdOp::Cmc => {
+                let bits = self.flags.materialize() ^ CF;
+                self.flags = FlagState::Materialized(bits);
+                Ok(())
+            }
+            ColdOp::Cld => {
+                self.df = false;
+                Ok(())
+            }
+            ColdOp::Std => {
+                self.df = true;
+                Ok(())
+            }
+            ColdOp::Alu {
+                op,
+                dst,
+                src,
+                width,
+                flags,
+            } => {
+                let a = self.read_op(memory, dst)? as u32;
+                let b = self.read_op(memory, src)? as u32;
+                let carry = matches!(op, AluOp::Adc | AluOp::Sbb) && self.flags.cf();
+                let subtract = matches!(op, AluOp::Sub | AluOp::Sbb | AluOp::Cmp);
+                let result = self.arithmetic_with_carry(
+                    a,
+                    b,
+                    carry,
+                    width,
+                    subtract,
+                    flags || op == AluOp::Cmp,
+                );
+                if op != AluOp::Cmp {
+                    self.write_op(memory, dst, u64::from(result))?;
+                }
+                Ok(())
+            }
+            ColdOp::IncDec {
+                dst,
+                width,
+                dec,
+                flags,
+            } => {
+                let mask = width.mask32();
+                let a = (self.read_op(memory, dst)? as u32) & mask;
+                let res = if dec {
+                    a.wrapping_sub(1) & mask
+                } else {
+                    a.wrapping_add(1) & mask
+                };
+                if flags {
+                    let cf = self.flags.cf();
+                    self.flags = if dec {
+                        FlagState::Dec { a, res, width, cf }
+                    } else {
+                        FlagState::Inc { a, res, width, cf }
+                    };
+                }
+                self.write_op(memory, dst, u64::from(res))
+            }
+            ColdOp::Neg { dst, width, flags } => {
+                let a = self.read_op(memory, dst)? as u32;
+                let res = self.arithmetic_with_carry(0, a, false, width, true, flags);
+                self.write_op(memory, dst, u64::from(res))
+            }
+            ColdOp::Not { dst } => {
+                let a = self.read_op(memory, dst)?;
+                self.write_op(memory, dst, !a)
+            }
+            ColdOp::Logic {
+                op,
+                dst,
+                src,
+                width,
+                flags,
+            } => {
+                let a = self.read_op(memory, dst)? as u32;
+                let b = self.read_op(memory, src)? as u32;
+                let res = match op {
+                    LogicOp::Or => a | b,
+                    LogicOp::Xor => a ^ b,
+                    LogicOp::And | LogicOp::Test => a & b,
+                } & width.mask32();
+                if flags || op == LogicOp::Test {
+                    self.flags = FlagState::Logic { res, width };
+                }
+                if op != LogicOp::Test {
+                    self.write_op(memory, dst, u64::from(res))?;
+                }
+                Ok(())
+            }
+            ColdOp::Shift {
+                op,
+                dst,
+                count,
+                width,
+            } => self.exec_shift(op, dst, count, width, memory),
+            ColdOp::Bswap { dst } => {
+                let value = self.read_op(memory, dst)? as u32;
+                self.write_op(memory, dst, u64::from(value.swap_bytes()))
+            }
+            ColdOp::Cdq => {
+                self.regs[RegSlot::EDX.index()] =
+                    if (self.regs[RegSlot::EAX.index()] & 0x8000_0000) != 0 {
+                        u32::MAX
+                    } else {
+                        0
+                    };
+                Ok(())
+            }
+            ColdOp::Cwde => {
+                self.regs[RegSlot::EAX.index()] =
+                    (self.regs[RegSlot::EAX.index()] as i16 as i32) as u32;
+                Ok(())
+            }
+            ColdOp::Cwd => {
+                let value = if (self.regs[RegSlot::EAX.index()] & 0x8000) != 0 {
+                    u16::MAX
+                } else {
+                    0
+                };
+                self.write_reg(
+                    RegView {
+                        slot: RegSlot::EDX,
+                        width: IntWidth::Word,
+                        shift: 0,
+                    },
+                    u32::from(value),
+                );
+                Ok(())
+            }
+            ColdOp::Cbw => {
+                let value = self.regs[RegSlot::EAX.index()] as i8 as i16 as u16;
+                self.write_reg(
+                    RegView {
+                        slot: RegSlot::EAX,
+                        width: IntWidth::Word,
+                        shift: 0,
+                    },
+                    u32::from(value),
+                );
+                Ok(())
+            }
+            ColdOp::Mul {
+                signed: signed_mul,
+                dst,
+                lhs,
+                rhs,
+                width,
+            } => self.exec_mul(signed_mul, dst, lhs, rhs, width, memory),
+            ColdOp::Div {
+                signed: signed_div,
+                divisor,
+                width,
+            } => self.exec_div(signed_div, divisor, width, memory),
+            ColdOp::Leave => {
+                self.regs[RegSlot::ESP.index()] = self.regs[RegSlot::EBP.index()];
+                self.regs[RegSlot::EBP.index()] = self.pop32(memory)?;
+                Ok(())
+            }
+            ColdOp::String {
+                op,
+                width,
+                repeated,
+            } => self.exec_string(op, width, repeated, memory),
+            ColdOp::Trap(ref msg) => bail!("{msg}"),
+        }
+    }
+
+    fn exec_shift(
+        &mut self,
+        op: ShiftOp,
+        dst: Operand,
+        count: Operand,
+        width: IntWidth,
+        memory: &mut Memory<'_>,
+    ) -> Result<()> {
+        let amount = (self.read_op(memory, count)? & 31) as u32;
+        if amount == 0 {
+            return Ok(());
+        }
+        let bits = width.bits();
+        let mask = width.mask32();
+        let value = (self.read_op(memory, dst)? as u32) & mask;
+        let result = match op {
+            ShiftOp::Rol => {
+                let n = amount % bits;
+                if n == 0 {
+                    value
+                } else {
+                    ((value << n) | (value >> (bits - n))) & mask
+                }
+            }
+            ShiftOp::Ror => {
+                let n = amount % bits;
+                if n == 0 {
+                    value
+                } else {
+                    ((value >> n) | (value << (bits - n))) & mask
+                }
+            }
+            ShiftOp::Shl => {
+                if amount >= bits {
+                    0
+                } else {
+                    (value << amount) & mask
+                }
+            }
+            ShiftOp::Shr => {
+                if amount >= bits {
+                    0
+                } else {
+                    value >> amount
+                }
+            }
+            ShiftOp::Sar => {
+                let shift = amount.min(31);
+                ((width.signed(value) >> shift) as u32) & mask
+            }
+        };
+        let cf = match op {
+            ShiftOp::Rol => (result & 1) != 0,
+            ShiftOp::Ror => (result & (1u32 << (bits - 1))) != 0,
+            ShiftOp::Shl => amount <= bits && (value & (1u32 << (bits - amount))) != 0,
+            ShiftOp::Sar => ((width.signed(value) >> (amount - 1)) & 1) != 0,
+            ShiftOp::Shr => amount <= bits && (value & (1u32 << (amount - 1))) != 0,
+        };
+        let mut flag_bits = self.flags.materialize();
+        flag_bits = (flag_bits & !CF) | if cf { CF } else { 0 };
+        if amount == 1 {
+            let of = match op {
+                ShiftOp::Shl | ShiftOp::Rol => ((result & (1u32 << (bits - 1))) != 0) ^ cf,
+                ShiftOp::Shr => (value & (1u32 << (bits - 1))) != 0,
+                ShiftOp::Ror => ((result >> (bits - 2)) & 1) != ((result >> (bits - 1)) & 1),
+                ShiftOp::Sar => false,
+            };
+            flag_bits = (flag_bits & !OF) | if of { OF } else { 0 };
+        }
+        if !matches!(op, ShiftOp::Rol | ShiftOp::Ror) {
+            flag_bits = (flag_bits & !(ZF | SF | PF)) | zsp_bits(result, width);
+        }
+        self.flags = FlagState::Materialized(flag_bits);
+        self.write_op(memory, dst, u64::from(result))
+    }
+
+    fn exec_mul(
+        &mut self,
+        signed_mul: bool,
+        dst: Option<Operand>,
+        lhs: Option<Operand>,
+        rhs: Operand,
+        width: IntWidth,
+        memory: &mut Memory<'_>,
+    ) -> Result<()> {
+        let a = match lhs {
+            Some(op) => (self.read_op(memory, op)? as u32) & width.mask32(),
+            None => self.regs[RegSlot::EAX.index()] & width.mask32(),
+        };
+        let b = (self.read_op(memory, rhs)? as u32) & width.mask32();
+        let product: u64 = if signed_mul {
+            (i64::from(width.signed(a))).wrapping_mul(i64::from(width.signed(b))) as u64
+        } else {
+            u64::from(a) * u64::from(b)
+        };
+        let overflow = if signed_mul {
+            i64::from(width.signed(product as u32)) as u64 != product
+        } else {
+            product > width.mask64()
+        };
+        let mut flag_bits = self.flags.materialize() & !(CF | OF);
+        if overflow {
+            flag_bits |= CF | OF;
+        }
+        self.flags = FlagState::Materialized(flag_bits);
+        if let Some(dst_op) = dst {
+            self.write_op(memory, dst_op, product)?;
+        } else if width == IntWidth::Byte {
+            self.write_reg(
+                RegView {
+                    slot: RegSlot::EAX,
+                    width: IntWidth::Word,
+                    shift: 0,
+                },
+                product as u32,
+            );
+        } else {
+            self.write_reg(
+                RegView {
+                    slot: RegSlot::EAX,
+                    width,
+                    shift: 0,
+                },
+                product as u32,
+            );
+            self.write_reg(
+                RegView {
+                    slot: RegSlot::EDX,
+                    width,
+                    shift: 0,
+                },
+                (product >> width.bits()) as u32,
+            );
+        }
+        Ok(())
+    }
+
+    fn exec_div(
+        &mut self,
+        signed_div: bool,
+        divisor_op: Operand,
+        width: IntWidth,
+        memory: &mut Memory<'_>,
+    ) -> Result<()> {
+        let divisor = (self.read_op(memory, divisor_op)? as u32) & width.mask32();
+        ensure!(divisor != 0, "native x86 division by zero");
+        let dividend: u64 = if width == IntWidth::Byte {
+            u64::from(self.regs[RegSlot::EAX.index()] & 0xffff)
+        } else {
+            ((u64::from(self.regs[RegSlot::EDX.index()] & width.mask32())) << width.bits())
+                | u64::from(self.regs[RegSlot::EAX.index()] & width.mask32())
+        };
+        let (quotient, remainder) = if signed_div {
+            let dividend_i64 = match width {
+                IntWidth::Byte => i64::from(dividend as u16 as i16),
+                IntWidth::Word => i64::from(dividend as u32 as i32),
+                IntWidth::Dword => dividend as i64,
+            };
+            let divisor_i64 = i64::from(width.signed(divisor));
+            let quotient = dividend_i64
+                .checked_div(divisor_i64)
+                .context("native x86 signed division overflow")?;
+            ensure!(
+                quotient == i64::from(width.signed(quotient as u32)),
+                "native x86 quotient exceeds register width"
+            );
+            (quotient as u32, (dividend_i64 % divisor_i64) as u32)
+        } else {
+            let divisor_u64 = u64::from(divisor);
+            let quotient = dividend / divisor_u64;
+            ensure!(
+                quotient <= width.mask64(),
+                "native x86 quotient exceeds register width"
+            );
+            (quotient as u32, (dividend % divisor_u64) as u32)
+        };
+        self.write_reg(
+            RegView {
+                slot: RegSlot::EAX,
+                width,
+                shift: 0,
+            },
+            quotient,
+        );
+        let rem_view = if width == IntWidth::Byte {
+            RegView {
+                slot: RegSlot::EAX,
+                width: IntWidth::Byte,
+                shift: 8,
+            }
+        } else {
+            RegView {
+                slot: RegSlot::EDX,
+                width,
+                shift: 0,
+            }
+        };
+        self.write_reg(rem_view, remainder);
+        Ok(())
+    }
+
+    fn exec_string(
+        &mut self,
+        op: StringOp,
+        width: IntWidth,
+        repeated: bool,
+        memory: &mut Memory<'_>,
+    ) -> Result<()> {
+        let count = if repeated {
+            self.regs[RegSlot::ECX.index()]
+        } else {
+            1
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        // Bulk fast path for forward REP MOVS / REP STOS when step budget allows.
+        if !self.df
+            && count > 1
+            && self
+                .steps
+                .checked_add(u64::from(count))
+                .is_some_and(|s| s <= STEP_LIMIT)
+        {
+            let handled = match op {
+                StringOp::Movs => {
+                    if let Some(byte_len) = (count as usize).checked_mul(width.bytes()) {
+                        let esi = self.regs[RegSlot::ESI.index()];
+                        let edi = self.regs[RegSlot::EDI.index()];
+                        if memory.try_bulk_copy(esi, edi, byte_len)? {
+                            self.steps += u64::from(count);
+                            self.regs[RegSlot::ESI.index()] = esi.wrapping_add(byte_len as u32);
+                            self.regs[RegSlot::EDI.index()] = edi.wrapping_add(byte_len as u32);
+                            if repeated {
+                                self.regs[RegSlot::ECX.index()] = 0;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                StringOp::Stos => {
+                    let edi = self.regs[RegSlot::EDI.index()];
+                    let eax = self.regs[RegSlot::EAX.index()];
+                    if memory.try_bulk_fill(edi, eax, width.to_width(), count as usize)? {
+                        let byte_len = (count as usize) * width.bytes();
+                        self.steps += u64::from(count);
+                        self.regs[RegSlot::EDI.index()] = edi.wrapping_add(byte_len as u32);
+                        if repeated {
+                            self.regs[RegSlot::ECX.index()] = 0;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                StringOp::Lods => false,
+            };
+            if handled {
+                return Ok(());
+            }
+        }
+
+        let step = if self.df {
+            0u32.wrapping_sub(width.bytes() as u32)
+        } else {
+            width.bytes() as u32
+        };
+        let mem_width = width.to_width();
+        for _ in 0..count {
+            self.charge()?;
+            let value = match op {
+                StringOp::Stos => u64::from(self.regs[RegSlot::EAX.index()]),
+                StringOp::Movs | StringOp::Lods => {
+                    memory.read(self.regs[RegSlot::ESI.index()], mem_width)?
+                }
+            };
+            match op {
+                StringOp::Lods => {
+                    self.write_reg(
+                        RegView {
+                            slot: RegSlot::EAX,
+                            width,
+                            shift: 0,
+                        },
+                        value as u32,
+                    );
+                }
+                StringOp::Movs | StringOp::Stos => {
+                    memory.write(self.regs[RegSlot::EDI.index()], mem_width, value)?;
+                }
+            }
+            if !matches!(op, StringOp::Stos) {
+                self.regs[RegSlot::ESI.index()] =
+                    self.regs[RegSlot::ESI.index()].wrapping_add(step);
+            }
+            if !matches!(op, StringOp::Lods) {
+                self.regs[RegSlot::EDI.index()] =
+                    self.regs[RegSlot::EDI.index()].wrapping_add(step);
+            }
+            if repeated {
+                self.regs[RegSlot::ECX.index()] -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum StepNext {
+    Direct(BlockId),
+    Resolve {
+        from: BlockId,
+        edge: EdgeSlot,
+        next_ip: u32,
+    },
+    Indirect(u32),
+    Smc(u32),
+    Returned,
+}
+
+fn execute_block(
+    block_id: BlockId,
+    block: &CompiledBlock,
+    state: &mut CpuState,
+    memory: &mut Memory<'_>,
+) -> Result<StepNext> {
+    let revision = memory.code_revision;
+    let ops = &block.ops;
+    let cold = &block.cold;
+    let fast_budget = state
+        .steps
+        .checked_add(u64::from(block.step_count))
+        .is_some_and(|total| total <= STEP_LIMIT);
+
+    let mut index = 0usize;
+    if fast_budget {
+        while index < ops.len() && memory.code_revision == revision {
+            let op = ops[index];
+            if let Err(err) = state.exec_micro(op, cold, memory) {
+                let at = block.ips[index];
+                return Err(err.context(format!("native x86 {at:#x}")));
+            }
+            index += 1;
+        }
+    } else {
+        while index < ops.len() && memory.code_revision == revision {
+            state.charge()?;
+            let op = ops[index];
+            if let Err(err) = state.exec_micro(op, cold, memory) {
+                let at = block.ips[index];
+                return Err(err.context(format!("native x86 {at:#x}")));
+            }
+            index += 1;
+        }
+    }
+
+    if memory.code_revision != revision {
+        if fast_budget {
+            state.charge_many(index as u64)?;
+        }
+        let next_ip = block.next_ips[index - 1];
+        state.ip = next_ip;
+        return Ok(StepNext::Smc(next_ip));
+    }
+
+    if fast_budget {
+        state.steps += u64::from(block.step_count);
+    } else if block.has_terminator_step {
+        state.charge()?;
+    }
+
+    let term_ip = *block.ips.last().unwrap_or(&state.ip);
+    let next = match &block.terminator {
+        Terminator::Fallthrough { next_ip, target } => {
+            state.ip = *next_ip;
+            if *next_ip == RETURN {
+                StepNext::Returned
+            } else if let Some(id) = *target {
+                StepNext::Direct(id)
+            } else {
+                StepNext::Resolve {
+                    from: block_id,
+                    edge: EdgeSlot::Primary,
+                    next_ip: *next_ip,
+                }
+            }
+        }
+        Terminator::JumpDirect { target_ip, target } => {
+            state.ip = *target_ip;
+            if *target_ip == RETURN {
+                StepNext::Returned
+            } else if let Some(id) = *target {
+                StepNext::Direct(id)
+            } else {
+                StepNext::Resolve {
+                    from: block_id,
+                    edge: EdgeSlot::Primary,
+                    next_ip: *target_ip,
+                }
+            }
+        }
+        Terminator::JumpIndirect { src } => {
+            let target_ip = state
+                .read_op(memory, *src)
+                .with_context(|| format!("native x86 {term_ip:#x}"))? as u32;
+            state.ip = target_ip;
+            if target_ip == RETURN {
+                StepNext::Returned
+            } else {
+                StepNext::Indirect(target_ip)
+            }
+        }
+        Terminator::Branch {
+            cond,
+            taken_ip,
+            fallthrough_ip,
+            taken,
+            fallthrough,
+        } => {
+            let take = state.flags.eval_cond(*cond, &state.regs);
+            let (next_ip, cached, edge) = if take {
+                (*taken_ip, *taken, EdgeSlot::Taken)
+            } else {
+                (*fallthrough_ip, *fallthrough, EdgeSlot::Fallthrough)
+            };
+            state.ip = next_ip;
+            if next_ip == RETURN {
+                StepNext::Returned
+            } else if let Some(id) = cached {
+                StepNext::Direct(id)
+            } else {
+                StepNext::Resolve {
+                    from: block_id,
+                    edge,
+                    next_ip,
+                }
+            }
+        }
+        Terminator::Loop {
+            kind,
+            taken_ip,
+            fallthrough_ip,
+            taken,
+            fallthrough,
+        } => {
+            let ecx = state.regs[RegSlot::ECX.index()].wrapping_sub(1);
+            state.regs[RegSlot::ECX.index()] = ecx;
+            let take = ecx != 0
+                && match kind {
+                    LoopKind::Loop => true,
+                    LoopKind::Loope => state.flags.zf(),
+                    LoopKind::Loopne => !state.flags.zf(),
+                };
+            let (next_ip, cached, edge) = if take {
+                (*taken_ip, *taken, EdgeSlot::Taken)
+            } else {
+                (*fallthrough_ip, *fallthrough, EdgeSlot::Fallthrough)
+            };
+            state.ip = next_ip;
+            if next_ip == RETURN {
+                StepNext::Returned
+            } else if let Some(id) = cached {
+                StepNext::Direct(id)
+            } else {
+                StepNext::Resolve {
+                    from: block_id,
+                    edge,
+                    next_ip,
+                }
+            }
+        }
+        Terminator::CallDirect {
+            target_ip,
+            return_ip,
+            target,
+        } => {
+            state
+                .push32(memory, *return_ip)
+                .with_context(|| format!("native x86 {term_ip:#x}"))?;
+            state.ip = *target_ip;
+            if memory.code_revision != revision {
+                StepNext::Smc(*target_ip)
+            } else if *target_ip == RETURN {
+                StepNext::Returned
+            } else if let Some(id) = *target {
+                StepNext::Direct(id)
+            } else {
+                StepNext::Resolve {
+                    from: block_id,
+                    edge: EdgeSlot::Primary,
+                    next_ip: *target_ip,
+                }
+            }
+        }
+        Terminator::CallIndirect { src, return_ip } => {
+            let target_ip = state
+                .read_op(memory, *src)
+                .with_context(|| format!("native x86 {term_ip:#x}"))? as u32;
+            state
+                .push32(memory, *return_ip)
+                .with_context(|| format!("native x86 {term_ip:#x}"))?;
+            state.ip = target_ip;
+            if memory.code_revision != revision {
+                StepNext::Smc(target_ip)
+            } else if target_ip == RETURN {
+                StepNext::Returned
+            } else {
+                StepNext::Indirect(target_ip)
+            }
+        }
+        Terminator::Ret { pop_bytes } => {
+            let target_ip = state
+                .pop32(memory)
+                .with_context(|| format!("native x86 {term_ip:#x}"))?;
+            if *pop_bytes != 0 {
+                state.regs[RegSlot::ESP.index()] =
+                    state.regs[RegSlot::ESP.index()].wrapping_add(*pop_bytes);
+            }
+            state.ip = target_ip;
+            if target_ip == RETURN {
+                StepNext::Returned
+            } else {
+                StepNext::Indirect(target_ip)
+            }
+        }
+        Terminator::Trap { ip, message } => {
+            bail!("native x86 {ip:#x}: {message}");
+        }
+    };
+    Ok(next)
+}
+
 impl BinaryVm {
     pub(super) fn emulate_native(&self, address: u32) -> Result<Vec<Write>> {
-        let mut cpu = Cpu {
-            memory: Memory::new(self),
-            registers: [0; 8],
-            mmx: [0; 8],
-            flags: 0x202,
-            ip: address,
-            steps: 0,
-            cache: BTreeMap::new(),
-            decoded: 0,
-            code_revision: 0,
-        };
+        let mut memory = Memory::new(self);
+        let mut state = CpuState::new(address);
         let context = STACK_BASE;
         for (index, bank) in [14, 10, 6, 12, 8].into_iter().enumerate() {
             // The native ABI exposes flags as DWORDs. SCN address operands
@@ -133,662 +1724,393 @@ impl BinaryVm {
                 task_bank_base(self.current_task, bank)
             };
             let pointer = base + if bank == 8 { self.sp as u32 * 4 } else { 0 };
-            cpu.memory
-                .write(context + index as u32 * 4, 4, u64::from(pointer))?;
+            memory.write_u32(context + index as u32 * 4, pointer)?;
         }
-        cpu.registers[ESP] = STACK_BASE + STACK_SIZE as u32 - 256;
-        cpu.memory.write(cpu.registers[ESP], 4, u64::from(RETURN))?;
-        cpu.memory
-            .write(cpu.registers[ESP] + 4, 4, u64::from(context))?;
-        while cpu.ip != RETURN {
-            let block = cpu.block()?;
-            let revision = cpu.memory.code_revision;
-            let mut index = 0;
-            while index < block.len() && revision == cpu.memory.code_revision {
-                let instruction = &block[index];
-                cpu.charge()?;
-                let at = cpu.ip;
-                cpu.ip = instruction.next_ip32();
-                cpu.execute(instruction)
-                    .with_context(|| format!("native x86 {at:#x}: {:?}", instruction.mnemonic()))?;
-                index += 1;
-            }
-        }
-        cpu.memory.finish()
-    }
-}
-impl Cpu<'_> {
-    fn charge(&mut self) -> Result<()> {
-        ensure!(
-            self.steps < STEP_LIMIT,
-            "native x86 execution exceeds {STEP_LIMIT} steps"
-        );
-        self.steps += 1;
-        Ok(())
-    }
-    fn block(&mut self) -> Result<Arc<[Prepared]>> {
-        if self.code_revision != self.memory.code_revision {
-            self.cache.clear();
-            self.decoded = 0;
-            self.code_revision = self.memory.code_revision;
-        }
-        if let Some(block) = self.cache.get(&self.ip) {
-            return Ok(block.clone());
-        }
-        let mut block = Vec::new();
-        let mut address = self.ip;
-        let mut finished = false;
-        while !finished && block.len() < 64 {
-            match self.decode(address) {
-                Ok(instruction) => {
-                    address = instruction.next_ip32();
-                    finished = instruction.flow_control() != iced_x86::FlowControl::Next;
-                    block.push(Prepared::new(instruction));
-                }
-                Err(error) => {
-                    if block.is_empty() {
-                        return Err(error);
-                    }
-                    // Report a later decode failure only after earlier steps run.
-                    finished = true;
-                }
-            }
-        }
-        let block: Arc<[Prepared]> = block.into();
-        self.cache.insert(self.ip, block.clone());
-        Ok(block)
-    }
-    fn decode(&mut self, address: u32) -> Result<Instruction> {
-        ensure!(
-            self.decoded < 16384,
-            "native x86 decoded instruction limit exceeded"
-        );
-        let bytes = self.memory.instruction(address)?;
-        let instruction =
-            Decoder::with_ip(32, bytes, u64::from(address), DecoderOptions::NONE).decode();
-        ensure!(
-            !instruction.is_invalid(),
-            "invalid native x86 instruction at {address:#x}"
-        );
-        ensure!(
-            !instruction.has_lock_prefix(),
-            "native x86 LOCK is unsupported"
-        );
-        self.decoded += 1;
-        Ok(instruction)
-    }
-    fn flag(&self, flag: u32) -> bool {
-        self.flags & flag != 0
-    }
-    fn set_flag(&mut self, flag: u32, value: bool) {
-        self.flags = (self.flags & !flag) | if value { flag } else { 0 };
-    }
-    fn set_register(&mut self, register: Register, value: u64) -> Result<()> {
-        if (Register::MM0..=Register::MM7).contains(&register) {
-            self.mmx[register as usize - Register::MM0 as usize] = value;
-            return Ok(());
-        }
-        let view = register_view(register)?;
-        let bits = (mask(view.width) as u32) << view.shift;
-        self.registers[view.slot] =
-            (self.registers[view.slot] & !bits) | (((value as u32) << view.shift) & bits);
-        Ok(())
-    }
-    fn address(&self, i: &Prepared) -> Result<u32> {
-        Ok(i.address
-            .context("unsupported native x86 memory address")?
-            .evaluate(&self.registers))
-    }
-    fn width(&self, i: &Prepared, op: u32) -> Result<usize> {
-        Ok(match i.operands[op as usize] {
-            Operand::Register(view) => view.width,
-            Operand::Mmx(_) => 8,
-            Operand::Memory(_, width) | Operand::Immediate(_, width) => width,
-            Operand::Unsupported => {
-                bail!("unsupported native x86 operand kind {:?}", i.op_kind(op))
-            }
-        })
-    }
-    fn read(&mut self, i: &Prepared, op: u32) -> Result<u64> {
-        match i.operands[op as usize] {
-            Operand::Register(view) => {
-                Ok(u64::from(self.registers[view.slot] >> view.shift) & mask(view.width))
-            }
-            Operand::Mmx(slot) => Ok(self.mmx[slot]),
-            Operand::Memory(address, width) => {
-                self.memory.read(address.evaluate(&self.registers), width)
-            }
-            Operand::Immediate(value, _) => Ok(value),
-            Operand::Unsupported => {
-                bail!("unsupported native x86 read operand {:?}", i.op_kind(op))
-            }
-        }
-    }
-    fn write(&mut self, i: &Prepared, op: u32, value: u64) -> Result<()> {
-        match i.operands[op as usize] {
-            Operand::Register(view) => {
-                let bits = (mask(view.width) as u32) << view.shift;
-                self.registers[view.slot] =
-                    (self.registers[view.slot] & !bits) | (((value as u32) << view.shift) & bits);
-                Ok(())
-            }
-            Operand::Mmx(slot) => {
-                self.mmx[slot] = value;
-                Ok(())
-            }
-            Operand::Memory(address, width) => {
-                self.memory
-                    .write(address.evaluate(&self.registers), width, value)
-            }
-            _ => bail!("unsupported native x86 destination {:?}", i.op_kind(op)),
-        }
-    }
-    fn push(&mut self, value: u64, width: usize) -> Result<()> {
-        self.registers[ESP] = self.registers[ESP].wrapping_sub(width as u32);
-        self.memory.write(self.registers[ESP], width, value)
-    }
-    fn pop(&mut self, width: usize) -> Result<u64> {
-        let value = self.memory.read(self.registers[ESP], width)?;
-        self.registers[ESP] = self.registers[ESP].wrapping_add(width as u32);
-        Ok(value)
-    }
-    fn zsp(&mut self, value: u64, width: usize) {
-        let value = value & mask(width);
-        self.set_flag(ZF, value == 0);
-        self.set_flag(SF, value & (1 << (width * 8 - 1)) != 0);
-        self.set_flag(PF, (value as u8).count_ones().is_multiple_of(2));
-    }
-    fn arithmetic(&mut self, a: u64, b: u64, carry: bool, width: usize, subtract: bool) -> u64 {
-        let a = a & mask(width);
-        let b = b & mask(width);
-        let amount = b + u64::from(carry);
-        let result = if subtract {
-            a.wrapping_sub(amount)
+        state.regs[RegSlot::ESP.index()] = STACK_BASE + STACK_SIZE as u32 - 256;
+        memory.write_u32(state.regs[RegSlot::ESP.index()], RETURN)?;
+        memory.write_u32(state.regs[RegSlot::ESP.index()] + 4, context)?;
+
+        let mut cache = self.x86_cache.borrow_mut();
+        cache.verify_against(&mut memory);
+        let mut call_decoded = 0usize;
+        let mut code_revision = memory.code_revision;
+        let mut current = if state.ip == RETURN {
+            None
         } else {
-            a + amount
+            Some(cache.get_or_compile(state.ip, &mut memory, &mut call_decoded)?)
         };
-        let sign = 1 << (width * 8 - 1);
-        self.set_flag(
-            CF,
-            if subtract {
-                a < amount
-            } else {
-                result > mask(width)
-            },
-        );
-        self.set_flag(
-            OF,
-            if subtract {
-                (a ^ b) & (a ^ result) & sign != 0
-            } else {
-                (!(a ^ b)) & (a ^ result) & sign != 0
-            },
-        );
-        self.set_flag(AF, (a ^ b ^ result) & 16 != 0);
-        self.zsp(result, width);
-        result & mask(width)
-    }
-    fn condition(&self, m: Mnemonic) -> Option<bool> {
-        use Mnemonic::*;
-        Some(match m {
-            Je => self.flag(ZF),
-            Jne => !self.flag(ZF),
-            Ja => !self.flag(CF) && !self.flag(ZF),
-            Jae => !self.flag(CF),
-            Jb => self.flag(CF),
-            Jbe => self.flag(CF) || self.flag(ZF),
-            Jg => !self.flag(ZF) && self.flag(SF) == self.flag(OF),
-            Jge => self.flag(SF) == self.flag(OF),
-            Jl => self.flag(SF) != self.flag(OF),
-            Jle => self.flag(ZF) || self.flag(SF) != self.flag(OF),
-            Jo => self.flag(OF),
-            Jno => !self.flag(OF),
-            Js => self.flag(SF),
-            Jns => !self.flag(SF),
-            Jp => self.flag(PF),
-            Jnp => !self.flag(PF),
-            Jecxz => self.registers[ECX] == 0,
-            Jcxz => self.registers[ECX] as u16 == 0,
-            _ => return None,
-        })
-    }
-    fn execute(&mut self, i: &Prepared) -> Result<()> {
-        use Mnemonic::*;
-        let m = i.mnemonic();
-        if let Some(taken) = self.condition(m) {
-            if taken {
-                self.ip = self.read(i, 0)? as u32;
-            }
-            return Ok(());
-        }
-        match m {
-            Nop | Emms => {}
-            Mov | Movzx | Movd | Movq => {
-                let value = self.read(i, 1)?;
-                let value = if m == Movd {
-                    value & u64::from(u32::MAX)
-                } else {
-                    value
-                };
-                self.write(i, 0, value)?;
-            }
-            Movsx => {
-                let value = self.read(i, 1)?;
-                let width = self.width(i, 1)?;
-                self.write(i, 0, signed(value, width) as u64)?;
-            }
-            Lea => {
-                let value = self.address(i)?;
-                self.write(i, 0, u64::from(value))?;
-            }
-            Xchg => {
-                let a = self.read(i, 0)?;
-                let b = self.read(i, 1)?;
-                self.write(i, 0, b)?;
-                self.write(i, 1, a)?;
-            }
-            Push => {
-                let value = self.read(i, 0)?;
-                let width = if self.width(i, 0)? == 2 { 2 } else { 4 };
-                self.push(value, width)?;
-            }
-            Pop => {
-                let width = self.width(i, 0)?;
-                let value = self.pop(width)?;
-                self.write(i, 0, value)?;
-            }
-            Pushfd => self.push(u64::from(self.flags), 4)?,
-            Popfd => {
-                self.flags = (self.pop(4)? as u32) | 2;
-            }
-            Pushad => {
-                let values = self.registers;
-                for value in values {
-                    self.push(u64::from(value), 4)?;
+
+        while let Some(block_id) = current {
+            let next = execute_block(block_id, &cache.blocks[block_id.0 as usize], &mut state, &mut memory)?;
+            current = match next {
+                StepNext::Direct(next_id) => Some(next_id),
+                StepNext::Resolve {
+                    from,
+                    edge,
+                    next_ip,
+                } => {
+                    let next_id = cache.get_or_compile(next_ip, &mut memory, &mut call_decoded)?;
+                    cache.patch_edge(from, edge, next_id);
+                    Some(next_id)
                 }
-            }
-            Popad => {
-                for slot in (0..8).rev() {
-                    let value = self.pop(4)? as u32;
-                    if slot != ESP {
-                        self.registers[slot] = value;
+                StepNext::Indirect(next_ip) => {
+                    Some(cache.get_or_compile(next_ip, &mut memory, &mut call_decoded)?)
+                }
+                StepNext::Smc(next_ip) => {
+                    if memory.code_revision != code_revision {
+                        cache.clear();
+                        call_decoded = 0;
+                        code_revision = memory.code_revision;
+                    }
+                    if next_ip == RETURN {
+                        None
+                    } else {
+                        Some(cache.get_or_compile(next_ip, &mut memory, &mut call_decoded)?)
                     }
                 }
-            }
-            Clc => self.set_flag(CF, false),
-            Stc => self.set_flag(CF, true),
-            Cmc => self.set_flag(CF, !self.flag(CF)),
-            Cld => self.set_flag(DF, false),
-            Std => self.set_flag(DF, true),
-            Add | Adc | Sub | Sbb | Cmp => {
-                let a = self.read(i, 0)?;
-                let b = self.read(i, 1)?;
-                let width = self.width(i, 0)?;
-                ensure!(
-                    width <= 4,
-                    "native x86 integer arithmetic width exceeds 32 bits"
-                );
-                let carry = matches!(m, Adc | Sbb) && self.flag(CF);
-                let value = self.arithmetic(a, b, carry, width, matches!(m, Sub | Sbb | Cmp));
-                if m != Cmp {
-                    self.write(i, 0, value)?;
-                }
-            }
-            Inc | Dec => {
-                let a = self.read(i, 0)?;
-                let width = self.width(i, 0)?;
-                let cf = self.flag(CF);
-                let value = self.arithmetic(a, 1, false, width, m == Dec);
-                self.set_flag(CF, cf);
-                self.write(i, 0, value)?;
-            }
-            Neg => {
-                let a = self.read(i, 0)?;
-                let width = self.width(i, 0)?;
-                let value = self.arithmetic(0, a, false, width, true);
-                self.write(i, 0, value)?;
-            }
-            Not => {
-                let a = self.read(i, 0)?;
-                self.write(i, 0, !a)?;
-            }
-            And | Or | Xor | Test => {
-                let a = self.read(i, 0)?;
-                let b = self.read(i, 1)?;
-                let value = match m {
-                    Or => a | b,
-                    Xor => a ^ b,
-                    _ => a & b,
-                };
-                let width = self.width(i, 0)?;
-                self.zsp(value, width);
-                self.set_flag(CF, false);
-                self.set_flag(OF, false);
-                self.set_flag(AF, false);
-                if m != Test {
-                    self.write(i, 0, value)?;
-                }
-            }
-            Shl | Shr | Sar | Rol | Ror => self.shift(i)?,
-            Bswap => {
-                let value = self.read(i, 0)? as u32;
-                self.write(i, 0, u64::from(value.swap_bytes()))?;
-            }
-            Cdq => {
-                self.registers[EDX] = if self.registers[EAX] & 0x8000_0000 != 0 {
-                    u32::MAX
-                } else {
-                    0
-                }
-            }
-            Cwde => self.registers[EAX] = (self.registers[EAX] as i16 as i32) as u32,
-            Cwd => {
-                let value = if self.registers[EAX] & 0x8000 != 0 {
-                    u16::MAX
-                } else {
-                    0
-                };
-                self.set_register(Register::DX, u64::from(value))?;
-            }
-            Cbw => {
-                let value = self.registers[EAX] as i8 as i16;
-                self.set_register(Register::AX, value as u64)?;
-            }
-            Mul | Imul => self.multiply(i)?,
-            Div | Idiv => self.divide(i)?,
-            Jmp => self.ip = self.read(i, 0)? as u32,
-            Call => {
-                ensure!(
-                    matches!(i.code(), Code::Call_rel32_32 | Code::Call_rm32),
-                    "native x86 CALL requires a 32-bit target"
-                );
-                let target = self.read(i, 0)? as u32;
-                self.push(u64::from(self.ip), 4)?;
-                self.ip = target;
-            }
-            Ret => {
-                ensure!(
-                    matches!(i.code(), Code::Retnd | Code::Retnd_imm16),
-                    "native x86 RET requires a 32-bit target"
-                );
-                self.ip = self.pop(4)? as u32;
-                if i.op_count() != 0 {
-                    self.registers[ESP] = self.registers[ESP].wrapping_add(i.immediate16() as u32);
-                }
-            }
-            Leave => {
-                ensure!(
-                    i.code() == Code::Leaved,
-                    "native x86 LEAVE requires 32 bits"
-                );
-                self.registers[ESP] = self.registers[EBP];
-                self.registers[EBP] = self.pop(4)? as u32;
-            }
-            Loop | Loope | Loopne => {
-                ensure!(
-                    matches!(
-                        i.code(),
-                        Code::Loop_rel8_32_ECX | Code::Loope_rel8_32_ECX | Code::Loopne_rel8_32_ECX
-                    ),
-                    "native x86 LOOP requires a 32-bit counter"
-                );
-                self.registers[ECX] = self.registers[ECX].wrapping_sub(1);
-                let taken = self.registers[ECX] != 0
-                    && match m {
-                        Loope => self.flag(ZF),
-                        Loopne => !self.flag(ZF),
-                        _ => true,
-                    };
-                if taken {
-                    self.ip = self.read(i, 0)? as u32;
-                }
-            }
-            Movsb | Movsw | Movsd | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd => {
-                self.string(i)?
-            }
-            _ => {
-                ensure!(self.simd(i)?, "unsupported native x86 instruction {m:?}");
-            }
-        }
-        Ok(())
-    }
-    fn shift(&mut self, i: &Prepared) -> Result<()> {
-        use Mnemonic::*;
-        let m = i.mnemonic();
-        let value = self.read(i, 0)?;
-        let width = self.width(i, 0)?;
-        let bits = width * 8;
-        ensure!(width <= 4, "native x86 shift width exceeds 32 bits");
-        let amount = (self.read(i, 1)? & 31) as usize;
-        if amount == 0 {
-            return Ok(());
-        }
-        let value = value & mask(width);
-        let result = match m {
-            Rol => {
-                let n = amount % bits;
-                ((value << n) | (value >> (bits - n))) & mask(width)
-            }
-            Ror => {
-                let n = amount % bits;
-                ((value >> n) | (value << (bits - n))) & mask(width)
-            }
-            Shl => (value << amount) & mask(width),
-            Shr => value >> amount,
-            Sar => (signed(value, width) >> amount) as u64 & mask(width),
-            _ => unreachable!(),
-        };
-        self.set_flag(
-            CF,
-            match m {
-                Rol => result & 1 != 0,
-                Ror => result & (1 << (bits - 1)) != 0,
-                Shl => amount <= bits && value & (1 << (bits - amount)) != 0,
-                Sar => (signed(value, width) >> (amount - 1)) & 1 != 0,
-                _ => amount <= bits && value & (1 << (amount - 1)) != 0,
-            },
-        );
-        if amount == 1 {
-            self.set_flag(
-                OF,
-                match m {
-                    Shl | Rol => (result & (1 << (bits - 1)) != 0) ^ self.flag(CF),
-                    Shr => value & (1 << (bits - 1)) != 0,
-                    Ror => (result >> (bits - 2)) & 1 != (result >> (bits - 1)) & 1,
-                    _ => false,
-                },
-            );
-        }
-        if !matches!(m, Rol | Ror) {
-            self.zsp(result, width);
-        }
-        self.write(i, 0, result)
-    }
-    fn multiply(&mut self, i: &Prepared) -> Result<()> {
-        let signed_mul = i.mnemonic() == Mnemonic::Imul;
-        let (a, b, width) = if i.op_count() == 1 {
-            let width = self.width(i, 0)?;
-            (
-                u64::from(self.registers[EAX]) & mask(width),
-                self.read(i, 0)?,
-                width,
-            )
-        } else if i.op_count() == 2 {
-            (self.read(i, 0)?, self.read(i, 1)?, self.width(i, 0)?)
-        } else {
-            (self.read(i, 1)?, self.read(i, 2)?, self.width(i, 0)?)
-        };
-        ensure!(width <= 4, "native x86 multiply width exceeds 32 bits");
-        let product = if signed_mul {
-            signed(a, width).wrapping_mul(signed(b, width)) as u64
-        } else {
-            (a & mask(width)) * (b & mask(width))
-        };
-        let overflow = if signed_mul {
-            signed(product, width) as u64 != product
-        } else {
-            product > mask(width)
-        };
-        self.set_flag(CF, overflow);
-        self.set_flag(OF, overflow);
-        if i.op_count() != 1 {
-            self.write(i, 0, product)?;
-        } else if width == 1 {
-            self.set_register(Register::AX, product)?;
-        } else {
-            self.set_register(
-                if width == 2 {
-                    Register::AX
-                } else {
-                    Register::EAX
-                },
-                product,
-            )?;
-            self.set_register(
-                if width == 2 {
-                    Register::DX
-                } else {
-                    Register::EDX
-                },
-                product >> (width * 8),
-            )?;
-        }
-        Ok(())
-    }
-    fn divide(&mut self, i: &Prepared) -> Result<()> {
-        let width = self.width(i, 0)?;
-        ensure!(width <= 4, "native x86 divide width exceeds 32 bits");
-        let divisor = self.read(i, 0)? & mask(width);
-        ensure!(divisor != 0, "native x86 division by zero");
-        let dividend = if width == 1 {
-            u64::from(self.registers[EAX] & 0xffff)
-        } else {
-            ((u64::from(self.registers[EDX]) & mask(width)) << (width * 8))
-                | (u64::from(self.registers[EAX]) & mask(width))
-        };
-        let (quotient, remainder) = if i.mnemonic() == Mnemonic::Idiv {
-            let dividend = signed(dividend, width * 2);
-            let divisor = signed(divisor, width);
-            let quotient = dividend
-                .checked_div(divisor)
-                .context("native x86 signed division overflow")?;
-            ensure!(
-                quotient == signed(quotient as u64, width),
-                "native x86 quotient exceeds register width"
-            );
-            (quotient as u64, (dividend % divisor) as u64)
-        } else {
-            let quotient = dividend / divisor;
-            ensure!(
-                quotient <= mask(width),
-                "native x86 quotient exceeds register width"
-            );
-            (quotient, dividend % divisor)
-        };
-        self.set_register(
-            match width {
-                1 => Register::AL,
-                2 => Register::AX,
-                _ => Register::EAX,
-            },
-            quotient,
-        )?;
-        self.set_register(
-            match width {
-                1 => Register::AH,
-                2 => Register::DX,
-                _ => Register::EDX,
-            },
-            remainder,
-        )
-    }
-    fn string(&mut self, i: &Prepared) -> Result<()> {
-        use Mnemonic::*;
-        let m = i.mnemonic();
-        let width = match m {
-            Movsb | Stosb | Lodsb => 1,
-            Movsw | Stosw | Lodsw => 2,
-            _ => 4,
-        };
-        ensure!(
-            i.op_kinds()
-                .any(|kind| matches!(kind, OpKind::MemorySegESI | OpKind::MemoryESEDI))
-                && i.op_kinds().all(|kind| matches!(
-                    kind,
-                    OpKind::MemorySegESI | OpKind::MemoryESEDI | OpKind::Register
-                )),
-            "native x86 string address size is unsupported"
-        );
-        ensure!(
-            !matches!(i.segment_prefix(), Register::FS | Register::GS),
-            "native x86 string segment is unsupported"
-        );
-        let repeated = i.has_rep_prefix() || i.has_repne_prefix();
-        let count = if repeated { self.registers[ECX] } else { 1 };
-        for _ in 0..count {
-            self.charge()?;
-            let value = if matches!(m, Stosb | Stosw | Stosd) {
-                u64::from(self.registers[EAX])
-            } else {
-                self.memory.read(self.registers[ESI], width)?
+                StepNext::Returned => None,
             };
-            if matches!(m, Lodsb | Lodsw | Lodsd) {
-                self.set_register(
-                    match width {
-                        1 => Register::AL,
-                        2 => Register::AX,
-                        _ => Register::EAX,
-                    },
-                    value,
-                )?;
-            } else {
-                self.memory.write(self.registers[EDI], width, value)?;
-            }
-            let step = if self.flag(DF) {
-                0u32.wrapping_sub(width as u32)
-            } else {
-                width as u32
-            };
-            if !matches!(m, Stosb | Stosw | Stosd) {
-                self.registers[ESI] = self.registers[ESI].wrapping_add(step);
-            }
-            if !matches!(m, Lodsb | Lodsw | Lodsd) {
-                self.registers[EDI] = self.registers[EDI].wrapping_add(step);
-            }
-            if repeated {
-                self.registers[ECX] -= 1;
-            }
         }
-        Ok(())
+
+        memory.finish()
     }
 }
 
 #[cfg(test)]
-mod probe {
+mod tests {
     use super::*;
+    use ir::SimdOp;
+
+    #[test]
+    fn lazy_flags_match_materialized_across_all_conditions() {
+        let all_conds = [
+            Cond::E,
+            Cond::Ne,
+            Cond::A,
+            Cond::Ae,
+            Cond::B,
+            Cond::Be,
+            Cond::G,
+            Cond::Ge,
+            Cond::L,
+            Cond::Le,
+            Cond::O,
+            Cond::No,
+            Cond::S,
+            Cond::Ns,
+            Cond::P,
+            Cond::Np,
+        ];
+        let regs = [0u32; 9];
+        let samples = [
+            0u32,
+            1,
+            2,
+            0x7f,
+            0x80,
+            0xff,
+            0x7fff,
+            0x8000,
+            0xffff,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+        ];
+        for width in [IntWidth::Byte, IntWidth::Word, IntWidth::Dword] {
+            let m = width.mask32();
+            for &a_raw in &samples {
+                let a = a_raw & m;
+                for &b_raw in &samples {
+                    let b = b_raw & m;
+                    let states = [
+                        FlagState::Add {
+                            a,
+                            b,
+                            res: a.wrapping_add(b) & m,
+                            width,
+                        },
+                        FlagState::Sub {
+                            a,
+                            b,
+                            res: a.wrapping_sub(b) & m,
+                            width,
+                        },
+                        FlagState::Inc {
+                            a,
+                            res: a.wrapping_add(1) & m,
+                            width,
+                            cf: (b & 1) != 0,
+                        },
+                        FlagState::Dec {
+                            a,
+                            res: a.wrapping_sub(1) & m,
+                            width,
+                            cf: (b & 1) != 0,
+                        },
+                        FlagState::Logic { res: a & b, width },
+                    ];
+                    for state in states {
+                        let materialized = FlagState::Materialized(state.materialize());
+                        for cond in all_conds {
+                            assert_eq!(
+                                state.eval_cond(cond, &regs),
+                                materialized.eval_cond(cond, &regs),
+                                "mismatch for {state:?} cond={cond:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_backend_matches_scalar_reference() {
+        let ops = [
+            SimdOp::Pxor,
+            SimdOp::Por,
+            SimdOp::Pand,
+            SimdOp::Pandn,
+            SimdOp::Paddb,
+            SimdOp::Paddw,
+            SimdOp::Paddd,
+            SimdOp::Psubb,
+            SimdOp::Psubw,
+            SimdOp::Psubd,
+            SimdOp::Pmullw,
+            SimdOp::Pmulhw,
+            SimdOp::Pmulhuw,
+            SimdOp::Punpcklbw,
+            SimdOp::Punpcklwd,
+            SimdOp::Punpckldq,
+            SimdOp::Punpckhbw,
+            SimdOp::Punpckhwd,
+            SimdOp::Punpckhdq,
+            SimdOp::Packuswb,
+            SimdOp::Packsswb,
+            SimdOp::Packssdw,
+            SimdOp::Psrlw,
+            SimdOp::Psrld,
+            SimdOp::Psrlq,
+            SimdOp::Psllw,
+            SimdOp::Pslld,
+            SimdOp::Psllq,
+            SimdOp::Psraw,
+            SimdOp::Psrad,
+        ];
+        let vals = [
+            0u64,
+            1,
+            7,
+            15,
+            16,
+            31,
+            32,
+            63,
+            64,
+            255,
+            0x0123_4567_89ab_cdef,
+            0x8000_7fff_ffff_0001,
+            0xffff_ffff_ffff_ffff,
+        ];
+        for op in ops {
+            for &a in &vals {
+                for &b in &vals {
+                    assert_eq!(
+                        simd::evaluate(op, a, b),
+                        simd::scalar(op, a, b),
+                        "SIMD mismatch for {op:?} a={a:#x} b={b:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn executes_mmx_pixel_blend_kernel_and_reuses_cache() {
+        // 32-bit x86 MMX alpha-blend kernel:
+        // Context at [esp+4]: dword[4] points to bank 8 args = [dst, src, table, count]
+        // Loop: blends 4-byte pixel from [esi] with [edi] via MMX, writes to [edi], advances esi/edi.
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x55,                         // push ebp
+            0x89, 0xe5,                   // mov ebp, esp
+            0x53,                         // push ebx
+            0x56,                         // push esi
+            0x57,                         // push edi
+            0x8b, 0x45, 0x08,             // mov eax, [ebp+8]    ; context
+            0x8b, 0x40, 0x10,             // mov eax, [eax+16]   ; args (bank 8)
+            0x8b, 0x38,                   // mov edi, [eax]      ; dst
+            0x8b, 0x70, 0x04,             // mov esi, [eax+4]    ; src
+            0x8b, 0x58, 0x08,             // mov ebx, [eax+8]    ; weight table (qword)
+            0x8b, 0x48, 0x0c,             // mov ecx, [eax+12]   ; pixel count
+            0x0f, 0xef, 0xff,             // pxor mm7, mm7
+            0x0f, 0x6f, 0x33,             // movq mm6, [ebx]     ; 4x u16 weight (e.g. 128)
+            // loop_top (offset 28):
+            0x0f, 0x6e, 0x06,             // movd mm0, [esi]
+            0x0f, 0x6e, 0x0f,             // movd mm1, [edi]
+            0x0f, 0x60, 0xc7,             // punpcklbw mm0, mm7
+            0x0f, 0x60, 0xcf,             // punpcklbw mm1, mm7
+            0x0f, 0xd5, 0xc6,             // pmullw mm0, mm6
+            0x0f, 0xd5, 0xce,             // pmullw mm1, mm6
+            0x0f, 0xfd, 0xc1,             // paddw mm0, mm1
+            0x0f, 0x71, 0xd0, 0x08,       // psrlw mm0, 8
+            0x0f, 0x67, 0xc7,             // packuswb mm0, mm7
+            0x0f, 0x7e, 0x07,             // movd [edi], mm0
+            0x83, 0xc6, 0x04,             // add esi, 4
+            0x83, 0xc7, 0x04,             // add edi, 4
+            0x49,                         // dec ecx
+            0x75, 0xd8,                   // jnz loop_top (-40)
+            0x0f, 0x77,                   // emms
+            0x5f,                         // pop edi
+            0x5e,                         // pop esi
+            0x5b,                         // pop ebx
+            0x5d,                         // pop ebp
+            0xc3,                         // ret
+        ];
+
+        let mut vm = BinaryVm::new("mmx-blend.scn", code).unwrap();
+        let (src, dst, table) = (0x2000_0000u32, 0x2100_0000u32, 0x2200_0000u32);
+        let pixels = 1024usize;
+        let src_bytes: Vec<u8> = (0..pixels * 4).map(|i| ((i * 37) & 0xff) as u8).collect();
+        let dst_init: Vec<u8> = (0..pixels * 4).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+        let weight_bytes: Vec<u8> = [128u16; 4]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        vm.allocations.insert(src, src_bytes.clone());
+        vm.allocations.insert(dst, dst_init.clone());
+        vm.allocations.insert(table, weight_bytes);
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[..4].copy_from_slice(&[dst, src, table, pixels as u32]);
+
+        let writes = vm.emulate_native(0x1000_0000).unwrap();
+        assert_eq!(writes.len(), 1);
+        for w in writes {
+            w.apply(&mut vm);
+        }
+        let expected: Vec<u8> = src_bytes
+            .iter()
+            .zip(dst_init.iter())
+            .map(|(&s, &d)| (((u32::from(s) * 128 + u32::from(d) * 128) >> 8) & 0xff) as u8)
+            .collect();
+        assert_eq!(vm.allocations[&dst], expected);
+
+        // Second call reuses the verified persistent cache without recompiling.
+        let cached_blocks = vm.x86_cache.borrow().blocks.len();
+        assert!(cached_blocks > 0);
+        vm.allocations.insert(dst, dst_init);
+        let writes2 = vm.emulate_native(0x1000_0000).unwrap();
+        for w in writes2 {
+            w.apply(&mut vm);
+        }
+        assert_eq!(vm.allocations[&dst], expected);
+        assert_eq!(vm.x86_cache.borrow().blocks.len(), cached_blocks);
+    }
+
+    #[test]
+    fn rep_movsb_and_stosd_fast_path_and_overlap() {
+        // rep stosd fills 16 dwords, then rep movsd copies them to another buffer.
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x57,                   // push edi
+            0x56,                   // push esi
+            0x8b, 0x44, 0x24, 0x0c, // mov eax, [esp+12] ; context
+            0x8b, 0x50, 0x10,       // mov edx, [eax+16] ; args
+            0x8b, 0x3a,             // mov edi, [edx]    ; buf_a
+            0x8b, 0x42, 0x08,       // mov eax, [edx+8]  ; pattern
+            0xb9, 0x10, 0x00, 0x00, 0x00, // mov ecx, 16
+            0xfc,                   // cld
+            0xf3, 0xab,             // rep stosd
+            0x8b, 0x32,             // mov esi, [edx]    ; buf_a
+            0x8b, 0x7a, 0x04,       // mov edi, [edx+4]  ; buf_b
+            0xb9, 0x10, 0x00, 0x00, 0x00, // mov ecx, 16
+            0xf3, 0xa5,             // rep movsd
+            0x5e,                   // pop esi
+            0x5f,                   // pop edi
+            0xc3,                   // ret
+        ];
+        let mut vm = BinaryVm::new("rep.scn", code).unwrap();
+        let (buf_a, buf_b) = (0x2000_0000u32, 0x2100_0000u32);
+        vm.allocations.insert(buf_a, vec![0; 64]);
+        vm.allocations.insert(buf_b, vec![0; 64]);
+        vm.sp = 0;
+        let pattern = 0xdead_beefu32;
+        vm.banks.get_mut(&8).unwrap()[..3].copy_from_slice(&[buf_a, buf_b, pattern]);
+        for w in vm.emulate_native(0x1000_0000).unwrap() {
+            w.apply(&mut vm);
+        }
+        let expected: Vec<u8> = [pattern; 16].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(vm.allocations[&buf_a], expected);
+        assert_eq!(vm.allocations[&buf_b], expected);
+    }
+
+    #[test]
+    fn self_modifying_code_invalidates_block_mid_execution() {
+        // Modifies the immediate byte of the following `mov eax, 0x11111111` to `0x22`
+        // and stores eax to [edi].
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,       // mov eax, [esp+4]   ; context
+            0x8b, 0x40, 0x10,             // mov eax, [eax+16]  ; args
+            0x8b, 0x00,                   // mov eax, [eax]     ; dst
+            0xc6, 0x05, 0x11, 0x00, 0x00, 0x10, 0x22, // mov byte ptr [0x10000011], 0x22
+            0xba, 0x11, 0x00, 0x00, 0x00, // mov edx, 0x11      ; immediate byte at 0x10000011
+            0x89, 0x10,                   // mov [eax], edx
+            0xc3,                         // ret
+        ];
+        let mut vm = BinaryVm::new("smc.scn", code).unwrap();
+        let dst = 0x2000_0000u32;
+        vm.allocations.insert(dst, vec![0; 4]);
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[0] = dst;
+        for w in vm.emulate_native(0x1000_0000).unwrap() {
+            w.apply(&mut vm);
+        }
+        assert_eq!(u32::from_le_bytes(vm.allocations[&dst][..4].try_into().unwrap()), 0x22);
+    }
+
     #[test]
     #[ignore]
-    fn compare_pixel_kernel() {
-        let code = std::fs::read("/tmp/shiinario-native-10064db6.bin").unwrap();
-        for size in [32u32, 128, 320] {
-            let mut vm = BinaryVm::new("probe.scn", code.clone()).unwrap();
-            let (source, target, table) = (0x2000_0000u32, 0x2100_0000u32, 0x2200_0000u32);
-            let stride = (size + 1) * 4;
-            vm.allocations.insert(source, (0..stride * (size + 1)).map(|i| (i.wrapping_mul(71) >> 3) as u8).collect());
-            vm.allocations.insert(target, vec![13; (size * 2 * size * 2 * 4) as usize]);
-            vm.allocations.insert(table, vec![57; size as usize * 16 * 8]);
-            vm.sp = 0;
-            let args = [target, size * 2 * 4, 0, 0, size * 2 * 16, size * 2 * 16, source, stride, 0, 0, size * 16, size * 16, table];
-            vm.banks.get_mut(&8).unwrap()[..args.len()].copy_from_slice(&args);
-            let started = std::time::Instant::now();
-            let reference = vm.emulate_native_reference(0x1000_0000).unwrap();
-            let reference_time = started.elapsed();
-            let started = std::time::Instant::now();
-            let actual = vm.emulate_native(0x1000_0000).unwrap();
-            let actual_time = started.elapsed();
-            fn values(writes: Vec<Write>) -> Vec<Vec<u8>> { writes.into_iter().map(|w| match w { Write::Memory(_, b) | Write::Flags(_, b) => b }).collect() }
-            assert_eq!(values(reference), values(actual));
-            eprintln!("{size}: reference={reference_time:?} prepared={actual_time:?}");
+    fn bench_mmx_pixel_blend_640x480() {
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x55, 0x89, 0xe5, 0x53, 0x56, 0x57,
+            0x8b, 0x45, 0x08, 0x8b, 0x40, 0x10,
+            0x8b, 0x38, 0x8b, 0x70, 0x04, 0x8b, 0x58, 0x08, 0x8b, 0x48, 0x0c,
+            0x0f, 0xef, 0xff, 0x0f, 0x6f, 0x33,
+            0x0f, 0x6e, 0x06, 0x0f, 0x6e, 0x0f,
+            0x0f, 0x60, 0xc7, 0x0f, 0x60, 0xcf,
+            0x0f, 0xd5, 0xc6, 0x0f, 0xd5, 0xce,
+            0x0f, 0xfd, 0xc1, 0x0f, 0x71, 0xd0, 0x08,
+            0x0f, 0x67, 0xc7, 0x0f, 0x7e, 0x07,
+            0x83, 0xc6, 0x04, 0x83, 0xc7, 0x04,
+            0x49, 0x75, 0xd8,
+            0x0f, 0x77, 0x5f, 0x5e, 0x5b, 0x5d, 0xc3,
+        ];
+        let mut vm = BinaryVm::new("bench.scn", code).unwrap();
+        let (src, dst, table) = (0x2000_0000u32, 0x2100_0000u32, 0x2200_0000u32);
+        let pixels = 640usize * 480;
+        vm.allocations.insert(src, vec![0x5a; pixels * 4]);
+        vm.allocations.insert(dst, vec![0xa5; pixels * 4]);
+        vm.allocations.insert(table, [128u16; 4].into_iter().flat_map(u16::to_le_bytes).collect());
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[..4].copy_from_slice(&[dst, src, table, pixels as u32]);
+
+        // Warmup + 10 frames
+        let _ = vm.emulate_native(0x1000_0000).unwrap();
+        let frames = 10u32;
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            let writes = vm.emulate_native(0x1000_0000).unwrap();
+            for w in writes {
+                w.apply(&mut vm);
+            }
         }
+        let elapsed = started.elapsed();
+        let per_frame_ms = elapsed.as_secs_f64() * 1000.0 / f64::from(frames);
+        let total_insns = (pixels as f64) * 14.0 * f64::from(frames);
+        let mips = total_insns / elapsed.as_secs_f64() / 1e6;
+        eprintln!("640x480 MMX blend: {per_frame_ms:.2} ms/frame ({mips:.1} MIPS)");
     }
 }

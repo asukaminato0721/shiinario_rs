@@ -12,4 +12,6 @@ serde.workspace = true
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 [dev-dependencies]
+base16ct.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
