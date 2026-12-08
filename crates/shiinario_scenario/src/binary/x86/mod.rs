@@ -1,5 +1,9 @@
-//! Bounded 32-bit x86 interpretation for SCN 0276. No native host code executes.
+//! Bounded 32-bit x86 execution for SCN 0276 (template JIT on x86-64, Micro-IR interpreter fallback).
 mod ir;
+#[cfg(target_arch = "x86_64")]
+mod jit;
+#[cfg(target_arch = "x86_64")]
+mod jit_x64;
 mod lower;
 mod memory;
 mod simd;
@@ -11,8 +15,10 @@ use ir::{
     AluOp, BlockId, ColdOp, CompiledBlock, Cond, IntWidth, LogicOp, LoopKind, MicroOp, Operand,
     RegSlot, RegView, ShiftOp, StringOp, Terminator,
 };
+#[cfg(target_arch = "x86_64")]
+use jit::{JitOutcome, JitRegion};
 use memory::{FLAGS_BASE, Memory, STACK_BASE, STACK_SIZE};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
@@ -20,6 +26,8 @@ const RETURN: u32 = 0xffff_fff0;
 const STEP_LIMIT: u64 = 100_000_000;
 const DECODE_LIMIT: usize = 16384;
 const MAX_BLOCK_LEN: usize = 64;
+#[cfg(target_arch = "x86_64")]
+const MAX_REGION_BLOCKS: usize = 512;
 
 const CF: u32 = 1;
 const PF: u32 = 4;
@@ -59,6 +67,8 @@ pub(super) struct CodeCache {
     index: AddrMap<BlockId>,
     verified_slices: Vec<(u32, Box<[u8]>)>,
     decoded_instructions: usize,
+    #[cfg(target_arch = "x86_64")]
+    jit_regions: AddrMap<Option<JitRegion>>,
 }
 impl CodeCache {
     fn clear(&mut self) {
@@ -66,6 +76,8 @@ impl CodeCache {
         self.index.clear();
         self.verified_slices.clear();
         self.decoded_instructions = 0;
+        #[cfg(target_arch = "x86_64")]
+        self.jit_regions.clear();
     }
 
     fn verify_against(&mut self, memory: &mut Memory<'_>) {
@@ -123,6 +135,77 @@ impl CodeCache {
         self.blocks.push(compiled);
         self.index.insert(start_ip, id);
         Ok(id)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn get_or_compile_region(
+        &mut self,
+        entry_ip: u32,
+        memory: &mut Memory<'_>,
+        call_decoded: &mut usize,
+    ) -> Result<Option<&JitRegion>> {
+        if !self.jit_regions.contains_key(&entry_ip) {
+            let entry_id = self.get_or_compile(entry_ip, memory, call_decoded)?;
+            let mut region_blocks: Vec<(u32, BlockId)> = Vec::with_capacity(16);
+            let mut visited: AddrMap<()> = AddrMap::default();
+            let mut queue: VecDeque<(u32, BlockId)> = VecDeque::new();
+            visited.insert(entry_ip, ());
+            queue.push_back((entry_ip, entry_id));
+
+            while let Some((ip, id)) = queue.pop_front() {
+                region_blocks.push((ip, id));
+                if region_blocks.len() < MAX_REGION_BLOCKS {
+                    let mut next_ips = [None; 2];
+                    match &self.blocks[id.0 as usize].terminator {
+                        Terminator::Fallthrough { next_ip, .. } => {
+                            next_ips[0] = Some(*next_ip);
+                        }
+                        Terminator::JumpDirect { target_ip, .. } => {
+                            next_ips[0] = Some(*target_ip);
+                        }
+                        Terminator::Branch {
+                            taken_ip,
+                            fallthrough_ip,
+                            ..
+                        }
+                        | Terminator::Loop {
+                            taken_ip,
+                            fallthrough_ip,
+                            ..
+                        } => {
+                            next_ips[0] = Some(*taken_ip);
+                            next_ips[1] = Some(*fallthrough_ip);
+                        }
+                        Terminator::CallDirect {
+                            target_ip,
+                            return_ip,
+                            ..
+                        } => {
+                            next_ips[0] = Some(*target_ip);
+                            next_ips[1] = Some(*return_ip);
+                        }
+                        Terminator::JumpIndirect { .. }
+                        | Terminator::CallIndirect { .. }
+                        | Terminator::Ret { .. }
+                        | Terminator::Trap { .. } => {}
+                    }
+                    for candidate in next_ips.into_iter().flatten() {
+                        let room = region_blocks.len() + queue.len() < MAX_REGION_BLOCKS;
+                        if room && candidate != RETURN && !visited.contains_key(&candidate) {
+                            // Secondary block decode errors stay deferred until actually reached.
+                            if let Ok(target_id) = self.get_or_compile(candidate, memory, call_decoded) {
+                                visited.insert(candidate, ());
+                                queue.push_back((candidate, target_id));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let compiled = jit_x64::compile_region(&region_blocks, &self.blocks).ok();
+            self.jit_regions.insert(entry_ip, compiled);
+        }
+        Ok(self.jit_regions.get(&entry_ip).and_then(Option::as_ref))
     }
 
     fn patch_edge(&mut self, from: BlockId, edge: EdgeSlot, to: BlockId) {
@@ -719,6 +802,21 @@ impl CpuState {
                 }
                 Ok(())
             }
+            MicroOp::AddMem32R32 { addr, src, flags } => {
+                let ea = addr.evaluate(&self.regs);
+                let a = memory.read_u32(ea)?;
+                let b = self.regs[src.index()];
+                let res = a.wrapping_add(b);
+                if flags {
+                    self.flags = FlagState::Add {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                memory.write_u32(ea, res)
+            }
             MicroOp::SubR32R32 { dst, src, flags } => {
                 let a = self.regs[dst.index()];
                 let b = self.regs[src.index()];
@@ -762,6 +860,21 @@ impl CpuState {
                     };
                 }
                 Ok(())
+            }
+            MicroOp::SubMem32R32 { addr, src, flags } => {
+                let ea = addr.evaluate(&self.regs);
+                let a = memory.read_u32(ea)?;
+                let b = self.regs[src.index()];
+                let res = a.wrapping_sub(b);
+                if flags {
+                    self.flags = FlagState::Sub {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                memory.write_u32(ea, res)
             }
             MicroOp::CmpR32R32 { lhs, rhs } => {
                 let a = self.regs[lhs.index()];
@@ -824,6 +937,36 @@ impl CpuState {
                     };
                 }
                 Ok(())
+            }
+            MicroOp::IncMem32 { addr, flags } => {
+                let ea = addr.evaluate(&self.regs);
+                let a = memory.read_u32(ea)?;
+                let res = a.wrapping_add(1);
+                if flags {
+                    let cf = self.flags.cf();
+                    self.flags = FlagState::Inc {
+                        a,
+                        res,
+                        width: IntWidth::Dword,
+                        cf,
+                    };
+                }
+                memory.write_u32(ea, res)
+            }
+            MicroOp::DecMem32 { addr, flags } => {
+                let ea = addr.evaluate(&self.regs);
+                let a = memory.read_u32(ea)?;
+                let res = a.wrapping_sub(1);
+                if flags {
+                    let cf = self.flags.cf();
+                    self.flags = FlagState::Dec {
+                        a,
+                        res,
+                        width: IntWidth::Dword,
+                        cf,
+                    };
+                }
+                memory.write_u32(ea, res)
             }
             MicroOp::AndR32R32 { dst, src, flags } => {
                 let res = self.regs[dst.index()] & self.regs[src.index()];
@@ -1753,6 +1896,15 @@ fn execute_block(
 
 impl BinaryVm {
     pub(super) fn emulate_native(&self, address: u32) -> Result<Vec<Write>> {
+        self.emulate_native_with_mode(address, true)
+    }
+
+    #[cfg(test)]
+    fn emulate_native_interpreted(&self, address: u32) -> Result<Vec<Write>> {
+        self.emulate_native_with_mode(address, false)
+    }
+
+    fn emulate_native_with_mode(&self, address: u32, allow_jit: bool) -> Result<Vec<Write>> {
         let mut memory = Memory::new(self);
         let mut state = CpuState::new(address);
         let context = STACK_BASE;
@@ -1775,6 +1927,45 @@ impl BinaryVm {
         cache.verify_against(&mut memory);
         let mut call_decoded = 0usize;
         let mut code_revision = memory.code_revision;
+
+        #[cfg(target_arch = "x86_64")]
+        let mut use_jit = allow_jit;
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = allow_jit;
+
+        #[cfg(target_arch = "x86_64")]
+        while use_jit && state.ip != RETURN {
+            if state.steps + (MAX_BLOCK_LEN as u64) > STEP_LIMIT {
+                use_jit = false;
+            } else if let Some(region) =
+                cache.get_or_compile_region(state.ip, &mut memory, &mut call_decoded)?
+            {
+                match region.run(&mut state, &mut memory) {
+                    JitOutcome::Returned => {
+                        state.ip = RETURN;
+                    }
+                    JitOutcome::ContinueAt(next_ip) => {
+                        state.ip = next_ip;
+                    }
+                    JitOutcome::Smc(next_ip) => {
+                        if memory.code_revision != code_revision {
+                            cache.clear();
+                            call_decoded = 0;
+                            code_revision = memory.code_revision;
+                        }
+                        state.ip = next_ip;
+                    }
+                    JitOutcome::StepLimit(next_ip) => {
+                        state.ip = next_ip;
+                        use_jit = false;
+                    }
+                    JitOutcome::Error(err) => return Err(err),
+                }
+            } else {
+                use_jit = false;
+            }
+        }
+
         let mut current = if state.ip == RETURN {
             None
         } else {
@@ -1782,7 +1973,12 @@ impl BinaryVm {
         };
 
         while let Some(block_id) = current {
-            let next = execute_block(block_id, &cache.blocks[block_id.0 as usize], &mut state, &mut memory)?;
+            let next = execute_block(
+                block_id,
+                &cache.blocks[block_id.0 as usize],
+                &mut state,
+                &mut memory,
+            )?;
             current = match next {
                 StepNext::Direct(next_id) => Some(next_id),
                 StepNext::Resolve {
@@ -2025,9 +2221,20 @@ mod tests {
         vm.sp = 0;
         vm.banks.get_mut(&8).unwrap()[..4].copy_from_slice(&[dst, src, table, pixels as u32]);
 
-        let writes = vm.emulate_native(0x1000_0000).unwrap();
-        assert_eq!(writes.len(), 1);
-        for w in writes {
+        // Compare JIT vs Interpreter on the same kernel.
+        let interp_writes = vm.emulate_native_interpreted(0x1000_0000).unwrap();
+        let jit_writes = vm.emulate_native(0x1000_0000).unwrap();
+        assert_eq!(jit_writes.len(), 1);
+        assert_eq!(interp_writes.len(), 1);
+        let extract = |ws: Vec<Write>| -> Vec<u8> {
+            ws.into_iter()
+                .flat_map(|w| match w {
+                    Write::Memory(_, b) | Write::Flags(_, b) => b,
+                })
+                .collect()
+        };
+        assert_eq!(extract(jit_writes), extract(interp_writes));
+        for w in vm.emulate_native(0x1000_0000).unwrap() {
             w.apply(&mut vm);
         }
         let expected: Vec<u8> = src_bytes
@@ -2152,6 +2359,82 @@ mod tests {
         let per_frame_ms = elapsed.as_secs_f64() * 1000.0 / f64::from(frames);
         let total_insns = (pixels as f64) * 14.0 * f64::from(frames);
         let mips = total_insns / elapsed.as_secs_f64() / 1e6;
-        eprintln!("640x480 MMX blend: {per_frame_ms:.2} ms/frame ({mips:.1} MIPS)");
+        eprintln!("640x480 MMX blend (JIT): {per_frame_ms:.2} ms/frame ({mips:.1} MIPS)");
+
+        // Also compare interpreter speed on the exact same workload.
+        let started_interp = std::time::Instant::now();
+        for _ in 0..frames {
+            let writes = vm.emulate_native_interpreted(0x1000_0000).unwrap();
+            for w in writes {
+                w.apply(&mut vm);
+            }
+        }
+        let elapsed_interp = started_interp.elapsed();
+        let interp_ms = elapsed_interp.as_secs_f64() * 1000.0 / f64::from(frames);
+        let interp_mips = total_insns / elapsed_interp.as_secs_f64() / 1e6;
+        eprintln!(
+            "640x480 MMX blend (Interp): {interp_ms:.2} ms/frame ({interp_mips:.1} MIPS) -> JIT speedup: {:.1}x",
+            interp_ms / per_frame_ms
+        );
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_memory_rmw_and_calls() {
+        // Exercises add [esp+...], reg; sub [esp+...], reg; dec dword ptr [esp+...];
+        // call rel32 / ret; conditional branches; and compares JIT vs interpreter bit-for-bit.
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x55,                         // push ebp
+            0x89, 0xe5,                   // mov ebp, esp
+            0x83, 0xec, 0x10,             // sub esp, 16
+            0x8b, 0x45, 0x08,             // mov eax, [ebp+8]    ; context
+            0x8b, 0x40, 0x10,             // mov eax, [eax+16]   ; args
+            0x8b, 0x10,                   // mov edx, [eax]      ; dst
+            0xc7, 0x44, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [esp+0], 0 (acc)
+            0xc7, 0x44, 0x24, 0x04, 0x0a, 0x00, 0x00, 0x00, // mov dword ptr [esp+4], 10 (cnt)
+            // loop_top (offset 29):
+            0x8b, 0x4c, 0x24, 0x04,       // mov ecx, [esp+4]
+            0xe8, 0x10, 0x00, 0x00, 0x00, // call add_double (+16 -> offset 54)
+            0x01, 0x44, 0x24, 0x00,       // add [esp+0], eax
+            0xff, 0x4c, 0x24, 0x04,       // dec dword ptr [esp+4]
+            0x75, 0xed,                   // jnz loop_top (-19 -> offset 29)
+            0x8b, 0x44, 0x24, 0x00,       // mov eax, [esp+0]
+            0x89, 0x02,                   // mov [edx], eax
+            0xc9,                         // leave
+            0xc3,                         // ret
+            // add_double (offset 54? check below!)
+        ];
+        // Compute exact call offset cleanly:
+        let mut program = code;
+        let call_patch = 35; // offset of rel32 inside `e8 xx xx xx xx`
+        let target = program.len();
+        let rel = (target as isize - (call_patch + 4) as isize) as i32;
+        program[call_patch..call_patch + 4].copy_from_slice(&rel.to_le_bytes());
+        // add_double: eax = ecx * 2 + 1; ret
+        program.extend_from_slice(&[
+            0x8d, 0x44, 0x09, 0x01, // lea eax, [ecx + ecx + 1]
+            0xc3,                   // ret
+        ]);
+
+        let mut vm = BinaryVm::new("rmw-call.scn", program).unwrap();
+        let dst = 0x2000_0000u32;
+        vm.allocations.insert(dst, vec![0; 4]);
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[0] = dst;
+
+        let interp = vm.emulate_native_interpreted(0x1000_0000).unwrap();
+        let jit = vm.emulate_native(0x1000_0000).unwrap();
+        let bytes_of = |ws: Vec<Write>| -> Vec<u8> {
+            ws.into_iter()
+                .flat_map(|w| match w {
+                    Write::Memory(_, b) | Write::Flags(_, b) => b,
+                })
+                .collect()
+        };
+        let interp_bytes = bytes_of(interp);
+        let jit_bytes = bytes_of(jit);
+        assert_eq!(jit_bytes, interp_bytes);
+        // sum_{k=1..=10} (2*k + 1) = 2*55 + 10 = 120
+        assert_eq!(u32::from_le_bytes(jit_bytes[..4].try_into().unwrap()), 120);
     }
 }

@@ -362,7 +362,7 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 IntWidth::Dword
             };
             let op = match (reg32_of(src), width) {
-                (Some(slot), IntWidth::Dword) => MicroOp::PushR32(slot),
+                (Some(slot), IntWidth::Dword) if slot != RegSlot::ESP => MicroOp::PushR32(slot),
                 _ => push_cold(cold, ColdOp::Push { src, width }),
             };
             Ok(LoweredStep {
@@ -488,6 +488,15 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         flags: true,
                     }
                 }
+                (AluOp::Add, Operand::Mem(addr, Width::Dword), Operand::Reg(s))
+                    if s.width == IntWidth::Dword =>
+                {
+                    MicroOp::AddMem32R32 {
+                        addr,
+                        src: s.slot,
+                        flags: true,
+                    }
+                }
                 (AluOp::Sub, Operand::Reg(d), Operand::Reg(s))
                     if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
                 {
@@ -512,6 +521,15 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                     MicroOp::SubR32Mem32 {
                         dst: d.slot,
                         addr,
+                        flags: true,
+                    }
+                }
+                (AluOp::Sub, Operand::Mem(addr, Width::Dword), Operand::Reg(s))
+                    if s.width == IntWidth::Dword =>
+                {
+                    MicroOp::SubMem32R32 {
+                        addr,
+                        src: s.slot,
                         flags: true,
                     }
                 }
@@ -560,16 +578,18 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 .ok_or_else(|| "native x86 integer arithmetic width exceeds 32 bits".to_string())?;
             let dec = m == Dec;
             let may_write_mem = dst.is_mem();
-            let op = match reg32_of(dst) {
-                Some(slot) if dec => MicroOp::DecR32 {
-                    dst: slot,
+            let op = match dst {
+                Operand::Reg(v) if v.width == IntWidth::Dword && dec => MicroOp::DecR32 {
+                    dst: v.slot,
                     flags: true,
                 },
-                Some(slot) => MicroOp::IncR32 {
-                    dst: slot,
+                Operand::Reg(v) if v.width == IntWidth::Dword => MicroOp::IncR32 {
+                    dst: v.slot,
                     flags: true,
                 },
-                None => push_cold(
+                Operand::Mem(addr, Width::Dword) if dec => MicroOp::DecMem32 { addr, flags: true },
+                Operand::Mem(addr, Width::Dword) => MicroOp::IncMem32 { addr, flags: true },
+                _ => push_cold(
                     cold,
                     ColdOp::IncDec {
                         dst,
@@ -1094,11 +1114,15 @@ fn apply_flag_flag(op: &mut MicroOp, cold: &mut [ColdOp], keep_flags: bool) {
         MicroOp::AddR32R32 { flags, .. }
         | MicroOp::AddR32Imm { flags, .. }
         | MicroOp::AddR32Mem32 { flags, .. }
+        | MicroOp::AddMem32R32 { flags, .. }
         | MicroOp::SubR32R32 { flags, .. }
         | MicroOp::SubR32Imm { flags, .. }
         | MicroOp::SubR32Mem32 { flags, .. }
+        | MicroOp::SubMem32R32 { flags, .. }
         | MicroOp::IncR32 { flags, .. }
         | MicroOp::DecR32 { flags, .. }
+        | MicroOp::IncMem32 { flags, .. }
+        | MicroOp::DecMem32 { flags, .. }
         | MicroOp::AndR32R32 { flags, .. }
         | MicroOp::AndR32Imm { flags, .. }
         | MicroOp::OrR32R32 { flags, .. }
