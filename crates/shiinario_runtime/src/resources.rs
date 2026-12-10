@@ -138,10 +138,28 @@ impl Image {
         }
     }
 }
+enum FileBacking {
+    Memory(Vec<u8>),
+    Media(crate::media::MediaFile),
+}
+impl FileBacking {
+    fn memory_len(&self) -> usize {
+        match self {
+            Self::Memory(bytes) => bytes.len(),
+            Self::Media(_) => 0,
+        }
+    }
+    fn len(&self) -> Result<u64> {
+        match self {
+            Self::Memory(bytes) => Ok(bytes.len() as u64),
+            Self::Media(media) => media.len(),
+        }
+    }
+}
 struct OpenFile {
     name: String,
-    bytes: Vec<u8>,
-    position: usize,
+    backing: FileBacking,
+    position: u64,
     access: u32,
 }
 /// Exact invalidated regions. Their bounding box can contain unfinished pixels.
@@ -249,8 +267,8 @@ impl Resources {
     }
 
     pub fn asset_sizes(&self, project: &Project, name: &str) -> Result<[u32; 2]> {
-        if let Some(path) = self.media.resolve(name)? {
-            let size = shiinario_assets::fs::metadata(path)?.len();
+        if let Some(media_file) = self.media.resolve(name)? {
+            let size = media_file.len()?;
             return Ok([
                 u32::try_from(size).context("media file exceeds 32-bit size")?,
                 0,
@@ -293,17 +311,8 @@ impl Resources {
         project.read_with_archives(name, &self.archives)
     }
     pub fn read_file_contents(&self, project: &Project, name: &str) -> Result<Vec<u8>> {
-        if let Some(path) = self.media.resolve(name)? {
-            use std::io::Read;
-            let file = shiinario_assets::fs::File::open(path)?;
-            ensure!(
-                file.metadata()?.len() <= LIMIT as u64,
-                "media file exceeds memory cap"
-            );
-            let mut bytes = Vec::new();
-            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() <= LIMIT, "media file exceeds memory cap");
-            return Ok(bytes);
+        if let Some(media_file) = self.media.resolve(name)? {
+            return media_file.read_all(LIMIT);
         }
         ensure!(
             !self
@@ -325,25 +334,32 @@ impl Resources {
             "unsupported file access {access:#x}"
         );
         ensure!(self.files.len() < 256, "too many open files");
-        let key = if self.media.resolve(name)?.is_some() {
+        let (key, backing, length) = if let Some(media_file) = self.media.resolve(name)? {
             ensure!(access == 0x80000000, "media files are read-only");
-            name.to_owned()
+            let size = media_file.len()?;
+            let length = u32::try_from(size).context("media file exceeds 32-bit size")?;
+            (name.to_owned(), FileBacking::Media(media_file), length)
         } else {
-            shiinario_assets::project::normalize(name)?
+            let key = shiinario_assets::project::normalize(name)?;
+            let bytes = self.read_file_contents(project, name)?;
+            let total: usize = self
+                .files
+                .values()
+                .map(|file| file.backing.memory_len())
+                .sum();
+            ensure!(
+                bytes.len() <= 16 * 1024 * 1024 && total + bytes.len() <= 64 * 1024 * 1024,
+                "open files exceed memory cap"
+            );
+            let length = bytes.len() as u32;
+            (key, FileBacking::Memory(bytes), length)
         };
-        let bytes = self.read_file_contents(project, name)?;
-        let total: usize = self.files.values().map(|file| file.bytes.len()).sum();
-        ensure!(
-            bytes.len() <= 16 * 1024 * 1024 && total + bytes.len() <= 64 * 1024 * 1024,
-            "open files exceed memory cap"
-        );
         let handle = (1..=256).find(|id| !self.files.contains_key(id)).unwrap();
-        let length = bytes.len() as u32;
         self.files.insert(
             handle,
             OpenFile {
                 name: key,
-                bytes,
+                backing,
                 position: 0,
                 access,
             },
@@ -361,29 +377,36 @@ impl Resources {
             file.access & 0x80000000 != 0,
             "file is not open for reading"
         );
-        let start = file.position.min(file.bytes.len());
-        let end = file
-            .position
-            .saturating_add(length as usize)
-            .min(file.bytes.len());
-        let bytes = file.bytes[start..end].to_vec();
-        file.position += bytes.len();
+        let bytes = match &file.backing {
+            FileBacking::Memory(buf) => {
+                let start = (file.position as usize).min(buf.len());
+                let end = start.saturating_add(length as usize).min(buf.len());
+                buf[start..end].to_vec()
+            }
+            FileBacking::Media(media_file) => {
+                media_file.read_range(file.position, length as usize)?
+            }
+        };
+        file.position += bytes.len() as u64;
         Ok(bytes)
     }
     pub fn seek_file(&mut self, handle: u32, distance: i32, origin: u32) -> Result<u32> {
         let file = self.files.get_mut(&handle).context("invalid file handle")?;
         let base = match origin {
-            0 => 0,
+            0 => 0u64,
             1 => file.position,
-            2 => file.bytes.len(),
+            2 => file.backing.len()?,
             _ => bail!("invalid file seek origin"),
         };
-        let position = base as i64 + i64::from(distance);
+        let position = i64::try_from(base)
+            .ok()
+            .and_then(|b| b.checked_add(i64::from(distance)))
+            .context("invalid file seek position")?;
         ensure!(
             (0..=u32::MAX as i64 - 1).contains(&position),
             "invalid file seek position"
         );
-        file.position = position as usize;
+        file.position = position as u64;
         Ok(position as u32)
     }
     pub fn write_file_handle(
@@ -401,29 +424,36 @@ impl Resources {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let end = file
-            .position
-            .checked_add(bytes.len())
+        let end = usize::try_from(file.position)
+            .ok()
+            .and_then(|pos| pos.checked_add(bytes.len()))
             .context("file size overflow")?;
         ensure!(end <= 16 * 1024 * 1024, "file write exceeds cap");
         let total: usize = self
             .files
             .iter()
             .filter(|(id, _)| **id != handle)
-            .map(|(_, file)| file.bytes.len())
+            .map(|(_, file)| file.backing.memory_len())
             .sum();
+        let current_len = file.backing.memory_len();
         ensure!(
-            total + end.max(file.bytes.len()) <= 64 * 1024 * 1024,
+            total + end.max(current_len) <= 64 * 1024 * 1024,
             "open files exceed memory cap"
         );
-        let mut contents = file.bytes.clone();
-        contents.resize(end.max(contents.len()), 0);
-        contents[file.position..end].copy_from_slice(&bytes);
+        let FileBacking::Memory(existing) = &file.backing else {
+            bail!("media files are read-only");
+        };
+        let mut contents = existing.clone();
+        if contents.len() < end {
+            contents.resize(end, 0);
+        }
+        let pos = file.position as usize;
+        contents[pos..end].copy_from_slice(&bytes);
         let name = file.name.clone();
         self.write_file(project, &name, contents.clone(), simulated)?;
         let file = self.files.get_mut(&handle).unwrap();
-        file.bytes = contents;
-        file.position = end;
+        file.backing = FileBacking::Memory(contents);
+        file.position = end as u64;
         Ok(bytes.len() as u32)
     }
     pub fn file_exists(&self, project: &Project, name: &str) -> Result<bool> {
