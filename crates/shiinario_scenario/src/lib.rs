@@ -18,9 +18,19 @@ pub use text::{TextEncoding, TextStyle};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+fn serialize_arc_str<S: serde::Serializer>(
+    value: &Arc<str>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(value)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Location {
-    pub scenario: String,
+    #[serde(serialize_with = "serialize_arc_str")]
+    pub scenario: Arc<str>,
     pub offset: usize,
     pub line: Option<usize>,
 }
@@ -53,6 +63,7 @@ pub struct TextScript {
 impl TextScript {
     pub fn parse(name: impl Into<String>, data: &[u8]) -> Result<Self> {
         let name = name.into();
+        let scenario_name: Arc<str> = Arc::from(name.as_str());
         ensure!(data.len() <= 16 * 1024 * 1024, "scenario exceeds size cap");
         ensure!(!data.contains(&0), "binary data in text scenario");
         let encoding = TextEncoding::detect(data);
@@ -76,7 +87,7 @@ impl TextScript {
             );
             let text = text.trim_end();
             let location = Location {
-                scenario: name.clone(),
+                scenario: Arc::clone(&scenario_name),
                 offset,
                 line: Some(line + 1),
             };
@@ -298,8 +309,8 @@ impl TextVm {
             .records
             .get(self.pc)
             .map(|r| r.location().clone())
-            .unwrap_or(Location {
-                scenario: self.script.name.clone(),
+            .unwrap_or_else(|| Location {
+                scenario: Arc::from(self.script.name.as_str()),
                 offset: self.script.byte_len,
                 line: None,
             })

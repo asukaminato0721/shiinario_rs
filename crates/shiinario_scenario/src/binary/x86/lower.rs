@@ -1,7 +1,8 @@
 //! Decode x86 basic blocks into compact Micro-IR with dead-flag elimination.
 use super::ir::{
-    AluOp, CompiledBlock, Cond, ColdOp, IntWidth, LogicOp, LoopKind, MemAddr, MicroOp, MmxSlot,
-    Operand, RegSlot, RegView, ShiftOp, SimdOp, StringOp, Terminator,
+    AddSubOp, AluOp, ColdOp, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
+    LoopKind, MemAddr, MicroOp, MmxSlot, Operand, RegSlot, RegView, ShiftOp, SimdOp, StringOp,
+    Terminator,
 };
 use super::memory::Width;
 use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
@@ -464,7 +465,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Add, Operand::Reg(d), Operand::Reg(s))
                     if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
                 {
-                    MicroOp::AddR32R32 {
+                    MicroOp::BinR32R32 {
+                        op: HotBinOp::Add,
                         dst: d.slot,
                         src: s.slot,
                         flags: true,
@@ -473,7 +475,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Add, Operand::Reg(d), Operand::Imm(v, _))
                     if d.width == IntWidth::Dword =>
                 {
-                    MicroOp::AddR32Imm {
+                    MicroOp::BinR32Imm {
+                        op: HotBinOp::Add,
                         dst: d.slot,
                         imm: v as u32,
                         flags: true,
@@ -482,7 +485,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Add, Operand::Reg(d), Operand::Mem(addr, Width::Dword))
                     if d.width == IntWidth::Dword =>
                 {
-                    MicroOp::AddR32Mem32 {
+                    MicroOp::AddSubR32Mem32 {
+                        op: AddSubOp::Add,
                         dst: d.slot,
                         addr,
                         flags: true,
@@ -491,7 +495,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Add, Operand::Mem(addr, Width::Dword), Operand::Reg(s))
                     if s.width == IntWidth::Dword =>
                 {
-                    MicroOp::AddMem32R32 {
+                    MicroOp::AddSubMem32R32 {
+                        op: AddSubOp::Add,
                         addr,
                         src: s.slot,
                         flags: true,
@@ -500,7 +505,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Sub, Operand::Reg(d), Operand::Reg(s))
                     if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
                 {
-                    MicroOp::SubR32R32 {
+                    MicroOp::BinR32R32 {
+                        op: HotBinOp::Sub,
                         dst: d.slot,
                         src: s.slot,
                         flags: true,
@@ -509,7 +515,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Sub, Operand::Reg(d), Operand::Imm(v, _))
                     if d.width == IntWidth::Dword =>
                 {
-                    MicroOp::SubR32Imm {
+                    MicroOp::BinR32Imm {
+                        op: HotBinOp::Sub,
                         dst: d.slot,
                         imm: v as u32,
                         flags: true,
@@ -518,7 +525,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Sub, Operand::Reg(d), Operand::Mem(addr, Width::Dword))
                     if d.width == IntWidth::Dword =>
                 {
-                    MicroOp::SubR32Mem32 {
+                    MicroOp::AddSubR32Mem32 {
+                        op: AddSubOp::Sub,
                         dst: d.slot,
                         addr,
                         flags: true,
@@ -527,7 +535,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (AluOp::Sub, Operand::Mem(addr, Width::Dword), Operand::Reg(s))
                     if s.width == IntWidth::Dword =>
                 {
-                    MicroOp::SubMem32R32 {
+                    MicroOp::AddSubMem32R32 {
+                        op: AddSubOp::Sub,
                         addr,
                         src: s.slot,
                         flags: true,
@@ -579,16 +588,16 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
             let dec = m == Dec;
             let may_write_mem = dst.is_mem();
             let op = match dst {
-                Operand::Reg(v) if v.width == IntWidth::Dword && dec => MicroOp::DecR32 {
+                Operand::Reg(v) if v.width == IntWidth::Dword => MicroOp::IncDecR32 {
                     dst: v.slot,
+                    dec,
                     flags: true,
                 },
-                Operand::Reg(v) if v.width == IntWidth::Dword => MicroOp::IncR32 {
-                    dst: v.slot,
+                Operand::Mem(addr, Width::Dword) => MicroOp::IncDecMem32 {
+                    addr,
+                    dec,
                     flags: true,
                 },
-                Operand::Mem(addr, Width::Dword) if dec => MicroOp::DecMem32 { addr, flags: true },
-                Operand::Mem(addr, Width::Dword) => MicroOp::IncMem32 { addr, flags: true },
                 _ => push_cold(
                     cold,
                     ColdOp::IncDec {
@@ -653,55 +662,33 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
             };
             let may_write_mem = m != Test && dst.is_mem();
             let op = match (logic_op, dst, src) {
-                (LogicOp::And, Operand::Reg(d), Operand::Reg(s))
+                (LogicOp::And | LogicOp::Or | LogicOp::Xor, Operand::Reg(d), Operand::Reg(s))
                     if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
                 {
-                    MicroOp::AndR32R32 {
+                    let op = match logic_op {
+                        LogicOp::And => HotBinOp::And,
+                        LogicOp::Or => HotBinOp::Or,
+                        LogicOp::Xor => HotBinOp::Xor,
+                        LogicOp::Test => unreachable!(),
+                    };
+                    MicroOp::BinR32R32 {
+                        op,
                         dst: d.slot,
                         src: s.slot,
                         flags: true,
                     }
                 }
-                (LogicOp::And, Operand::Reg(d), Operand::Imm(v, _))
+                (LogicOp::And | LogicOp::Or | LogicOp::Xor, Operand::Reg(d), Operand::Imm(v, _))
                     if d.width == IntWidth::Dword =>
                 {
-                    MicroOp::AndR32Imm {
-                        dst: d.slot,
-                        imm: v as u32,
-                        flags: true,
-                    }
-                }
-                (LogicOp::Or, Operand::Reg(d), Operand::Reg(s))
-                    if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
-                {
-                    MicroOp::OrR32R32 {
-                        dst: d.slot,
-                        src: s.slot,
-                        flags: true,
-                    }
-                }
-                (LogicOp::Or, Operand::Reg(d), Operand::Imm(v, _))
-                    if d.width == IntWidth::Dword =>
-                {
-                    MicroOp::OrR32Imm {
-                        dst: d.slot,
-                        imm: v as u32,
-                        flags: true,
-                    }
-                }
-                (LogicOp::Xor, Operand::Reg(d), Operand::Reg(s))
-                    if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
-                {
-                    MicroOp::XorR32R32 {
-                        dst: d.slot,
-                        src: s.slot,
-                        flags: true,
-                    }
-                }
-                (LogicOp::Xor, Operand::Reg(d), Operand::Imm(v, _))
-                    if d.width == IntWidth::Dword =>
-                {
-                    MicroOp::XorR32Imm {
+                    let op = match logic_op {
+                        LogicOp::And => HotBinOp::And,
+                        LogicOp::Or => HotBinOp::Or,
+                        LogicOp::Xor => HotBinOp::Xor,
+                        LogicOp::Test => unreachable!(),
+                    };
+                    MicroOp::BinR32Imm {
+                        op,
                         dst: d.slot,
                         imm: v as u32,
                         flags: true,
@@ -769,23 +756,17 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         })
                     } else {
                         let writes_flags = F_CF | F_ZF | F_SF | F_PF | if amount == 1 { F_OF } else { 0 };
-                        let op = match shift_op {
-                            ShiftOp::Shl => MicroOp::ShlR32Imm {
-                                dst: d.slot,
-                                count: amount,
-                                flags: true,
-                            },
-                            ShiftOp::Shr => MicroOp::ShrR32Imm {
-                                dst: d.slot,
-                                count: amount,
-                                flags: true,
-                            },
-                            ShiftOp::Sar => MicroOp::SarR32Imm {
-                                dst: d.slot,
-                                count: amount,
-                                flags: true,
-                            },
+                        let hot_op = match shift_op {
+                            ShiftOp::Shl => HotShiftOp::Shl,
+                            ShiftOp::Shr => HotShiftOp::Shr,
+                            ShiftOp::Sar => HotShiftOp::Sar,
                             _ => unreachable!(),
+                        };
+                        let op = MicroOp::ShiftR32Imm {
+                            op: hot_op,
+                            dst: d.slot,
+                            count: amount,
+                            flags: true,
                         };
                         Ok(LoweredStep {
                             op,
@@ -1111,27 +1092,13 @@ fn apply_flag_flag(op: &mut MicroOp, cold: &mut [ColdOp], keep_flags: bool) {
         return;
     }
     match op {
-        MicroOp::AddR32R32 { flags, .. }
-        | MicroOp::AddR32Imm { flags, .. }
-        | MicroOp::AddR32Mem32 { flags, .. }
-        | MicroOp::AddMem32R32 { flags, .. }
-        | MicroOp::SubR32R32 { flags, .. }
-        | MicroOp::SubR32Imm { flags, .. }
-        | MicroOp::SubR32Mem32 { flags, .. }
-        | MicroOp::SubMem32R32 { flags, .. }
-        | MicroOp::IncR32 { flags, .. }
-        | MicroOp::DecR32 { flags, .. }
-        | MicroOp::IncMem32 { flags, .. }
-        | MicroOp::DecMem32 { flags, .. }
-        | MicroOp::AndR32R32 { flags, .. }
-        | MicroOp::AndR32Imm { flags, .. }
-        | MicroOp::OrR32R32 { flags, .. }
-        | MicroOp::OrR32Imm { flags, .. }
-        | MicroOp::XorR32R32 { flags, .. }
-        | MicroOp::XorR32Imm { flags, .. }
-        | MicroOp::ShlR32Imm { flags, .. }
-        | MicroOp::ShrR32Imm { flags, .. }
-        | MicroOp::SarR32Imm { flags, .. } => *flags = false,
+        MicroOp::BinR32R32 { flags, .. }
+        | MicroOp::BinR32Imm { flags, .. }
+        | MicroOp::AddSubR32Mem32 { flags, .. }
+        | MicroOp::AddSubMem32R32 { flags, .. }
+        | MicroOp::IncDecR32 { flags, .. }
+        | MicroOp::IncDecMem32 { flags, .. }
+        | MicroOp::ShiftR32Imm { flags, .. } => *flags = false,
         MicroOp::Cold(idx) => match &mut cold[*idx as usize] {
             ColdOp::Alu { flags, .. }
             | ColdOp::IncDec { flags, .. }
@@ -1185,6 +1152,7 @@ pub(super) fn lower_block(instructions: &[Instruction]) -> CompiledBlock {
         }
     };
 
+    let has_mem_write = lowered.iter().any(|s| s.may_write_mem);
     let ops: Box<[MicroOp]> = lowered.into_iter().map(|s| s.op).collect();
     CompiledBlock {
         ops,
@@ -1193,6 +1161,7 @@ pub(super) fn lower_block(instructions: &[Instruction]) -> CompiledBlock {
         next_ips: next_ips.into_boxed_slice(),
         step_count: total as u32,
         has_terminator_step: ends_with_control,
+        has_mem_write,
         terminator,
     }
 }

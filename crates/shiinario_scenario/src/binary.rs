@@ -2,6 +2,7 @@
 use crate::{Event, Location, SharedMemory};
 use anyhow::{Context, Result, bail, ensure};
 use shiinario_core::EngineVersion;
+use std::sync::Arc;
 mod compat;
 mod image_memory;
 pub mod scan;
@@ -747,8 +748,85 @@ struct NamedScope {
     allocation: u32,
     names: Vec<Vec<u8>>,
 }
+const BANK_TAGS: [u8; 6] = [2, 6, 8, 10, 12, 14];
+
+/// Fixed O(1) storage for the 6 VM variable banks (`2, 6, 8, 10, 12, 14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BankTable([Vec<u32>; 6]);
+impl BankTable {
+    #[inline(always)]
+    const fn slot(tag: u8) -> Option<usize> {
+        match tag {
+            2 => Some(0),
+            6 => Some(1),
+            8 => Some(2),
+            10 => Some(3),
+            12 => Some(4),
+            14 => Some(5),
+            _ => None,
+        }
+    }
+
+    fn new() -> Self {
+        Self(std::array::from_fn(|_| vec![0; CELLS]))
+    }
+
+    #[inline(always)]
+    pub(super) fn get_mut(&mut self, tag: &u8) -> Option<&mut Vec<u32>> {
+        Self::slot(*tag).map(|idx| &mut self.0[idx])
+    }
+
+    #[inline(always)]
+    fn keys(&self) -> impl Iterator<Item = &u8> {
+        BANK_TAGS.iter()
+    }
+}
+impl std::ops::Index<&u8> for BankTable {
+    type Output = Vec<u32>;
+
+    #[inline(always)]
+    fn index(&self, tag: &u8) -> &Self::Output {
+        let idx = Self::slot(*tag).expect("invalid VM bank tag");
+        &self.0[idx]
+    }
+}
+
+enum PreEffect {
+    NativeWrites(Vec<x86::Write>),
+    MemoryWrite(MemoryRange, Vec<u8>),
+    CallbackAdvance(usize),
+    StageText(u32),
+    ResumeStagedText(u32, Destination),
+    SelectTextContext(u32),
+    CreateDrawList(u32, usize),
+    AppendDrawItem(ImageDraw),
+    CreateRiotContext(u32),
+    SetCounterDivisor(usize, u32),
+    ReleaseScopes(Vec<u32>),
+    CollectRetiredScopes {
+        memory_write: Option<(MemoryRange, Vec<u8>)>,
+    },
+}
+
+enum PostEffect {
+    DefineTask(u32, u32, usize),
+    RescanTasks,
+    RestartTask(TaskRestart),
+}
+
+enum PendingTarget {
+    Bounds([Destination; 4]),
+    Point([Destination; 2]),
+    Sizes([Destination; 2]),
+    Calendar([Destination; 4]),
+    File([Destination; 4]),
+    Counter(usize, u32),
+    Timer(bool),
+    Delay(u32),
+}
+
 struct Scenario {
-    name: String,
+    name: Arc<str>,
     data: Vec<u8>,
 }
 
@@ -828,7 +906,7 @@ impl Counter {
 
 pub struct BinaryVm {
     version: EngineVersion,
-    name: String,
+    name: Arc<str>,
     data: Vec<u8>,
     script_base: u32,
     scenarios: std::collections::BTreeMap<u32, Scenario>,
@@ -838,7 +916,7 @@ pub struct BinaryVm {
     mouse_mapping: MouseButtonMapping,
     failure: Option<String>,
     // Banks 8 and 12 belong to the selected task; all other banks are shared.
-    banks: std::collections::BTreeMap<u8, Vec<u32>>,
+    banks: BankTable,
     sp: usize,
     thread_limit: u32,
     thread_limit_override: u32,
@@ -895,6 +973,7 @@ pub struct BinaryVm {
     // Some(true) resets this task's epoch; Some(false) reads elapsed time.
     pending_timer: Option<bool>,
     pending_delay: Option<u32>,
+    has_pending_target: bool,
     task_timers: std::collections::BTreeMap<u32, u32>,
     context_flags: u32,
     message_mode: u32,
@@ -976,7 +1055,7 @@ impl BinaryVm {
         ensure!(data.len() <= 16 * 1024 * 1024, "scenario exceeds size cap");
         Ok(Self {
             version,
-            name: name.into(),
+            name: Arc::from(name.into()),
             data,
             script_base: SCRIPT_BASE,
             scenarios: Default::default(),
@@ -985,10 +1064,7 @@ impl BinaryVm {
             steps: 0,
             mouse_mapping: MouseButtonMapping::default(),
             failure: None,
-            banks: [2, 6, 8, 10, 12, 14]
-                .into_iter()
-                .map(|tag| (tag, vec![0; CELLS]))
-                .collect(),
+            banks: BankTable::new(),
             sp: CELLS,
             thread_limit: 1,
             thread_limit_override: 0,
@@ -1040,6 +1116,7 @@ impl BinaryVm {
             pending_file: None,
             pending_timer: None,
             pending_delay: None,
+            has_pending_target: false,
             task_timers: Default::default(),
             text_style: Default::default(),
             text_encoding: Default::default(),
@@ -1362,17 +1439,17 @@ impl BinaryVm {
     }
     pub fn location(&self) -> Location {
         Location {
-            scenario: self.name.clone(),
+            scenario: Arc::clone(&self.name),
             offset: self.pc,
             line: None,
         }
     }
     /// Read-only scenario memory for inspection after self-modifying scripts.
     pub fn scenario_buffers(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        std::iter::once((self.name.as_str(), self.data.as_slice())).chain(
+        std::iter::once((&*self.name, self.data.as_slice())).chain(
             self.scenarios
                 .values()
-                .map(|s| (s.name.as_str(), s.data.as_slice())),
+                .map(|s| (&*s.name, s.data.as_slice())),
         )
     }
     pub fn mouse_mapping(&self) -> MouseButtonMapping {
@@ -1860,7 +1937,7 @@ impl BinaryVm {
         self.scenarios.insert(
             base,
             Scenario {
-                name: name.clone(),
+                name: Arc::from(name.as_str()),
                 data,
             },
         );
@@ -2670,6 +2747,102 @@ impl BinaryVm {
             }
         }
     }
+    fn apply_pre_effect(&mut self, effect: PreEffect, location: &Location) -> Result<()> {
+        match effect {
+            PreEffect::NativeWrites(writes) => {
+                for write in writes {
+                    write.apply(self);
+                }
+            }
+            PreEffect::MemoryWrite(range, bytes) => {
+                self.memory_write(range, &bytes);
+            }
+            PreEffect::CallbackAdvance(offset) => {
+                self.advance_callback_character(offset);
+            }
+            PreEffect::StageText(address) => {
+                self.stage_text(address, location.clone())?;
+            }
+            PreEffect::ResumeStagedText(task, destination) => {
+                self.resume_staged_text(task, destination, location.clone())?;
+            }
+            PreEffect::SelectTextContext(id) => {
+                self.select_text_context(id);
+            }
+            PreEffect::CreateDrawList(id, capacity) => {
+                self.create_draw_list(id, capacity)?;
+            }
+            PreEffect::AppendDrawItem(item) => {
+                if self.draw_list_id == 0 && !self.draw_lists.contains_key(&0) {
+                    self.create_draw_list(0, 1024)?;
+                }
+                let (address, count, _) = self.draw_lists[&self.draw_list_id];
+                let mut bytes = [0u8; 32];
+                for (slot, word) in [
+                    item.image,
+                    item.frame,
+                    item.flags,
+                    item.layer,
+                    item.x as u32,
+                    item.y as u32,
+                    item.extra[0],
+                    item.extra[1],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    bytes[slot * 4..slot * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                let range = self.memory_range(address + (count * 32) as u32, 32)?;
+                self.memory_write(range, &bytes);
+                self.draw_lists.get_mut(&self.draw_list_id).unwrap().1 += 1;
+            }
+            PreEffect::CreateRiotContext(address) => {
+                self.allocations.insert(address, vec![0; 12]);
+                self.riot_context = Some(address);
+            }
+            PreEffect::SetCounterDivisor(index, divisor) => {
+                self.counters[index].divisor = divisor;
+            }
+            PreEffect::ReleaseScopes(addresses) => {
+                for address in addresses {
+                    self.release_scope(address);
+                }
+            }
+            PreEffect::CollectRetiredScopes { memory_write } => {
+                if let Some((range, bytes)) = memory_write {
+                    self.memory_write(range, &bytes);
+                }
+                self.collect_retired_scopes();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_pending_target(&mut self, target: Option<PendingTarget>) {
+        self.pending_bounds = None;
+        self.pending_point = None;
+        self.pending_sizes = None;
+        self.pending_calendar = None;
+        self.pending_file = None;
+        self.pending_counter = None;
+        self.pending_timer = None;
+        self.pending_delay = None;
+        self.has_pending_target = target.is_some();
+        if let Some(target) = target {
+            match target {
+                PendingTarget::Bounds(d) => self.pending_bounds = Some(d),
+                PendingTarget::Point(d) => self.pending_point = Some(d),
+                PendingTarget::Sizes(d) => self.pending_sizes = Some(d),
+                PendingTarget::Calendar(d) => self.pending_calendar = Some(d),
+                PendingTarget::File(d) => self.pending_file = Some(d),
+                PendingTarget::Counter(idx, val) => self.pending_counter = Some((idx, val)),
+                PendingTarget::Timer(reset) => self.pending_timer = Some(reset),
+                PendingTarget::Delay(ms) => self.pending_delay = Some(ms),
+            }
+        }
+    }
+
     binary_dispatch! {
     fn execute(&mut self) -> Result<Event> {
         let location = self.location();
@@ -2681,35 +2854,12 @@ impl BinaryVm {
         let mut writes = Vec::new();
         let mut request = None;
         let mut response_destination = None;
-        let mut memory_write = None;
-        let mut native_writes = Vec::new();
-        let mut counter_setting = None;
-        let mut counter_reset = None;
         let mut byte_destination = None;
-        let mut bounds_destinations = None;
-        let mut point_destinations = None;
-        let mut size_destinations = None;
-        let mut calendar_destinations = None;
-        let mut collect_scopes = false;
-        let mut released_scopes = Vec::new();
-        let mut new_draw_list = None;
-        let mut new_riot_context = None;
-        let mut draw_item = None;
-        let mut new_text_context = None;
-        let mut staged_text_address = None;
-        let mut callback_advance = None;
-        let mut staged_text_step = None;
-        let mut file_destinations = None;
-        let mut timer_reply = None;
-        let mut delay = None;
+        let mut pending_target = None;
+        let mut pre_effect = None;
+        let mut post_effect = None;
         let mut next_base = self.script_base;
-        let mut definition = None;
-        let mut task_restart = None;
-        let mut rescan = false;
-        let mut event = Event::BinaryInstruction {
-            location: location.clone(),
-            opcode,
-        };
+        let mut event = None;
     }
         match opcode {
             0x01a4 => scan::Layout::Dll => {
@@ -2771,7 +2921,7 @@ impl BinaryVm {
             },
             0x0276 => scan::Layout::Operands(1) => {
                 let address = self.read(&mut cursor)?;
-                native_writes = self.emulate_native(address)?;
+                pre_effect = Some(PreEffect::NativeWrites(self.emulate_native(address)?));
             },
             0x05b4..=0x05c3 => scan::Layout::Movie => {
                 if opcode == 0x05be {
@@ -2819,10 +2969,10 @@ impl BinaryVm {
                             milliseconds: self.read(&mut cursor)?,
                         },
                         0x05bf => {
-                            point_destinations = Some([
+                            pending_target = Some(PendingTarget::Point([
                                 self.destination(&mut cursor)?,
                                 self.destination(&mut cursor)?,
-                            ]);
+                            ]));
                             MovieCommand::Dimensions
                         }
                         0x05c0 | 0x05c1 => MovieCommand::Update {
@@ -2861,7 +3011,10 @@ impl BinaryVm {
                         MovieCommand::Status
                     },
                     0x05d3 => {
-                        point_destinations = Some([self.destination(&mut cursor)?, self.destination(&mut cursor)?]);
+                        pending_target = Some(PendingTarget::Point([
+                            self.destination(&mut cursor)?,
+                            self.destination(&mut cursor)?,
+                        ]));
                         MovieCommand::Dimensions
                     },
                     0x05d4 => {
@@ -2883,7 +3036,7 @@ impl BinaryVm {
             // host uses the same elapsed-time wait while servicing events.
             // 07bf uses MsgWaitForMultipleObjects in v2.36 (4183d0).
             0x0028 | 0x002a | 0x07bf => scan::Layout::Operands(1) => {
-                delay = Some(self.read(&mut cursor)?);
+                pending_target = Some(PendingTarget::Delay(self.read(&mut cursor)?));
                 request = Some(PlatformRequest::ClockMilliseconds);
             },
             0x06a7..=0x06ab | 0x06af | 0x06b0 => scan::Layout::Sound => {
@@ -2922,7 +3075,7 @@ impl BinaryVm {
             0x0066 => scan::Layout::Operands(1) => {
                 let destination = self.destination(&mut cursor)?;
                 let (value, next) = self.next_callback_character()?;
-                callback_advance = Some(next);
+                pre_effect = Some(PreEffect::CallbackAdvance(next));
                 writes.push((destination, value));
             },
             0x006f => scan::Layout::Operands(2) => {
@@ -2987,10 +3140,10 @@ impl BinaryVm {
                 } else {
                     PlatformRequest::CursorPosition
                 });
-                point_destinations = Some([
+                pending_target = Some(PendingTarget::Point([
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
-                ]);
+                ]));
             },
             0x03e9 | 0x03ea => scan::Layout::Operands(1) => {
                 response_destination = Some(self.destination(&mut cursor)?);
@@ -3001,10 +3154,10 @@ impl BinaryVm {
                 });
             },
             0x03fc => scan::Layout::Operands(2) => {
-                point_destinations = Some([
+                pending_target = Some(PendingTarget::Point([
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
-                ]);
+                ]));
                 request = Some(PlatformRequest::ReadJoystick);
             },
             0x07e5 => scan::Layout::Operands(0) => self.background_mode = 1,
@@ -3016,7 +3169,7 @@ impl BinaryVm {
                     self.text_callback_result = result;
                 }
                 self.context_flags = 0;
-                rescan = true;
+                post_effect = Some(PostEffect::RescanTasks);
                 // 435890: a nonzero 07e4 result consumes the message.
                 // 4362cc: WM_CLOSE then invokes the separate 078a task.
                 // Its zero result cancels default closure; nonzero closes.
@@ -3152,10 +3305,10 @@ impl BinaryVm {
                         position,
                     }
                 } else {
-                    point_destinations = Some([
+                    pending_target = Some(PendingTarget::Point([
                         self.destination(&mut cursor)?,
                         self.destination(&mut cursor)?,
-                    ]);
+                    ]));
                     PlatformRequest::ImageOrigin { id, frame }
                 });
             },
@@ -3545,12 +3698,12 @@ impl BinaryVm {
                 let id = self.read(&mut cursor)?;
                 let frame = self.read(&mut cursor)?;
                 ensure!(id < 256, "image slot {id} out of bounds");
-                bounds_destinations = Some([
+                pending_target = Some(PendingTarget::Bounds([
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
-                ]);
+                ]));
                 request = Some(PlatformRequest::ImageBounds { id, frame });
             },
             0x04c9 => scan::Layout::Operands(3) => {
@@ -3564,7 +3717,7 @@ impl BinaryVm {
             0x04b5 => scan::Layout::Operands(2) => {
                 let id = self.read(&mut cursor)?;
                 let capacity = self.read(&mut cursor)? as usize;
-                new_draw_list = Some((id, capacity));
+                pre_effect = Some(PreEffect::CreateDrawList(id, capacity));
             },
             0x04b6 => scan::Layout::Operands(1) => {
                 let id = self.read(&mut cursor)?;
@@ -3645,7 +3798,7 @@ impl BinaryVm {
                     | EngineVersion::V2_49
                     | EngineVersion::Unverified(_) => item.extra[1] = self.read(&mut cursor)?,
                 }
-                draw_item = Some(item);
+                pre_effect = Some(PreEffect::AppendDrawItem(item));
             },
             0x04c4 | 0x04c5 => scan::Layout::DrawImages => {
                 let id = self.read(&mut cursor)?;
@@ -3677,9 +3830,9 @@ impl BinaryVm {
                 ensure!(index < self.counters.len(), "counter index exceeds 255");
                 let value = self.read(&mut cursor)?;
                 if opcode == 0x0320 {
-                    counter_setting = Some((index, value.max(1)));
+                    pre_effect = Some(PreEffect::SetCounterDivisor(index, value.max(1)));
                 } else {
-                    counter_reset = Some((index, value));
+                    pending_target = Some(PendingTarget::Counter(index, value));
                     request = Some(PlatformRequest::ClockMilliseconds);
                 }
             },
@@ -3761,12 +3914,12 @@ impl BinaryVm {
             0x0154 => scan::Layout::Operands(6) => {
                 let name = self.string(self.read(&mut cursor)?)?;
                 let access = self.read(&mut cursor)?;
-                file_destinations = Some([
+                pending_target = Some(PendingTarget::File([
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
-                ]);
+                ]));
                 request = Some(PlatformRequest::OpenFile { name, access });
             },
             0x0155 => scan::Layout::Operands(1) => {
@@ -3807,10 +3960,10 @@ impl BinaryVm {
             },
             0x0158 => scan::Layout::Operands(3) => {
                 let name = self.string(self.read(&mut cursor)?)?;
-                size_destinations = Some([
+                pending_target = Some(PendingTarget::Sizes([
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
-                ]);
+                ]));
                 request = Some(PlatformRequest::AssetSizes { name });
             },
             0x00c8 => scan::Layout::Operands(2) => {
@@ -3867,25 +4020,28 @@ impl BinaryVm {
                 bytes.make_ascii_lowercase();
                 let name = String::from_utf8(bytes.clone())?;
                 bytes.push(0);
-                memory_write = Some((self.memory_range(address, bytes.len())?, bytes));
+                pre_effect = Some(PreEffect::MemoryWrite(
+                    self.memory_range(address, bytes.len())?,
+                    bytes,
+                ));
                 if opcode == 0x00df {
                     // v2.49 429c76 lowercases the caller's buffer and removes
                     // the matching archive, shifting later entries in order.
                     if let Some(index) = self.archive_paths.iter().position(|item| item == &name) {
                         self.archive_paths.remove(index);
                     }
-                    event = Event::ArchiveSearchPathRemoved {
+                    event = Some(Event::ArchiveSearchPathRemoved {
                         location: location.clone(),
                         name,
-                    };
+                    });
                 } else {
                     if !self.archive_paths.contains(&name) {
                         self.archive_paths.push(name.clone());
                     }
-                    event = Event::ArchiveSearchPath {
+                    event = Some(Event::ArchiveSearchPath {
                         location: location.clone(),
                         name,
-                    };
+                    });
                 }
             },
             0x0032 => scan::Layout::Operands(0) => self.message_mode = 0,
@@ -3999,7 +4155,10 @@ impl BinaryVm {
                     self.string_bytes(address)
                 })?;
                 bytes.push(0);
-                memory_write = Some((self.memory_range(arguments[0], bytes.len())?, bytes));
+                pre_effect = Some(PreEffect::MemoryWrite(
+                    self.memory_range(arguments[0], bytes.len())?,
+                    bytes,
+                ));
             },
             0x02da => scan::Layout::Operands(3) => {
                 let destination = self.read(&mut cursor)?;
@@ -4032,7 +4191,10 @@ impl BinaryVm {
                         "overlapping format buffers are unresolved"
                     );
                 }
-                memory_write = Some((self.memory_range(destination, bytes.len())?, bytes));
+                pre_effect = Some(PreEffect::MemoryWrite(
+                    self.memory_range(destination, bytes.len())?,
+                    bytes,
+                ));
             },
             0x0104 => scan::Layout::Operands(1) => {
                 let address = self.read(&mut cursor)?;
@@ -4062,12 +4224,12 @@ impl BinaryVm {
                 request = Some(PlatformRequest::ClockMilliseconds);
             },
             0x03b7 | 0x03b8 => scan::Layout::Operands(4) => {
-                calendar_destinations = Some([
+                pending_target = Some(PendingTarget::Calendar([
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
-                ]);
+                ]));
                 request = Some(PlatformRequest::LocalCalendar {
                     time: opcode == 0x03b8,
                 });
@@ -4076,9 +4238,9 @@ impl BinaryVm {
                 if opcode != 0x03bb {
                     response_destination = Some(self.destination(&mut cursor)?);
                 }
-                timer_reply = match opcode {
-                    0x03bb => Some(true),
-                    0x03bc => Some(false),
+                pending_target = match opcode {
+                    0x03bb => Some(PendingTarget::Timer(true)),
+                    0x03bc => Some(PendingTarget::Timer(false)),
                     _ => None,
                 };
                 request = Some(PlatformRequest::ClockMilliseconds);
@@ -4115,7 +4277,7 @@ impl BinaryVm {
                 // resetting its font, cursor, or image bindings.
                 let id = self.read(&mut cursor)?;
                 ensure!(id < 256, "text context slot out of bounds");
-                new_text_context = Some(id);
+                pre_effect = Some(PreEffect::SelectTextContext(id));
             },
             0x0078 | 0x007a => scan::Layout::TextPosition => {
                 let x = self.read(&mut cursor)?;
@@ -4213,13 +4375,13 @@ impl BinaryVm {
                 }
             },
             0x00a0 => scan::Layout::Operands(1) => {
-                staged_text_address = Some(self.read(&mut cursor)?);
+                pre_effect = Some(PreEffect::StageText(self.read(&mut cursor)?));
             },
             0x00a1 => scan::Layout::Operands(2) => {
                 let task = self.read(&mut cursor)?;
                 ensure!(task < CELLS as u32, "text task slot out of bounds");
                 let destination = self.destination(&mut cursor)?;
-                staged_text_step = Some((task, destination));
+                pre_effect = Some(PreEffect::ResumeStagedText(task, destination));
             },
             0x0547 => scan::Layout::Operands(1) => {
                 let id = self.read(&mut cursor)?;
@@ -4278,7 +4440,10 @@ impl BinaryVm {
                 let source = self.read(&mut cursor)?;
                 let length = self.read(&mut cursor)? as usize;
                 let range = self.memory_range(destination, length)?;
-                memory_write = Some((range, self.memory_read(source, length)?));
+                pre_effect = Some(PreEffect::MemoryWrite(
+                    range,
+                    self.memory_read(source, length)?,
+                ));
             },
             0x00fe => scan::Layout::Operands(2) => {
                 let name = self.string(self.read(&mut cursor)?)?;
@@ -4318,7 +4483,7 @@ impl BinaryVm {
                     0
                 };
                 let value = self.read(&mut cursor)?;
-                memory_write = Some((
+                pre_effect = Some(PreEffect::MemoryWrite(
                     self.memory_range(base.wrapping_add(offset), 4)?,
                     value.to_le_bytes().to_vec(),
                 ));
@@ -4370,7 +4535,7 @@ impl BinaryVm {
                     1
                 };
                 let value = self.read(&mut cursor)?;
-                memory_write = Some((
+                pre_effect = Some(PreEffect::MemoryWrite(
                     self.memory_range(address.wrapping_add(offset), width)?,
                     value.to_le_bytes()[..width].to_vec(),
                 ));
@@ -4404,7 +4569,10 @@ impl BinaryVm {
                         .checked_add(self.string_bytes(destination)?.len() as u32)
                         .context("string destination overflow")?;
                 }
-                memory_write = Some((self.memory_range(destination, bytes.len())?, bytes));
+                pre_effect = Some(PreEffect::MemoryWrite(
+                    self.memory_range(destination, bytes.len())?,
+                    bytes,
+                ));
             },
             0xfdf2 | 0xfe10 => scan::Layout::Operands(1) => {
                 // v2.49 42f625/42f667 both call 4266e0. The native handler
@@ -4420,7 +4588,7 @@ impl BinaryVm {
                     address
                 } else {
                     let address = self.allocation_address(12)?;
-                    new_riot_context = Some(address);
+                    pre_effect = Some(PreEffect::CreateRiotContext(address));
                     address
                 };
                 writes.push((destination, address));
@@ -4429,7 +4597,10 @@ impl BinaryVm {
                 // 426770 clears the RIOT context and notifies attached debugger
                 // windows. The portable VM has no external debugger windows.
                 if let Some(address) = self.riot_context {
-                    memory_write = Some((self.memory_range(address, 12)?, vec![0; 12]));
+                    pre_effect = Some(PreEffect::MemoryWrite(
+                        self.memory_range(address, 12)?,
+                        vec![0; 12],
+                    ));
                 }
             },
             0x0208 => scan::Layout::Operands(1) => {
@@ -4512,21 +4683,24 @@ impl BinaryVm {
                         .iter_mut()
                         .map(|(&id, state)| (id, &mut state.scopes)),
                 );
+                let mut released = Vec::new();
                 for (id, scopes) in scopes {
-                    if task != u32::MAX && task != id {
-                        continue;
+                    if task == u32::MAX || task == id {
+                        // Native count -1 is the top index, not the scope count:
+                        // retain the oldest scope. Explicit positive counts may pop it.
+                        let count = if count == -1 {
+                            scopes.len().saturating_sub(1)
+                        } else {
+                            count.max(0) as usize
+                        }
+                        .min(scopes.len());
+                        for scope in scopes.drain(scopes.len() - count..) {
+                            released.push(scope.allocation);
+                        }
                     }
-                    // Native count -1 is the top index, not the scope count:
-                    // retain the oldest scope. Explicit positive counts may pop it.
-                    let count = if count == -1 {
-                        scopes.len().saturating_sub(1)
-                    } else {
-                        count.max(0) as usize
-                    }
-                    .min(scopes.len());
-                    for scope in scopes.drain(scopes.len() - count..) {
-                        released_scopes.push(scope.allocation);
-                    }
+                }
+                if !released.is_empty() {
+                    pre_effect = Some(PreEffect::ReleaseScopes(released));
                 }
             },
             0x03ce => scan::Layout::Declarations => {
@@ -4549,7 +4723,7 @@ impl BinaryVm {
                 ensure!(count <= 256, "named declaration exceeds 256 variables");
                 if count == 0 {
                     if let Some(scope) = self.named_scopes.pop() {
-                        released_scopes.push(scope.allocation);
+                        pre_effect = Some(PreEffect::ReleaseScopes(vec![scope.allocation]));
                     }
                 } else {
                     ensure!(
@@ -4615,7 +4789,10 @@ impl BinaryVm {
                     .script_base
                     .checked_add(counter)
                     .context("loop counter address overflow")?;
-                memory_write = Some((self.memory_range(address, 4)?, value.to_le_bytes().to_vec()));
+                pre_effect = Some(PreEffect::MemoryWrite(
+                    self.memory_range(address, 4)?,
+                    value.to_le_bytes().to_vec(),
+                ));
             },
             0x0213 => scan::Layout::LoopEnd => {
                 let counter = cursor.pc;
@@ -4625,7 +4802,7 @@ impl BinaryVm {
                     ensure!(target < self.data.len(), "loop target outside scenario");
                     cursor.pc = target;
                 }
-                memory_write = Some((
+                pre_effect = Some(PreEffect::MemoryWrite(
                     self.memory_range(self.script_base + counter as u32, 4)?,
                     value.to_le_bytes().to_vec(),
                 ));
@@ -4727,9 +4904,10 @@ impl BinaryVm {
                     target < self.scenario_size(base)?,
                     "return target outside scenario"
                 );
-                memory_write = range.map(|range| (range, value.to_le_bytes().to_vec()));
+                pre_effect = Some(PreEffect::CollectRetiredScopes {
+                    memory_write: range.map(|range| (range, value.to_le_bytes().to_vec())),
+                });
                 self.parameters.truncate(start);
-                collect_scopes = true;
                 self.sp += 2;
                 cursor.pc = target;
                 next_base = base;
@@ -4804,12 +4982,14 @@ impl BinaryVm {
                 // Keep the scenario cache and task-local banks. Original 415460
                 // clears entry/PC/flags, but does not reset stack or local data.
                 // A later definition supplies a new entry and resets the stack.
-                rescan = true;
+                post_effect = Some(PostEffect::RescanTasks);
             },
             0x000d => scan::Layout::Operands(1) => {
                 // v2.48 424197 restores the registered entry, clears the
                 // parameter count, resets SP to 1000 and sets flags to one.
-                task_restart = Some(self.prepare_task_restart(self.read(&mut cursor)?)?);
+                post_effect = Some(PostEffect::RestartTask(
+                    self.prepare_task_restart(self.read(&mut cursor)?)?,
+                ));
             },
             0x000c => scan::Layout::Operands(2) => {
                 let task = self.read(&mut cursor)?;
@@ -4826,7 +5006,7 @@ impl BinaryVm {
                     target < self.data.len(),
                     "task target {target:#x} outside scenario"
                 );
-                definition = Some((task, self.script_base, target));
+                post_effect = Some(PostEffect::DefineTask(task, self.script_base, target));
             },
             0x076c | 0x076d | 0x078a | 0x0794 | 0x07e4 | 0x0af0 => scan::Layout::Operands(1) => {
                 let task = self.read(&mut cursor)?;
@@ -4836,7 +5016,10 @@ impl BinaryVm {
                 let address = self.read(&mut cursor)?;
                 let size = self.read(&mut cursor)? as usize;
                 let value = self.read(&mut cursor)? as u8;
-                memory_write = Some((self.memory_range(address, size)?, vec![value; size]));
+                pre_effect = Some(PreEffect::MemoryWrite(
+                    self.memory_range(address, size)?,
+                    vec![value; size],
+                ));
             },
             0x02bd => scan::Layout::Operands(1) => {
                 let address = self.read(&mut cursor)?;
@@ -4879,17 +5062,17 @@ impl BinaryVm {
             0x049d => scan::Layout::Operands(1) => {
                 let value = self.read(&mut cursor)?;
                 self.mouse_mapping.value = value;
-                event = Event::MouseButtonMapping {
+                event = Some(Event::MouseButtonMapping {
                     location: location.clone(),
                     value,
-                };
+                });
             },
             0x000a => scan::Layout::Operands(1) => {
                 let value = self.read(&mut cursor)?.min(CELLS as u32);
                 if value != 0 {
                     self.thread_limit = value;
                 } else if self.thread_limit_override == 0 {
-                    rescan = true;
+                    post_effect = Some(PostEffect::RescanTasks);
                 }
                 self.thread_limit_override = value;
             },
@@ -4972,7 +5155,7 @@ impl BinaryVm {
                             || u64::from(source) + u64::from(consumed) <= u64::from(destination),
                         "overlapping bounded string copy is unresolved"
                     );
-                    memory_write = Some((range, bytes));
+                    pre_effect = Some(PreEffect::MemoryWrite(range, bytes));
                 }
             },
             0x02d4 | 0x02d6 => scan::Layout::Operands(3) => {
@@ -5248,87 +5431,38 @@ impl BinaryVm {
         }
         then {
         let next_pc = cursor.pc;
-        if let Some(offset) = callback_advance { self.advance_callback_character(offset); }
-        if let Some(address) = staged_text_address {
-            self.stage_text(address, location.clone())?;
+        if let Some(effect) = pre_effect {
+            self.apply_pre_effect(effect, &location)?;
         }
-        if let Some((task, destination)) = staged_text_step {
-            self.resume_staged_text(task, destination, location.clone())?;
-        }
-        if let Some(id) = new_text_context {
-            self.select_text_context(id);
-        }
-        if let Some((id, capacity)) = new_draw_list {
-            self.create_draw_list(id, capacity)?;
-        }
-        if let Some(item) = draw_item {
-            if self.draw_list_id == 0 && !self.draw_lists.contains_key(&0) {
-                self.create_draw_list(0, 1024)?;
-            }
-            let (address, count, _) = self.draw_lists[&self.draw_list_id];
-            let bytes: Vec<u8> = [
-                item.image,
-                item.frame,
-                item.flags,
-                item.layer,
-                item.x as u32,
-                item.y as u32,
-                item.extra[0],
-                item.extra[1],
-            ]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-            let range = self.memory_range(address + (count * 32) as u32, 32)?;
-            self.memory_write(range, &bytes);
-            self.draw_lists.get_mut(&self.draw_list_id).unwrap().1 += 1;
-        }
-        if let Some(address) = new_riot_context {
-            self.allocations.insert(address, vec![0; 12]);
-            self.riot_context = Some(address);
-        }
-        self.pending_bounds = bounds_destinations;
-        self.pending_point = point_destinations;
-        self.pending_sizes = size_destinations;
-        self.pending_calendar = calendar_destinations;
-        self.pending_file = file_destinations;
-        if let Some((index, divisor)) = counter_setting { self.counters[index].divisor = divisor; }
-        self.pending_counter = counter_reset;
-        for write in native_writes {
-            write.apply(self);
-        }
-        self.pending_timer = timer_reply;
-        self.pending_delay = delay;
-        if let Some((range, bytes)) = memory_write {
-            self.memory_write(range, &bytes);
-        }
-        for address in released_scopes {
-            self.release_scope(address);
-        }
-        if collect_scopes {
-            self.collect_retired_scopes();
+        if pending_target.is_some() || self.has_pending_target {
+            self.apply_pending_target(pending_target);
         }
         for (destination, value) in writes {
             self.write(destination, value)?;
         }
         self.pc = next_pc;
-        if let Some((id, base, pc)) = definition {
-            self.define_task(id, base, pc, false);
+        if next_base != self.script_base {
+            self.switch_scenario(next_base);
         }
-        if rescan {
-            self.rescan_tasks();
-        }
-        self.switch_scenario(next_base);
-        if let Some(restart) = task_restart {
-            self.apply_task_restart(restart);
+        if let Some(effect) = post_effect {
+            match effect {
+                PostEffect::DefineTask(id, base, pc) => self.define_task(id, base, pc, false),
+                PostEffect::RescanTasks => self.rescan_tasks(),
+                PostEffect::RestartTask(restart) => self.apply_task_restart(restart),
+            }
         }
         self.steps += 1;
-        if let Some(request) = request {
-            event = Event::Platform { location, request };
-            self.pending = Some((event.clone(), response_destination));
+        let result = if let Some(request) = request {
+            let platform_event = Event::Platform { location, request };
+            self.pending = Some((platform_event.clone(), response_destination));
             self.pending_bytes = byte_destination;
-        }
-        Ok(event)
+            platform_event
+        } else if let Some(explicit) = event {
+            explicit
+        } else {
+            Event::BinaryInstruction { location, opcode }
+        };
+        Ok(result)
         }
     }
 }
@@ -5763,11 +5897,11 @@ mod tests {
             vm.task_entries.insert(id, (0x4000_0000, 0));
             vm.step()?;
             if id == 0 {
-                assert_eq!(vm.name, "worker.scn");
+                assert_eq!(&*vm.name, "worker.scn");
                 assert_eq!(vm.script_base, 0x4000_0000);
                 assert_eq!(vm.pc, 0);
             } else {
-                assert_eq!(vm.name, "caller.scn");
+                assert_eq!(&*vm.name, "caller.scn");
                 assert_eq!(vm.tasks[&id].base, 0x4000_0000);
                 assert_eq!(vm.tasks[&id].pc, 0);
                 assert_eq!(vm.tasks[&id].flags, 1);
@@ -6493,12 +6627,12 @@ mod tests {
             vm.define_task(77, 0x40000000, 0, false);
             vm.banks.get_mut(&12).unwrap()[1] = 99;
             vm.step().unwrap();
-            assert_eq!(vm.name, "library.scn");
+            assert_eq!(&*vm.name, "library.scn");
             assert_eq!(vm.sp, 998);
             vm.step().unwrap();
             assert_eq!(vm.banks[&12][3..5], [11, 22]);
             vm.step().unwrap();
-            assert_eq!(vm.name, "caller.scn");
+            assert_eq!(&*vm.name, "caller.scn");
             assert_eq!(vm.pc, return_pc);
             assert_eq!(vm.banks[&12][1], if discard { 99 } else { 22 });
             assert_eq!(vm.sp, 1000);
