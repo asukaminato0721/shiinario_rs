@@ -302,6 +302,42 @@ impl Operand {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum HotBinOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum AddSubOp {
+    Add,
+    Sub,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum HotShiftOp {
+    Shl,
+    Shr,
+    Sar,
+}
+impl HotShiftOp {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    pub const fn to_shift_op(self) -> ShiftOp {
+        match self {
+            Self::Shl => ShiftOp::Shl,
+            Self::Shr => ShiftOp::Shr,
+            Self::Sar => ShiftOp::Sar,
+        }
+    }
+}
+
 /// Compact hot-path instruction (16 bytes).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum MicroOp {
@@ -329,32 +365,18 @@ pub(super) enum MicroOp {
     SimdMmMem { op: SimdOp, dst: MmxSlot, addr: MemAddr },
     SimdMmImm { op: SimdOp, dst: MmxSlot, imm: u8 },
     // 32-bit ALU with dead-flag elimination
-    AddR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
-    AddR32Imm { dst: RegSlot, imm: u32, flags: bool },
-    AddR32Mem32 { dst: RegSlot, addr: MemAddr, flags: bool },
-    AddMem32R32 { addr: MemAddr, src: RegSlot, flags: bool },
-    SubR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
-    SubR32Imm { dst: RegSlot, imm: u32, flags: bool },
-    SubR32Mem32 { dst: RegSlot, addr: MemAddr, flags: bool },
-    SubMem32R32 { addr: MemAddr, src: RegSlot, flags: bool },
+    BinR32R32 { op: HotBinOp, dst: RegSlot, src: RegSlot, flags: bool },
+    BinR32Imm { op: HotBinOp, dst: RegSlot, imm: u32, flags: bool },
+    AddSubR32Mem32 { op: AddSubOp, dst: RegSlot, addr: MemAddr, flags: bool },
+    AddSubMem32R32 { op: AddSubOp, addr: MemAddr, src: RegSlot, flags: bool },
     CmpR32R32 { lhs: RegSlot, rhs: RegSlot },
     CmpR32Imm { lhs: RegSlot, imm: u32 },
     CmpR32Mem32 { lhs: RegSlot, addr: MemAddr },
-    IncR32 { dst: RegSlot, flags: bool },
-    DecR32 { dst: RegSlot, flags: bool },
-    IncMem32 { addr: MemAddr, flags: bool },
-    DecMem32 { addr: MemAddr, flags: bool },
-    AndR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
-    AndR32Imm { dst: RegSlot, imm: u32, flags: bool },
-    OrR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
-    OrR32Imm { dst: RegSlot, imm: u32, flags: bool },
-    XorR32R32 { dst: RegSlot, src: RegSlot, flags: bool },
-    XorR32Imm { dst: RegSlot, imm: u32, flags: bool },
+    IncDecR32 { dst: RegSlot, dec: bool, flags: bool },
+    IncDecMem32 { addr: MemAddr, dec: bool, flags: bool },
     TestR32R32 { lhs: RegSlot, rhs: RegSlot },
     TestR32Imm { lhs: RegSlot, imm: u32 },
-    ShlR32Imm { dst: RegSlot, count: u8, flags: bool },
-    ShrR32Imm { dst: RegSlot, count: u8, flags: bool },
-    SarR32Imm { dst: RegSlot, count: u8, flags: bool },
+    ShiftR32Imm { op: HotShiftOp, dst: RegSlot, count: u8, flags: bool },
     // Generic / rare instructions stored in block's `cold` table.
     Cold(u16),
 }
@@ -454,5 +476,7 @@ pub(super) struct CompiledBlock {
     /// Total guest instructions in this block (including terminator if it is an x86 instruction).
     pub step_count: u32,
     pub has_terminator_step: bool,
+    /// True if any op in `ops` may write to VM memory (and thus could trigger mid-block SMC).
+    pub has_mem_write: bool,
     pub terminator: Terminator,
 }

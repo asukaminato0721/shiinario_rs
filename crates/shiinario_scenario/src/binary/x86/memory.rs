@@ -70,10 +70,11 @@ impl SegmentStorage<'_> {
         matches!(self, Self::Owned(_))
     }
     #[inline(always)]
-    fn owned_mut(&mut self) -> Option<&mut Vec<u8>> {
+    fn as_raw_ptr(&mut self) -> *mut u8 {
         match self {
-            Self::Owned(bytes) => Some(bytes),
-            Self::Borrowed(_) | Self::Shared(_) => None,
+            Self::Borrowed(bytes) => bytes.as_ptr().cast_mut(),
+            Self::Shared(bytes) => bytes.as_ptr().cast_mut(),
+            Self::Owned(bytes) => bytes.as_mut_ptr(),
         }
     }
     fn make_owned(&mut self) -> &mut Vec<u8> {
@@ -118,7 +119,6 @@ impl Segment<'_> {
     fn fast_writable(&self) -> bool {
         self.storage.is_owned() && !self.executable
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     fn jit_writable(&self) -> bool {
         self.fast_writable()
@@ -130,55 +130,50 @@ impl Segment<'_> {
     }
 }
 
-/// Flat 32-byte TLB entry read directly by JIT-compiled code.
-/// Invariant: whenever `page != u32::MAX`, `host_ptr` points to a live buffer
-/// of `seg_len` bytes at guest `seg_base`. `writable == 1` only when storage is
-/// `Owned`, `!executable`, and dirty tracking is already covered (`Stack` or full-dirty `Vm`).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+/// Unified direct-mapped software TLB entry shared by both the interpreter and JIT.
+///
+/// Layout invariant (verified at compile time on 64-bit JIT targets):
+/// - offset  0: `page` (`u32::MAX` when empty)
+/// - offset  4: `writable` (`1` only when `Owned`, `!executable`, and dirty tracking is covered)
+/// - offset  8: `seg_base`
+/// - offset 12: `seg_len`
+/// - offset 16: `host_ptr` (live pointer to `seg_len` bytes; mutable provenance when `Owned`)
+///
+/// Safety invariant: whenever `page != INVALID_PAGE`, `host_ptr` points to the live storage
+/// of `segments[seg_index]` of length `seg_len` at guest `seg_base`. Any storage promotion
+/// invalidates all entries for that segment before reallocating/replacing storage.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct JitTlbEntry {
+pub(super) struct TlbEntry {
     pub page: u32,
     pub writable: u32,
     pub seg_base: u32,
     pub seg_len: u32,
     pub host_ptr: *mut u8,
-    pub _pad: usize,
+    seg_index: u32,
+    fast_writable: u32,
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-impl JitTlbEntry {
+impl TlbEntry {
     const EMPTY: Self = Self {
         page: INVALID_PAGE,
         writable: 0,
         seg_base: 0,
         seg_len: 0,
         host_ptr: std::ptr::null_mut(),
-        _pad: 0,
+        seg_index: 0,
+        fast_writable: 0,
     };
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const _: () = assert!(std::mem::size_of::<JitTlbEntry>() == 32);
+pub(super) type JitTlbEntry = TlbEntry;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = assert!(std::mem::size_of::<TlbEntry>() == 32);
 
-/// Direct-mapped software TLB entry for non-flag segments.
-/// Invariant: every valid entry refers to a mapped, non-flag segment at
-/// `[seg_base, seg_base + seg_len)`. `fast_writable` is true only when
-/// `storage` is `Owned` and `!executable`.
 #[derive(Clone, Copy)]
-struct TlbEntry {
-    page: u32,
-    segment: SegmentId,
-    seg_base: u32,
-    seg_len: usize,
-    fast_writable: bool,
-}
-impl TlbEntry {
-    const EMPTY: Self = Self {
-        page: INVALID_PAGE,
-        segment: SegmentId(0),
-        seg_base: 0,
-        seg_len: 0,
-        fast_writable: false,
-    };
+enum DirtyPolicy {
+    ExactRange,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    PromoteWholeVm,
 }
 
 #[inline(always)]
@@ -193,8 +188,6 @@ pub(super) struct Memory<'a> {
     vm: &'a BinaryVm,
     segments: Vec<Segment<'a>>,
     tlb: [TlbEntry; TLB_SIZE],
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    jit_tlb: [JitTlbEntry; TLB_SIZE],
     mapped: usize,
     pub code_revision: u64,
 }
@@ -225,8 +218,6 @@ impl<'a> Memory<'a> {
                 },
             ],
             tlb: [TlbEntry::EMPTY; TLB_SIZE],
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            jit_tlb: [JitTlbEntry::EMPTY; TLB_SIZE],
             mapped: STACK_SIZE + CELLS * 4,
             code_revision: 0,
         }
@@ -235,44 +226,35 @@ impl<'a> Memory<'a> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub fn jit_tlb_ptr(&mut self) -> *mut JitTlbEntry {
-        self.jit_tlb.as_mut_ptr()
+        self.tlb.as_mut_ptr()
     }
 
     #[inline(always)]
     fn insert_tlb(&mut self, address: u32, segment_id: SegmentId) {
-        let segment = &self.segments[segment_id.0];
+        let segment = &mut self.segments[segment_id.0];
         let page = address >> PAGE_SHIFT;
         let idx = tlb_index(page);
-        let seg_len = segment.storage.len();
+        let seg_len = segment.storage.len() as u32;
+        let writable = u32::from(segment.jit_writable());
+        let fast_writable = u32::from(segment.fast_writable());
+        let seg_base = segment.base;
+        let host_ptr = segment.storage.as_raw_ptr();
         self.tlb[idx] = TlbEntry {
             page,
-            segment: segment_id,
-            seg_base: segment.base,
+            writable,
+            seg_base,
             seg_len,
-            fast_writable: segment.fast_writable(),
+            host_ptr,
+            seg_index: segment_id.0 as u32,
+            fast_writable,
         };
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            self.jit_tlb[idx] = JitTlbEntry {
-                page,
-                writable: u32::from(segment.jit_writable()),
-                seg_base: segment.base,
-                seg_len: seg_len as u32,
-                host_ptr: segment.storage.as_slice().as_ptr().cast_mut(),
-                _pad: 0,
-            };
-        }
     }
 
     fn invalidate_tlb_for(&mut self, segment_id: SegmentId) {
-        for (_idx, entry) in self.tlb.iter_mut().enumerate() {
-            if entry.page != INVALID_PAGE && entry.segment == segment_id {
-                entry.fast_writable = false;
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                {
-                    // Clear JIT entry so stale host_ptr or writable bit can never be used.
-                    self.jit_tlb[_idx] = JitTlbEntry::EMPTY;
-                }
+        let target = segment_id.0 as u32;
+        for entry in &mut self.tlb {
+            if entry.page != INVALID_PAGE && entry.seg_index == target {
+                *entry = TlbEntry::EMPTY;
             }
         }
     }
@@ -343,60 +325,50 @@ impl<'a> Memory<'a> {
     }
 
     #[inline(always)]
-    pub fn read_u8(&mut self, address: u32) -> Result<u8> {
+    fn read_fixed<const N: usize>(&mut self, address: u32, width: Width) -> Result<[u8; N]> {
         let page = address >> PAGE_SHIFT;
         let entry = self.tlb[tlb_index(page)];
         if entry.page == page {
             let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset < entry.seg_len {
-                return Ok(self.segments[entry.segment.0].storage.as_slice()[offset]);
+            let seg_len = entry.seg_len as usize;
+            if offset <= seg_len && N <= seg_len - offset {
+                let mut bytes = [0u8; N];
+                // SAFETY: `TlbEntry` invariant guarantees `host_ptr` points to a live
+                // buffer of `seg_len` bytes and `offset + N <= seg_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(entry.host_ptr.add(offset), bytes.as_mut_ptr(), N);
+                }
+                return Ok(bytes);
             }
         }
-        self.read_slow(address, Width::Byte).map(|v| v as u8)
+        let value = self.read_slow(address, width)?;
+        let raw = value.to_le_bytes();
+        let mut bytes = [0u8; N];
+        bytes.copy_from_slice(&raw[..N]);
+        Ok(bytes)
+    }
+
+    #[inline(always)]
+    pub fn read_u8(&mut self, address: u32) -> Result<u8> {
+        self.read_fixed::<1>(address, Width::Byte).map(|b| b[0])
     }
 
     #[inline(always)]
     pub fn read_u16(&mut self, address: u32) -> Result<u16> {
-        let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset <= entry.seg_len && 2 <= entry.seg_len - offset {
-                let bytes = &self.segments[entry.segment.0].storage.as_slice()[offset..offset + 2];
-                return Ok(u16::from_le_bytes([bytes[0], bytes[1]]));
-            }
-        }
-        self.read_slow(address, Width::Word).map(|v| v as u16)
+        self.read_fixed::<2>(address, Width::Word)
+            .map(u16::from_le_bytes)
     }
 
     #[inline(always)]
     pub fn read_u32(&mut self, address: u32) -> Result<u32> {
-        let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset <= entry.seg_len && 4 <= entry.seg_len - offset {
-                let bytes = &self.segments[entry.segment.0].storage.as_slice()[offset..offset + 4];
-                return Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-            }
-        }
-        self.read_slow(address, Width::Dword).map(|v| v as u32)
+        self.read_fixed::<4>(address, Width::Dword)
+            .map(u32::from_le_bytes)
     }
 
     #[inline(always)]
     pub fn read_u64(&mut self, address: u32) -> Result<u64> {
-        let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset <= entry.seg_len && 8 <= entry.seg_len - offset {
-                let bytes = &self.segments[entry.segment.0].storage.as_slice()[offset..offset + 8];
-                return Ok(u64::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ]));
-            }
-        }
-        self.read_slow(address, Width::Qword)
+        self.read_fixed::<8>(address, Width::Qword)
+            .map(u64::from_le_bytes)
     }
 
     #[inline(always)]
@@ -433,75 +405,61 @@ impl<'a> Memory<'a> {
     }
 
     #[inline(always)]
-    pub fn write_u8(&mut self, address: u32, value: u8) -> Result<()> {
+    fn write_fixed<const N: usize>(
+        &mut self,
+        address: u32,
+        width: Width,
+        bytes: [u8; N],
+        raw_value: u64,
+    ) -> Result<()> {
         let page = address >> PAGE_SHIFT;
         let entry = self.tlb[tlb_index(page)];
-        if entry.page == page && entry.fast_writable {
+        if entry.page == page && entry.fast_writable != 0 {
             let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset < entry.seg_len {
-                let segment = &mut self.segments[entry.segment.0];
-                if let Some(bytes) = segment.storage.owned_mut() {
-                    bytes[offset] = value;
-                    segment.mark_dirty(offset, 1);
-                    return Ok(());
+            let seg_len = entry.seg_len as usize;
+            if offset <= seg_len && N <= seg_len - offset {
+                // SAFETY: `fast_writable != 0` guarantees `Owned` non-executable storage
+                // with mutable `host_ptr` valid for `seg_len` bytes and `offset + N <= seg_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.host_ptr.add(offset), N);
                 }
+                if entry.writable == 0 {
+                    self.segments[entry.seg_index as usize].mark_dirty(offset, N);
+                }
+                return Ok(());
             }
         }
-        self.write_slow(address, Width::Byte, u64::from(value))
+        self.write_slow_inner(address, width, raw_value, DirtyPolicy::ExactRange)
+    }
+
+    #[inline(always)]
+    pub fn write_u8(&mut self, address: u32, value: u8) -> Result<()> {
+        self.write_fixed(address, Width::Byte, [value], u64::from(value))
     }
 
     #[inline(always)]
     pub fn write_u16(&mut self, address: u32, value: u16) -> Result<()> {
-        let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page && entry.fast_writable {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset <= entry.seg_len && 2 <= entry.seg_len - offset {
-                let segment = &mut self.segments[entry.segment.0];
-                if let Some(bytes) = segment.storage.owned_mut() {
-                    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-                    segment.mark_dirty(offset, 2);
-                    return Ok(());
-                }
-            }
-        }
-        self.write_slow(address, Width::Word, u64::from(value))
+        self.write_fixed(
+            address,
+            Width::Word,
+            value.to_le_bytes(),
+            u64::from(value),
+        )
     }
 
     #[inline(always)]
     pub fn write_u32(&mut self, address: u32, value: u32) -> Result<()> {
-        let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page && entry.fast_writable {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset <= entry.seg_len && 4 <= entry.seg_len - offset {
-                let segment = &mut self.segments[entry.segment.0];
-                if let Some(bytes) = segment.storage.owned_mut() {
-                    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-                    segment.mark_dirty(offset, 4);
-                    return Ok(());
-                }
-            }
-        }
-        self.write_slow(address, Width::Dword, u64::from(value))
+        self.write_fixed(
+            address,
+            Width::Dword,
+            value.to_le_bytes(),
+            u64::from(value),
+        )
     }
 
     #[inline(always)]
     pub fn write_u64(&mut self, address: u32, value: u64) -> Result<()> {
-        let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page && entry.fast_writable {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            if offset <= entry.seg_len && 8 <= entry.seg_len - offset {
-                let segment = &mut self.segments[entry.segment.0];
-                if let Some(bytes) = segment.storage.owned_mut() {
-                    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-                    segment.mark_dirty(offset, 8);
-                    return Ok(());
-                }
-            }
-        }
-        self.write_slow(address, Width::Qword, value)
+        self.write_fixed(address, Width::Qword, value.to_le_bytes(), value)
     }
 
     #[inline(always)]
@@ -515,38 +473,13 @@ impl<'a> Memory<'a> {
     }
 
     #[cold]
-    fn write_slow(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
-        let len = width.bytes();
-        if let Some(offset) = self.flag_offset(address, len)? {
-            for byte in 0..len {
-                self.write_u32(
-                    FLAGS_BASE + ((offset + byte) * 4) as u32,
-                    ((value >> (byte * 8)) & 255) as u32,
-                )?;
-            }
-            return Ok(());
-        }
-        let (id, offset) = self.locate_slow(address, len)?;
-        let was_owned = self.segments[id.0].storage.is_owned();
-        let segment = &mut self.segments[id.0];
-        let bytes = segment.storage.make_owned();
-        bytes[offset..offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
-        let executable = segment.executable;
-        if executable {
-            self.code_revision = self.code_revision.wrapping_add(1);
-        }
-        segment.mark_dirty(offset, len);
-        if !was_owned {
-            self.invalidate_tlb_for(id);
-        }
-        self.insert_tlb(address, id);
-        Ok(())
-    }
-
-    /// Slow-path write invoked from JIT code: promotes non-executable `Vm` segments
-    /// to full-dirty owned buffers so all subsequent writes hit the fast JIT TLB.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub fn write_for_jit(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
+    fn write_slow_inner(
+        &mut self,
+        address: u32,
+        width: Width,
+        value: u64,
+        policy: DirtyPolicy,
+    ) -> Result<()> {
         let len = width.bytes();
         if let Some(offset) = self.flag_offset(address, len)? {
             for byte in 0..len {
@@ -567,16 +500,31 @@ impl<'a> Memory<'a> {
         if executable {
             self.code_revision = self.code_revision.wrapping_add(1);
             segment.mark_dirty(offset, len);
-        } else if matches!(segment.backing, Backing::Vm) {
-            segment.mark_dirty(0, seg_len);
         } else {
-            segment.mark_dirty(offset, len);
+            match policy {
+                DirtyPolicy::ExactRange => segment.mark_dirty(offset, len),
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                DirtyPolicy::PromoteWholeVm => {
+                    if matches!(segment.backing, Backing::Vm) {
+                        segment.mark_dirty(0, seg_len);
+                    } else {
+                        segment.mark_dirty(offset, len);
+                    }
+                }
+            }
         }
         if !was_owned {
             self.invalidate_tlb_for(id);
         }
         self.insert_tlb(address, id);
         Ok(())
+    }
+
+    /// Slow-path write invoked from JIT code: promotes non-executable `Vm` segments
+    /// to full-dirty owned buffers so all subsequent writes hit the fast JIT TLB.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub fn write_for_jit(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
+        self.write_slow_inner(address, width, value, DirtyPolicy::PromoteWholeVm)
     }
 
     /// Bulk forward copy for REP MOVS when both ranges lie in non-overlapping,

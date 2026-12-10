@@ -1,5 +1,5 @@
 //! W^X executable code buffer, JIT execution context, and FFI slow-path helpers.
-use super::ir::{ColdOp, CompiledBlock, IntWidth, MicroOp, RegSlot, ShiftOp};
+use super::ir::{BlockId, ColdOp, CompiledBlock, IntWidth, MicroOp, RegSlot, ShiftOp};
 use super::memory::{JitTlbEntry, Memory, Width};
 use super::{AF, CF, CpuState, FlagState, OF, STEP_LIMIT, zsp_bits};
 use dynasmrt::{AssemblyOffset, ExecutableBuffer};
@@ -69,34 +69,20 @@ pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
     for &op in block.ops.iter() {
         if !overwritten_all && !reads_before_overwrite {
             match op {
-                MicroOp::AddR32R32 { flags: true, .. }
-                | MicroOp::AddR32Imm { flags: true, .. }
-                | MicroOp::AddR32Mem32 { flags: true, .. }
-                | MicroOp::AddMem32R32 { flags: true, .. }
-                | MicroOp::SubR32R32 { flags: true, .. }
-                | MicroOp::SubR32Imm { flags: true, .. }
-                | MicroOp::SubR32Mem32 { flags: true, .. }
-                | MicroOp::SubMem32R32 { flags: true, .. }
+                MicroOp::BinR32R32 { flags: true, .. }
+                | MicroOp::BinR32Imm { flags: true, .. }
+                | MicroOp::AddSubR32Mem32 { flags: true, .. }
+                | MicroOp::AddSubMem32R32 { flags: true, .. }
                 | MicroOp::CmpR32R32 { .. }
                 | MicroOp::CmpR32Imm { .. }
                 | MicroOp::CmpR32Mem32 { .. }
-                | MicroOp::AndR32R32 { flags: true, .. }
-                | MicroOp::AndR32Imm { flags: true, .. }
-                | MicroOp::OrR32R32 { flags: true, .. }
-                | MicroOp::OrR32Imm { flags: true, .. }
-                | MicroOp::XorR32R32 { flags: true, .. }
-                | MicroOp::XorR32Imm { flags: true, .. }
                 | MicroOp::TestR32R32 { .. }
                 | MicroOp::TestR32Imm { .. } => {
                     overwritten_all = true;
                 }
-                MicroOp::IncR32 { flags: true, .. }
-                | MicroOp::DecR32 { flags: true, .. }
-                | MicroOp::IncMem32 { flags: true, .. }
-                | MicroOp::DecMem32 { flags: true, .. }
-                | MicroOp::ShlR32Imm { flags: true, .. }
-                | MicroOp::ShrR32Imm { flags: true, .. }
-                | MicroOp::SarR32Imm { flags: true, .. } => {
+                MicroOp::IncDecR32 { flags: true, .. }
+                | MicroOp::IncDecMem32 { flags: true, .. }
+                | MicroOp::ShiftR32Imm { flags: true, .. } => {
                     reads_before_overwrite = true;
                 }
                 MicroOp::Cold(idx) => match block.cold[idx as usize] {
@@ -139,6 +125,31 @@ pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
         return false;
     }
     true
+}
+
+/// Shared per-region metadata computed once before architecture-specific codegen.
+pub(super) struct RegionPlan {
+    pub block_reads_flags: Vec<bool>,
+    pub cold_ops: Vec<ColdOp>,
+    pub cold_bases: Vec<usize>,
+}
+impl RegionPlan {
+    pub fn build(region_blocks: &[(u32, BlockId)], all_blocks: &[CompiledBlock]) -> Self {
+        let mut block_reads_flags = Vec::with_capacity(region_blocks.len());
+        let mut cold_ops = Vec::new();
+        let mut cold_bases = Vec::with_capacity(region_blocks.len());
+        for &(_, id) in region_blocks {
+            let block = &all_blocks[id.0 as usize];
+            block_reads_flags.push(block_may_read_entry_flags(block));
+            cold_bases.push(cold_ops.len());
+            cold_ops.extend_from_slice(&block.cold);
+        }
+        Self {
+            block_reads_flags,
+            cold_ops,
+            cold_bases,
+        }
+    }
 }
 
 /// Compiled native code for a connected multi-block region.

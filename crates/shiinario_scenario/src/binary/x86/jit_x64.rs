@@ -7,14 +7,13 @@
 //! - `steps_remaining` -> RBP (callee-saved)
 //! - Scratch GPRs    -> RAX, RCX, RDX, RSI, RDI
 use super::ir::{
-    BlockId, CompiledBlock, Cond, IntWidth, LoopKind, MemAddr, MicroOp, MmxSlot, Operand, REG_NONE,
-    RegSlot, ShiftOp, SimdOp, Terminator,
+    AddSubOp, BlockId, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LoopKind, MemAddr,
+    MicroOp, MmxSlot, Operand, REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator,
 };
 use super::jit::{
     ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STATUS, OFF_STEPS,
-    OFF_TLB, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC, STATUS_STEP_LIMIT,
-    block_may_read_entry_flags, helper_cold, helper_read, helper_read_reg_view, helper_shift_flags,
-    helper_trap, helper_write,
+    OFF_TLB, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC, STATUS_STEP_LIMIT,
+    helper_cold, helper_read, helper_read_reg_view, helper_shift_flags, helper_trap, helper_write,
 };
 use super::memory::Width;
 use super::{AF, ALU_FLAG_MASK, RETURN};
@@ -868,83 +867,125 @@ impl RegionCompiler {
             MicroOp::SimdMmImm { op, dst, imm } => {
                 self.emit_simd_imm(op, HostXmm::from_guest(dst), imm);
             }
-            MicroOp::AddR32R32 { dst, src, flags } => {
+            MicroOp::BinR32R32 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
                 let (d, s) = (HostReg::from_guest(dst).raw(), HostReg::from_guest(src).raw());
-                if flags {
-                    asm!(self.ops; add Rd(d), Rd(s));
-                    self.host_flags = HostFlags::InHostExact;
-                } else {
-                    asm!(self.ops; lea Rd(d), [Rq(d) + Rq(s)]);
+                match op {
+                    HotBinOp::Add => {
+                        if flags {
+                            asm!(self.ops; add Rd(d), Rd(s));
+                            self.host_flags = HostFlags::InHostExact;
+                        } else {
+                            asm!(self.ops; lea Rd(d), [Rq(d) + Rq(s)]);
+                        }
+                    }
+                    HotBinOp::Sub => {
+                        if !flags {
+                            self.flush_flags();
+                        }
+                        asm!(self.ops; sub Rd(d), Rd(s));
+                        if flags {
+                            self.host_flags = HostFlags::InHostExact;
+                        }
+                    }
+                    HotBinOp::And | HotBinOp::Or | HotBinOp::Xor => {
+                        if !flags {
+                            self.flush_flags();
+                        }
+                        match op {
+                            HotBinOp::And => asm!(self.ops; and Rd(d), Rd(s)),
+                            HotBinOp::Or => asm!(self.ops; or Rd(d), Rd(s)),
+                            HotBinOp::Xor => asm!(self.ops; xor Rd(d), Rd(s)),
+                            _ => unreachable!(),
+                        }
+                        if flags {
+                            self.host_flags = HostFlags::InHostLogic;
+                        }
+                    }
                 }
             }
-            MicroOp::AddR32Imm { dst, imm, flags } => {
+            MicroOp::BinR32Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
                 let d = HostReg::from_guest(dst).raw();
                 let val = imm as i32;
-                if flags {
-                    asm!(self.ops; add Rd(d), val);
-                    self.host_flags = HostFlags::InHostExact;
-                } else {
-                    asm!(self.ops; lea Rd(d), [Rq(d) + val]);
+                match op {
+                    HotBinOp::Add => {
+                        if flags {
+                            asm!(self.ops; add Rd(d), val);
+                            self.host_flags = HostFlags::InHostExact;
+                        } else {
+                            asm!(self.ops; lea Rd(d), [Rq(d) + val]);
+                        }
+                    }
+                    HotBinOp::Sub => {
+                        if flags {
+                            asm!(self.ops; sub Rd(d), val);
+                            self.host_flags = HostFlags::InHostExact;
+                        } else {
+                            let neg = 0u32.wrapping_sub(imm) as i32;
+                            asm!(self.ops; lea Rd(d), [Rq(d) + neg]);
+                        }
+                    }
+                    HotBinOp::And | HotBinOp::Or | HotBinOp::Xor => {
+                        if !flags {
+                            self.flush_flags();
+                        }
+                        match op {
+                            HotBinOp::And => asm!(self.ops; and Rd(d), val),
+                            HotBinOp::Or => asm!(self.ops; or Rd(d), val),
+                            HotBinOp::Xor => asm!(self.ops; xor Rd(d), val),
+                            _ => unreachable!(),
+                        }
+                        if flags {
+                            self.host_flags = HostFlags::InHostLogic;
+                        }
+                    }
                 }
             }
-            MicroOp::AddR32Mem32 { dst, addr, flags } => {
+            MicroOp::AddSubR32Mem32 {
+                op,
+                dst,
+                addr,
+                flags,
+            } => {
                 self.emit_mem_read(addr, Width::Dword, fault_ip, ReadDest::Gpr32(HostReg::RAX));
                 let d = HostReg::from_guest(dst).raw();
-                if flags {
-                    asm!(self.ops; add Rd(d), eax);
-                    self.host_flags = HostFlags::InHostExact;
-                } else {
-                    asm!(self.ops; lea Rd(d), [Rq(d) + rax]);
+                match op {
+                    AddSubOp::Add => {
+                        if flags {
+                            asm!(self.ops; add Rd(d), eax);
+                            self.host_flags = HostFlags::InHostExact;
+                        } else {
+                            asm!(self.ops; lea Rd(d), [Rq(d) + rax]);
+                        }
+                    }
+                    AddSubOp::Sub => {
+                        asm!(self.ops; sub Rd(d), eax);
+                        if flags {
+                            self.host_flags = HostFlags::InHostExact;
+                        }
+                    }
                 }
             }
-            MicroOp::AddMem32R32 { addr, src, flags } => {
-                self.emit_mem_rmw32(
-                    addr,
-                    Rmw32Kind::Add(HostReg::from_guest(src)),
-                    flags,
-                    fault_ip,
-                    next_ip,
-                    smc_step_refund,
-                );
-            }
-            MicroOp::SubR32R32 { dst, src, flags } => {
-                let (d, s) = (HostReg::from_guest(dst).raw(), HostReg::from_guest(src).raw());
-                if !flags {
-                    self.flush_flags();
-                }
-                asm!(self.ops; sub Rd(d), Rd(s));
-                if flags {
-                    self.host_flags = HostFlags::InHostExact;
-                }
-            }
-            MicroOp::SubR32Imm { dst, imm, flags } => {
-                let d = HostReg::from_guest(dst).raw();
-                if flags {
-                    let val = imm as i32;
-                    asm!(self.ops; sub Rd(d), val);
-                    self.host_flags = HostFlags::InHostExact;
-                } else {
-                    let neg = 0u32.wrapping_sub(imm) as i32;
-                    asm!(self.ops; lea Rd(d), [Rq(d) + neg]);
-                }
-            }
-            MicroOp::SubR32Mem32 { dst, addr, flags } => {
-                self.emit_mem_read(addr, Width::Dword, fault_ip, ReadDest::Gpr32(HostReg::RAX));
-                let d = HostReg::from_guest(dst).raw();
-                asm!(self.ops; sub Rd(d), eax);
-                if flags {
-                    self.host_flags = HostFlags::InHostExact;
-                }
-            }
-            MicroOp::SubMem32R32 { addr, src, flags } => {
-                self.emit_mem_rmw32(
-                    addr,
-                    Rmw32Kind::Sub(HostReg::from_guest(src)),
-                    flags,
-                    fault_ip,
-                    next_ip,
-                    smc_step_refund,
-                );
+            MicroOp::AddSubMem32R32 {
+                op,
+                addr,
+                src,
+                flags,
+            } => {
+                let kind = match op {
+                    AddSubOp::Add => Rmw32Kind::Add(HostReg::from_guest(src)),
+                    AddSubOp::Sub => Rmw32Kind::Sub(HostReg::from_guest(src)),
+                };
+                self.emit_mem_rmw32(addr, kind, flags, fault_ip, next_ip, smc_step_refund);
             }
             MicroOp::CmpR32R32 { lhs, rhs } => {
                 let (l, r) = (HostReg::from_guest(lhs).raw(), HostReg::from_guest(rhs).raw());
@@ -963,98 +1004,27 @@ impl RegionCompiler {
                 asm!(self.ops; cmp Rd(l), eax);
                 self.host_flags = HostFlags::InHostExact;
             }
-            MicroOp::IncR32 { dst, flags } => {
+            MicroOp::IncDecR32 { dst, dec, flags } => {
                 let d = HostReg::from_guest(dst).raw();
                 if flags {
                     if self.host_flags == HostFlags::InMemory {
                         asm!(self.ops; bt DWORD [rbx + OFF_EFLAGS], 0);
                     }
-                    asm!(self.ops; inc Rd(d));
+                    if dec {
+                        asm!(self.ops; dec Rd(d));
+                    } else {
+                        asm!(self.ops; inc Rd(d));
+                    }
                     self.host_flags = HostFlags::InHostExact;
+                } else if dec {
+                    asm!(self.ops; lea Rd(d), [Rq(d) - 1]);
                 } else {
                     asm!(self.ops; lea Rd(d), [Rq(d) + 1]);
                 }
             }
-            MicroOp::DecR32 { dst, flags } => {
-                let d = HostReg::from_guest(dst).raw();
-                if flags {
-                    if self.host_flags == HostFlags::InMemory {
-                        asm!(self.ops; bt DWORD [rbx + OFF_EFLAGS], 0);
-                    }
-                    asm!(self.ops; dec Rd(d));
-                    self.host_flags = HostFlags::InHostExact;
-                } else {
-                    asm!(self.ops; lea Rd(d), [Rq(d) - 1]);
-                }
-            }
-            MicroOp::IncMem32 { addr, flags } => {
-                self.emit_mem_rmw32(addr, Rmw32Kind::Inc, flags, fault_ip, next_ip, smc_step_refund);
-            }
-            MicroOp::DecMem32 { addr, flags } => {
-                self.emit_mem_rmw32(addr, Rmw32Kind::Dec, flags, fault_ip, next_ip, smc_step_refund);
-            }
-            MicroOp::AndR32R32 { dst, src, flags } => {
-                let (d, s) = (HostReg::from_guest(dst).raw(), HostReg::from_guest(src).raw());
-                if !flags {
-                    self.flush_flags();
-                }
-                asm!(self.ops; and Rd(d), Rd(s));
-                if flags {
-                    self.host_flags = HostFlags::InHostLogic;
-                }
-            }
-            MicroOp::AndR32Imm { dst, imm, flags } => {
-                let d = HostReg::from_guest(dst).raw();
-                let val = imm as i32;
-                if !flags {
-                    self.flush_flags();
-                }
-                asm!(self.ops; and Rd(d), val);
-                if flags {
-                    self.host_flags = HostFlags::InHostLogic;
-                }
-            }
-            MicroOp::OrR32R32 { dst, src, flags } => {
-                let (d, s) = (HostReg::from_guest(dst).raw(), HostReg::from_guest(src).raw());
-                if !flags {
-                    self.flush_flags();
-                }
-                asm!(self.ops; or Rd(d), Rd(s));
-                if flags {
-                    self.host_flags = HostFlags::InHostLogic;
-                }
-            }
-            MicroOp::OrR32Imm { dst, imm, flags } => {
-                let d = HostReg::from_guest(dst).raw();
-                let val = imm as i32;
-                if !flags {
-                    self.flush_flags();
-                }
-                asm!(self.ops; or Rd(d), val);
-                if flags {
-                    self.host_flags = HostFlags::InHostLogic;
-                }
-            }
-            MicroOp::XorR32R32 { dst, src, flags } => {
-                let (d, s) = (HostReg::from_guest(dst).raw(), HostReg::from_guest(src).raw());
-                if !flags {
-                    self.flush_flags();
-                }
-                asm!(self.ops; xor Rd(d), Rd(s));
-                if flags {
-                    self.host_flags = HostFlags::InHostLogic;
-                }
-            }
-            MicroOp::XorR32Imm { dst, imm, flags } => {
-                let d = HostReg::from_guest(dst).raw();
-                let val = imm as i32;
-                if !flags {
-                    self.flush_flags();
-                }
-                asm!(self.ops; xor Rd(d), val);
-                if flags {
-                    self.host_flags = HostFlags::InHostLogic;
-                }
+            MicroOp::IncDecMem32 { addr, dec, flags } => {
+                let kind = if dec { Rmw32Kind::Dec } else { Rmw32Kind::Inc };
+                self.emit_mem_rmw32(addr, kind, flags, fault_ip, next_ip, smc_step_refund);
             }
             MicroOp::TestR32R32 { lhs, rhs } => {
                 let (l, r) = (HostReg::from_guest(lhs).raw(), HostReg::from_guest(rhs).raw());
@@ -1067,34 +1037,23 @@ impl RegionCompiler {
                 asm!(self.ops; test Rd(l), val);
                 self.host_flags = HostFlags::InHostLogic;
             }
-            MicroOp::ShlR32Imm { dst, count, flags } => {
+            MicroOp::ShiftR32Imm {
+                op,
+                dst,
+                count,
+                flags,
+            } => {
                 if !flags {
                     self.flush_flags();
                     let d = HostReg::from_guest(dst).raw();
                     let c = count as i8;
-                    asm!(self.ops; shl Rd(d), c);
+                    match op {
+                        HotShiftOp::Shl => asm!(self.ops; shl Rd(d), c),
+                        HotShiftOp::Shr => asm!(self.ops; shr Rd(d), c),
+                        HotShiftOp::Sar => asm!(self.ops; sar Rd(d), c),
+                    }
                 } else {
-                    self.emit_shift_flags_call(ShiftOp::Shl, dst, count);
-                }
-            }
-            MicroOp::ShrR32Imm { dst, count, flags } => {
-                if !flags {
-                    self.flush_flags();
-                    let d = HostReg::from_guest(dst).raw();
-                    let c = count as i8;
-                    asm!(self.ops; shr Rd(d), c);
-                } else {
-                    self.emit_shift_flags_call(ShiftOp::Shr, dst, count);
-                }
-            }
-            MicroOp::SarR32Imm { dst, count, flags } => {
-                if !flags {
-                    self.flush_flags();
-                    let d = HostReg::from_guest(dst).raw();
-                    let c = count as i8;
-                    asm!(self.ops; sar Rd(d), c);
-                } else {
-                    self.emit_shift_flags_call(ShiftOp::Sar, dst, count);
+                    self.emit_shift_flags_call(op.to_shift_op(), dst, count);
                 }
             }
             MicroOp::Cold(idx) => {
@@ -1420,19 +1379,14 @@ pub(super) fn compile_region(
     all_blocks: &[CompiledBlock],
 ) -> Result<JitRegion> {
     let mut compiler = RegionCompiler::new()?;
+    let plan = RegionPlan::build(region_blocks, all_blocks);
     let mut block_labels: HashMap<u32, (DynamicLabel, bool)> =
         HashMap::with_capacity(region_blocks.len());
-    let mut cold_ops = Vec::new();
-    let mut cold_bases = Vec::with_capacity(region_blocks.len());
     let mut trap_messages: Vec<Box<str>> = Vec::new();
 
-    for &(ip, id) in region_blocks {
-        let block = &all_blocks[id.0 as usize];
+    for (pos, &(ip, _)) in region_blocks.iter().enumerate() {
         let label = compiler.ops.new_dynamic_label();
-        let reads_flags = block_may_read_entry_flags(block);
-        block_labels.insert(ip, (label, reads_flags));
-        cold_bases.push(cold_ops.len());
-        cold_ops.extend_from_slice(&block.cold);
+        block_labels.insert(ip, (label, plan.block_reads_flags[pos]));
     }
 
     let entry_offset = compiler.ops.offset();
@@ -1443,7 +1397,7 @@ pub(super) fn compile_region(
     for (pos, &(start_ip, id)) in region_blocks.iter().enumerate() {
         let block = &all_blocks[id.0 as usize];
         let (label, _) = block_labels[&start_ip];
-        let cold_base = cold_bases[pos];
+        let cold_base = plan.cold_bases[pos];
         asm!(compiler.ops; =>label);
         compiler.host_flags = HostFlags::InMemory;
 
@@ -1667,7 +1621,7 @@ pub(super) fn compile_region(
         .map_err(|_| anyhow!("dynasm x64 JIT finalize failed"))?;
     Ok(JitRegion {
         buffer: ExecBuffer::new(buf, entry_offset),
-        cold_ops: cold_ops.into_boxed_slice(),
+        cold_ops: plan.cold_ops.into_boxed_slice(),
         _trap_messages: trap_messages.into_boxed_slice(),
     })
 }

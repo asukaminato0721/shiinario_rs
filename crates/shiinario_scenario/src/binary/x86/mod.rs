@@ -14,8 +14,8 @@ use super::{BinaryVm, MemoryRange, task_bank_base};
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use ir::{
-    AluOp, BlockId, ColdOp, CompiledBlock, Cond, IntWidth, LogicOp, LoopKind, MicroOp, Operand,
-    RegSlot, RegView, ShiftOp, StringOp, Terminator,
+    AddSubOp, AluOp, BlockId, ColdOp, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
+    LoopKind, MicroOp, Operand, RegSlot, RegView, ShiftOp, StringOp, Terminator,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use jit::{JitOutcome, JitRegion};
@@ -765,122 +765,77 @@ impl CpuState {
                 self.mmx[dst.index()] = simd::evaluate(op, a, u64::from(imm));
                 Ok(())
             }
-            MicroOp::AddR32R32 { dst, src, flags } => {
+            MicroOp::BinR32R32 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
                 let a = self.regs[dst.index()];
                 let b = self.regs[src.index()];
-                let res = a.wrapping_add(b);
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Add {
-                        a,
-                        b,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
+                self.exec_hot_bin(op, dst, a, b, flags);
                 Ok(())
             }
-            MicroOp::AddR32Imm { dst, imm, flags } => {
+            MicroOp::BinR32Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
                 let a = self.regs[dst.index()];
-                let res = a.wrapping_add(imm);
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Add {
-                        a,
-                        b: imm,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
+                self.exec_hot_bin(op, dst, a, imm, flags);
                 Ok(())
             }
-            MicroOp::AddR32Mem32 { dst, addr, flags } => {
+            MicroOp::AddSubR32Mem32 {
+                op,
+                dst,
+                addr,
+                flags,
+            } => {
                 let b = memory.read_u32(addr.evaluate(&self.regs))?;
                 let a = self.regs[dst.index()];
-                let res = a.wrapping_add(b);
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Add {
-                        a,
-                        b,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
+                let hot = match op {
+                    AddSubOp::Add => HotBinOp::Add,
+                    AddSubOp::Sub => HotBinOp::Sub,
+                };
+                self.exec_hot_bin(hot, dst, a, b, flags);
                 Ok(())
             }
-            MicroOp::AddMem32R32 { addr, src, flags } => {
+            MicroOp::AddSubMem32R32 {
+                op,
+                addr,
+                src,
+                flags,
+            } => {
                 let ea = addr.evaluate(&self.regs);
                 let a = memory.read_u32(ea)?;
                 let b = self.regs[src.index()];
-                let res = a.wrapping_add(b);
-                if flags {
-                    self.flags = FlagState::Add {
-                        a,
-                        b,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                memory.write_u32(ea, res)
-            }
-            MicroOp::SubR32R32 { dst, src, flags } => {
-                let a = self.regs[dst.index()];
-                let b = self.regs[src.index()];
-                let res = a.wrapping_sub(b);
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Sub {
-                        a,
-                        b,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::SubR32Imm { dst, imm, flags } => {
-                let a = self.regs[dst.index()];
-                let res = a.wrapping_sub(imm);
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Sub {
-                        a,
-                        b: imm,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::SubR32Mem32 { dst, addr, flags } => {
-                let b = memory.read_u32(addr.evaluate(&self.regs))?;
-                let a = self.regs[dst.index()];
-                let res = a.wrapping_sub(b);
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Sub {
-                        a,
-                        b,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::SubMem32R32 { addr, src, flags } => {
-                let ea = addr.evaluate(&self.regs);
-                let a = memory.read_u32(ea)?;
-                let b = self.regs[src.index()];
-                let res = a.wrapping_sub(b);
-                if flags {
-                    self.flags = FlagState::Sub {
-                        a,
-                        b,
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
+                let res = match op {
+                    AddSubOp::Add => {
+                        let res = a.wrapping_add(b);
+                        if flags {
+                            self.flags = FlagState::Add {
+                                a,
+                                b,
+                                res,
+                                width: IntWidth::Dword,
+                            };
+                        }
+                        res
+                    }
+                    AddSubOp::Sub => {
+                        let res = a.wrapping_sub(b);
+                        if flags {
+                            self.flags = FlagState::Sub {
+                                a,
+                                b,
+                                res,
+                                width: IntWidth::Dword,
+                            };
+                        }
+                        res
+                    }
+                };
                 memory.write_u32(ea, res)
             }
             MicroOp::CmpR32R32 { lhs, rhs } => {
@@ -915,131 +870,17 @@ impl CpuState {
                 };
                 Ok(())
             }
-            MicroOp::IncR32 { dst, flags } => {
+            MicroOp::IncDecR32 { dst, dec, flags } => {
                 let a = self.regs[dst.index()];
-                let res = a.wrapping_add(1);
+                let res = self.exec_inc_dec32(a, dec, flags);
                 self.regs[dst.index()] = res;
-                if flags {
-                    let cf = self.flags.cf();
-                    self.flags = FlagState::Inc {
-                        a,
-                        res,
-                        width: IntWidth::Dword,
-                        cf,
-                    };
-                }
                 Ok(())
             }
-            MicroOp::DecR32 { dst, flags } => {
-                let a = self.regs[dst.index()];
-                let res = a.wrapping_sub(1);
-                self.regs[dst.index()] = res;
-                if flags {
-                    let cf = self.flags.cf();
-                    self.flags = FlagState::Dec {
-                        a,
-                        res,
-                        width: IntWidth::Dword,
-                        cf,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::IncMem32 { addr, flags } => {
+            MicroOp::IncDecMem32 { addr, dec, flags } => {
                 let ea = addr.evaluate(&self.regs);
                 let a = memory.read_u32(ea)?;
-                let res = a.wrapping_add(1);
-                if flags {
-                    let cf = self.flags.cf();
-                    self.flags = FlagState::Inc {
-                        a,
-                        res,
-                        width: IntWidth::Dword,
-                        cf,
-                    };
-                }
+                let res = self.exec_inc_dec32(a, dec, flags);
                 memory.write_u32(ea, res)
-            }
-            MicroOp::DecMem32 { addr, flags } => {
-                let ea = addr.evaluate(&self.regs);
-                let a = memory.read_u32(ea)?;
-                let res = a.wrapping_sub(1);
-                if flags {
-                    let cf = self.flags.cf();
-                    self.flags = FlagState::Dec {
-                        a,
-                        res,
-                        width: IntWidth::Dword,
-                        cf,
-                    };
-                }
-                memory.write_u32(ea, res)
-            }
-            MicroOp::AndR32R32 { dst, src, flags } => {
-                let res = self.regs[dst.index()] & self.regs[src.index()];
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Logic {
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::AndR32Imm { dst, imm, flags } => {
-                let res = self.regs[dst.index()] & imm;
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Logic {
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::OrR32R32 { dst, src, flags } => {
-                let res = self.regs[dst.index()] | self.regs[src.index()];
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Logic {
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::OrR32Imm { dst, imm, flags } => {
-                let res = self.regs[dst.index()] | imm;
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Logic {
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::XorR32R32 { dst, src, flags } => {
-                let res = self.regs[dst.index()] ^ self.regs[src.index()];
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Logic {
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
-            }
-            MicroOp::XorR32Imm { dst, imm, flags } => {
-                let res = self.regs[dst.index()] ^ imm;
-                self.regs[dst.index()] = res;
-                if flags {
-                    self.flags = FlagState::Logic {
-                        res,
-                        width: IntWidth::Dword,
-                    };
-                }
-                Ok(())
             }
             MicroOp::TestR32R32 { lhs, rhs } => {
                 let res = self.regs[lhs.index()] & self.regs[rhs.index()];
@@ -1057,58 +898,44 @@ impl CpuState {
                 };
                 Ok(())
             }
-            MicroOp::ShlR32Imm { dst, count, flags } => {
+            MicroOp::ShiftR32Imm {
+                op,
+                dst,
+                count,
+                flags,
+            } => {
                 let v = self.regs[dst.index()];
-                let res = v << count;
+                let (res, cf, of_one) = match op {
+                    HotShiftOp::Shl => {
+                        let res = v << count;
+                        let cf = (v & (1u32 << (32 - count))) != 0;
+                        let of = ((res & 0x8000_0000) != 0) ^ cf;
+                        (res, cf, of)
+                    }
+                    HotShiftOp::Shr => {
+                        let res = v >> count;
+                        let cf = (v & (1u32 << (count - 1))) != 0;
+                        let of = (v & 0x8000_0000) != 0;
+                        (res, cf, of)
+                    }
+                    HotShiftOp::Sar => {
+                        let res = ((v as i32) >> count) as u32;
+                        let cf = (((v as i32) >> (count - 1)) & 1) != 0;
+                        (res, cf, false)
+                    }
+                };
                 self.regs[dst.index()] = res;
                 if flags {
-                    let cf = (v & (1u32 << (32 - count))) != 0;
-                    let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
+                    let mut bits =
+                        (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
                     if cf {
                         bits |= CF;
                     }
                     if count == 1 {
                         bits &= !OF;
-                        if ((res & 0x8000_0000) != 0) ^ cf {
+                        if of_one {
                             bits |= OF;
                         }
-                    }
-                    self.flags = FlagState::Materialized(bits);
-                }
-                Ok(())
-            }
-            MicroOp::ShrR32Imm { dst, count, flags } => {
-                let v = self.regs[dst.index()];
-                let res = v >> count;
-                self.regs[dst.index()] = res;
-                if flags {
-                    let cf = (v & (1u32 << (count - 1))) != 0;
-                    let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
-                    if cf {
-                        bits |= CF;
-                    }
-                    if count == 1 {
-                        bits &= !OF;
-                        if (v & 0x8000_0000) != 0 {
-                            bits |= OF;
-                        }
-                    }
-                    self.flags = FlagState::Materialized(bits);
-                }
-                Ok(())
-            }
-            MicroOp::SarR32Imm { dst, count, flags } => {
-                let v = self.regs[dst.index()];
-                let res = ((v as i32) >> count) as u32;
-                self.regs[dst.index()] = res;
-                if flags {
-                    let cf = (((v as i32) >> (count - 1)) & 1) != 0;
-                    let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
-                    if cf {
-                        bits |= CF;
-                    }
-                    if count == 1 {
-                        bits &= !OF;
                     }
                     self.flags = FlagState::Materialized(bits);
                 }
@@ -1116,6 +943,95 @@ impl CpuState {
             }
             MicroOp::Cold(idx) => self.exec_cold(&cold[idx as usize], memory),
         }
+    }
+
+    #[inline(always)]
+    fn exec_hot_bin(&mut self, op: HotBinOp, dst: RegSlot, a: u32, b: u32, flags: bool) {
+        let res = match op {
+            HotBinOp::Add => {
+                let res = a.wrapping_add(b);
+                if flags {
+                    self.flags = FlagState::Add {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                res
+            }
+            HotBinOp::Sub => {
+                let res = a.wrapping_sub(b);
+                if flags {
+                    self.flags = FlagState::Sub {
+                        a,
+                        b,
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                res
+            }
+            HotBinOp::And => {
+                let res = a & b;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                res
+            }
+            HotBinOp::Or => {
+                let res = a | b;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                res
+            }
+            HotBinOp::Xor => {
+                let res = a ^ b;
+                if flags {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Dword,
+                    };
+                }
+                res
+            }
+        };
+        self.regs[dst.index()] = res;
+    }
+
+    #[inline(always)]
+    fn exec_inc_dec32(&mut self, a: u32, dec: bool, flags: bool) -> u32 {
+        let res = if dec {
+            a.wrapping_sub(1)
+        } else {
+            a.wrapping_add(1)
+        };
+        if flags {
+            let cf = self.flags.cf();
+            self.flags = if dec {
+                FlagState::Dec {
+                    a,
+                    res,
+                    width: IntWidth::Dword,
+                    cf,
+                }
+            } else {
+                FlagState::Inc {
+                    a,
+                    res,
+                    width: IntWidth::Dword,
+                    cf,
+                }
+            };
+        }
+        res
     }
 
     #[cold]
@@ -1704,7 +1620,14 @@ fn execute_block(
         .is_some_and(|total| total <= STEP_LIMIT);
 
     let mut index = 0usize;
-    if fast_budget {
+    if fast_budget && !block.has_mem_write {
+        for (i, &op) in ops.iter().enumerate() {
+            if let Err(err) = state.exec_micro(op, cold, memory) {
+                let at = block.ips[i];
+                return Err(err.context(format!("native x86 {at:#x}")));
+            }
+        }
+    } else if fast_budget {
         while index < ops.len() && memory.code_revision == revision {
             let op = ops[index];
             if let Err(err) = state.exec_micro(op, cold, memory) {
@@ -1725,7 +1648,7 @@ fn execute_block(
         }
     }
 
-    if memory.code_revision != revision {
+    if block.has_mem_write && memory.code_revision != revision {
         if fast_budget {
             state.charge_many(index as u64)?;
         }
@@ -1980,12 +1903,13 @@ impl BinaryVm {
         };
 
         while let Some(block_id) = current {
-            let next = execute_block(
-                block_id,
-                &cache.blocks[block_id.0 as usize],
-                &mut state,
-                &mut memory,
-            )?;
+            let mut next = StepNext::Direct(block_id);
+            {
+                let blocks = &cache.blocks;
+                while let StepNext::Direct(id) = next {
+                    next = execute_block(id, &blocks[id.0 as usize], &mut state, &mut memory)?;
+                }
+            }
             current = match next {
                 StepNext::Direct(next_id) => Some(next_id),
                 StepNext::Resolve {
