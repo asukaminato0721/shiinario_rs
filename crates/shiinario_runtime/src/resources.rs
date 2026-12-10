@@ -967,6 +967,70 @@ impl Resources {
         Ok(u32::MAX)
     }
     fn draw_images(&mut self, id: u32, items: &[ImageDraw], clip: Option<[i32; 4]>) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum ImageDrawMode {
+            Normal,
+            Alpha { weight: i32 },
+            Tint { weight: i32, bgr: [i32; 3] },
+            Silhouette { weight: i32, bgr: [i32; 3] },
+            Additive { weight: i32 },
+        }
+        #[inline(always)]
+        fn scale_lut(value: i32, weight: i32) -> i32 {
+            // The original scalar lookup table rounds to nearest,
+            // with exact halves rounded down (4435f4).
+            (value * weight + 127) >> 8
+        }
+        fn parse_mode(flags: u32, extra1: u32) -> Result<Option<ImageDrawMode>> {
+            let mode = flags & 0x7000_0000;
+            let low = flags & !0xf000_0000;
+            let bgr = [
+                (extra1 & 0xff) as i32,
+                ((extra1 >> 8) & 0xff) as i32,
+                ((extra1 >> 16) & 0xff) as i32,
+            ];
+            match mode {
+                0x0000_0000 if low == 0 && extra1 == 0 => Ok(Some(ImageDrawMode::Normal)),
+                0x4000_0000 if low <= 0x1ff && extra1 == 0 => {
+                    if low == 0 {
+                        Ok(None)
+                    } else if low >= 256 {
+                        Ok(Some(ImageDrawMode::Normal))
+                    } else {
+                        Ok(Some(ImageDrawMode::Alpha { weight: low as i32 }))
+                    }
+                }
+                0x2000_0000 if low <= 0x1ff => {
+                    if low == 0 {
+                        Ok(Some(ImageDrawMode::Normal))
+                    } else {
+                        Ok(Some(ImageDrawMode::Tint {
+                            weight: low.min(256) as i32,
+                            bgr,
+                        }))
+                    }
+                }
+                0x6000_0000 if low <= 0x1ff => {
+                    if low == 0 {
+                        Ok(None)
+                    } else {
+                        Ok(Some(ImageDrawMode::Silhouette {
+                            weight: low.min(256) as i32,
+                            bgr,
+                        }))
+                    }
+                }
+                0x1000_0000 if low <= 0x1ff && extra1 == 0 => {
+                    if low == 0 {
+                        Ok(None)
+                    } else {
+                        Ok(Some(ImageDrawMode::Additive { weight: low as i32 }))
+                    }
+                }
+                _ => bail!("unsupported image drawing flags or extra operands"),
+            }
+        }
+
         let destination = self
             .surfaces
             .get(&id)
@@ -982,60 +1046,83 @@ impl Resources {
         // Work in a private copy so a malformed later item cannot partially draw.
         let mut pixels = destination.pixels.read(0, destination.pixels.len())?;
         for item in ordered {
-            ensure!(
-                (item.flags == 0x8000_0000 || item.flags & !0x1ff == 0xc000_0000)
-                    && item.extra[1] == 0,
-                "unsupported image drawing flags or extra operands"
-            );
-            let weight = if item.flags & 0x4000_0000 != 0 {
-                (item.flags & 0x1ff).min(256) as i32
-            } else {
-                256
-            };
-            if weight == 0 {
-                continue;
-            }
-            let exists = self.image_frame_exists(item.image, item.frame)?;
-            if !exists {
-                continue;
-            }
-            let frame = self.decoded_frame(item.image, item.frame as usize)?;
-            let [origin_x, origin_y] = self
-                .image_origins
-                .get(&(item.image, item.frame))
-                .copied()
-                .unwrap_or([frame.x, frame.y]);
-            let left = i64::from(item.x) + i64::from(origin_x);
-            let top = i64::from(item.y) + i64::from(origin_y);
-            let right = (left + i64::from(frame.surface.width)).min(i64::from(destination.width));
-            let bottom = (top + i64::from(frame.surface.height)).min(i64::from(destination.height));
-            for y in top.max(0).max(clip_top)..bottom.min(clip_bottom) {
-                for x in left.max(0).max(clip_left)..right.min(clip_right) {
-                    let src = ((y - top) as usize * frame.surface.width as usize
-                        + (x - left) as usize)
-                        * 4;
-                    let rgba = &frame.surface.rgba[src..src + 4];
-                    let method = frame.methods[src / 4];
-                    if !matches!(method, 2..=5) {
-                        continue;
-                    }
-                    let dst = y as usize * destination.stride + x as usize * 3;
-                    // The original scalar lookup table rounds to nearest,
-                    // with exact halves rounded down (4435a4).
-                    let alpha = (i32::from(rgba[3]) * weight + 127) >> 8;
-                    for channel in 0..3 {
-                        let source = rgba[2 - channel];
-                        let old = pixels[dst + channel];
-                        pixels[dst + channel] = if method <= 3 && weight < 256 {
-                            (((i32::from(source) * weight + 127) >> 8)
-                                + ((i32::from(old) * (256 - weight) + 127) >> 8))
-                                as u8
-                        } else if alpha == 255 && method != 5 {
-                            source
-                        } else {
-                            (i32::from(old) + (((i32::from(source) - i32::from(old)) * alpha) >> 8))
-                                as u8
-                        };
+            if let Some(mode) = parse_mode(item.flags, item.extra[1])?
+                && self.image_frame_exists(item.image, item.frame)?
+            {
+                let frame = self.decoded_frame(item.image, item.frame as usize)?;
+                let [origin_x, origin_y] = self
+                    .image_origins
+                    .get(&(item.image, item.frame))
+                    .copied()
+                    .unwrap_or([frame.x, frame.y]);
+                let left = i64::from(item.x) + i64::from(origin_x);
+                let top = i64::from(item.y) + i64::from(origin_y);
+                let right =
+                    (left + i64::from(frame.surface.width)).min(i64::from(destination.width));
+                let bottom =
+                    (top + i64::from(frame.surface.height)).min(i64::from(destination.height));
+                for y in top.max(0).max(clip_top)..bottom.min(clip_bottom) {
+                    for x in left.max(0).max(clip_left)..right.min(clip_right) {
+                        let src = ((y - top) as usize * frame.surface.width as usize
+                            + (x - left) as usize)
+                            * 4;
+                        let method = frame.methods[src / 4];
+                        if matches!(method, 2..=5) {
+                            let rgba = &frame.surface.rgba[src..src + 4];
+                            let dst = y as usize * destination.stride + x as usize * 3;
+                            let src_alpha = i32::from(rgba[3]);
+                            for channel in 0..3 {
+                                let source = i32::from(rgba[2 - channel]);
+                                let old = i32::from(pixels[dst + channel]);
+                                pixels[dst + channel] = match mode {
+                                    ImageDrawMode::Normal => {
+                                        if method <= 3 || (src_alpha == 255 && method != 5) {
+                                            source as u8
+                                        } else {
+                                            (old + (((source - old) * src_alpha) >> 8)) as u8
+                                        }
+                                    }
+                                    ImageDrawMode::Alpha { weight } => {
+                                        if method <= 3 {
+                                            (scale_lut(source, weight)
+                                                + scale_lut(old, 256 - weight))
+                                                as u8
+                                        } else {
+                                            let alpha = scale_lut(src_alpha, weight);
+                                            (old + (((source - old) * alpha) >> 8)) as u8
+                                        }
+                                    }
+                                    ImageDrawMode::Tint { weight, bgr } => {
+                                        let tinted = scale_lut(source, 256 - weight)
+                                            + scale_lut(bgr[channel], weight);
+                                        if method <= 3 || (src_alpha == 255 && method != 5) {
+                                            tinted as u8
+                                        } else {
+                                            (old + (((tinted - old) * src_alpha) >> 8)) as u8
+                                        }
+                                    }
+                                    ImageDrawMode::Silhouette { weight, bgr } => {
+                                        if method <= 3 {
+                                            (scale_lut(old, 256 - weight)
+                                                + scale_lut(bgr[channel], weight))
+                                                as u8
+                                        } else {
+                                            let alpha = scale_lut(src_alpha, weight);
+                                            (old + (((bgr[channel] - old) * alpha) >> 8)) as u8
+                                        }
+                                    }
+                                    ImageDrawMode::Additive { weight } => {
+                                        let scaled = scale_lut(source, weight);
+                                        let addend = if method <= 3 {
+                                            scaled
+                                        } else {
+                                            (scaled * src_alpha) >> 8
+                                        };
+                                        (old + addend).min(255) as u8
+                                    }
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -2560,5 +2647,69 @@ mod tests {
             [0, 0, 0, 255, 0, 0, 0, 255]
         );
         assert!(resources.clear_surface(2).is_err());
+    }
+    #[test]
+    fn draw_images_supports_tint_silhouette_and_additive_modes() {
+        let mut resources = Resources::default();
+        resources.create_surface(0, 1, 1, 0).unwrap();
+        resources.create_image(1, 1, 1, 4, 1).unwrap();
+        let (img_mem, offset) = resources.image_pixels(1, 0, [0, 0]).unwrap();
+        // Raw S25/RGBA pixel stored as [A, B, G, R] = [255, 100, 160, 200].
+        img_mem.write(offset, &[255, 100, 160, 200]).unwrap();
+        resources.sync_raw_images().unwrap();
+
+        // 0xA000_0080: 50% color tint toward black (extra[1] = 0), matching MAHOST menu dim.
+        resources
+            .draw_images(
+                0,
+                &[ImageDraw {
+                    image: 1,
+                    frame: 0,
+                    flags: 0xa000_0080,
+                    layer: 0,
+                    x: 0,
+                    y: 0,
+                    extra: [0, 0],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(resources.surface(0).unwrap().rgba, [100, 80, 50, 255]);
+
+        // 0xE000_0080: 50% silhouette blend toward BGR (20, 40, 60) over existing [100, 80, 50].
+        resources
+            .draw_images(
+                0,
+                &[ImageDraw {
+                    image: 1,
+                    frame: 0,
+                    flags: 0xe000_0080,
+                    layer: 0,
+                    x: 0,
+                    y: 0,
+                    extra: [0, 20 | (40 << 8) | (60 << 16)],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(resources.surface(0).unwrap().rgba, [80, 60, 35, 255]);
+
+        // 0x9000_0100: 100% additive blend (method 5 scales by alpha 255 >> 8) with R saturation.
+        resources
+            .draw_images(
+                0,
+                &[ImageDraw {
+                    image: 1,
+                    frame: 0,
+                    flags: 0x9000_0100,
+                    layer: 0,
+                    x: 0,
+                    y: 0,
+                    extra: [0, 0],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(resources.surface(0).unwrap().rgba, [255, 219, 134, 255]);
     }
 }
