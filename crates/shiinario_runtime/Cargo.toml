@@ -23,7 +23,7 @@ encoding_rs.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.18.2"
-wgpu = "30"
+wgpu = "31"
 winit = "=0.31.0-beta.4"
 pollster = "1"
 
