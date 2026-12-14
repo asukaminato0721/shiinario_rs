@@ -22,26 +22,27 @@ impl BinaryVm {
             .iter()
             .find(|(_, region)| region.same_region(&memory))
             .map(|(&base, _)| base);
-        let base = if let Some(base) = existing {
-            base
-        } else {
-            ensure!(
-                self.shared_regions
-                    .values()
-                    .map(SharedMemory::len)
-                    .sum::<usize>()
-                    + memory.len()
-                    <= 256 * 1024 * 1024,
-                "mapped resources exceed 256 MiB"
-            );
-            let base = self.next_shared;
-            let next = base
-                .checked_add(((memory.len() as u32 + 4095) & !4095) + 4096)
-                .context("shared memory address overflow")?;
-            ensure!(next < 0xf000_0000, "shared memory address space exhausted");
-            self.shared_regions.insert(base, memory);
-            self.next_shared = next;
-            base
+        let base = match existing {
+            Some(base) => base,
+            None => {
+                ensure!(
+                    self.shared_regions
+                        .values()
+                        .map(SharedMemory::len)
+                        .sum::<usize>()
+                        + memory.len()
+                        <= 256 * 1024 * 1024,
+                    "mapped resources exceed 256 MiB"
+                );
+                let base = self.next_shared;
+                let next = base
+                    .checked_add(((memory.len() as u32 + 4095) & !4095) + 4096)
+                    .context("shared memory address overflow")?;
+                ensure!(next < 0xf000_0000, "shared memory address space exhausted");
+                self.shared_regions.insert(base, memory);
+                self.next_shared = next;
+                base
+            }
         };
         let address = base
             .checked_add(offset as u32)

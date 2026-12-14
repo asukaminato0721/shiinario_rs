@@ -286,842 +286,804 @@ impl Session {
             // glyph renderer's InvalidateRect call does.
             host.respond(&PlatformRequest::InvalidateRect { rect })?;
         }
-        if event == Event::SchedulerPoll {
-            if !host.available() {
-                bail!(
-                    "scheduler requires a platform host; use --simulate-platform for a synthetic host"
-                );
-            }
-            host.poll()?;
-            self.movies.update(host, resources)?;
-            vm.respond(1)?;
-            emit(&Event::PlatformReply {
-                value: 1,
-                simulated: host.simulated(),
-            })?;
-            return Ok(true);
-        }
-        if let Event::ArchiveSearchPath { name, .. } = &event {
-            resources.register_archive(name);
-        }
-        if let Event::ArchiveSearchPathRemoved { name, .. } = &event {
-            resources.unregister_archive(name);
-        }
-        if matches!(event, Event::End) {
-            self.movies.stop_all(host)?;
-            self.state = SessionState::Ended;
-            return Ok(false);
-        }
-        if let Event::Platform { location, request } = event {
-            if matches!(request, PlatformRequest::ModuleFileName { .. }) {
-                let executable = shiinario_assets::engine_executable(&project.root)?;
-                let relative = executable
-                    .strip_prefix(&project.root)?
-                    .to_str()
-                    .context("module filename is not UTF-8")?
-                    .replace('/', "\\");
-                let (bytes, _, bad) = encoding_rs::SHIFT_JIS.encode(&relative);
-                ensure!(!bad, "module filename cannot use CP932");
-                vm.respond_bytes(&bytes)?;
-                emit(&Event::PlatformBytesReply {
-                    bytes: bytes.into_owned(),
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if matches!(request, PlatformRequest::EngineIntegrity) {
-                let value = shiinario_assets::engine_integrity(&project.root)?;
-                vm.respond(value)?;
-                emit(&Event::PlatformReply {
-                    value,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if !host.available() {
-                bail!(
-                    "{}:{:#x}: platform reply required: {request:?}; use --simulate-platform for a synthetic host",
-                    location.scenario,
-                    location.offset
-                );
-            }
-            if let PlatformRequest::PostWindowMessage {
-                window,
-                message,
-                wparam,
-                lparam,
-            } = &request
-            {
-                ensure!(
-                    *window == 0 && *message == 0x10,
-                    "unsupported posted window message: {request:?}"
-                );
-                // Queue WM_CLOSE so a registered window procedure can consume
-                // it. An unhandled close ends the session via its normal path.
-                vm.window_message(*message, *wparam, *lparam);
+        match event {
+            Event::SchedulerPoll => {
+                if !host.available() {
+                    bail!(
+                        "scheduler requires a platform host; use --simulate-platform for a synthetic host"
+                    );
+                }
+                host.poll()?;
+                self.movies.update(host, resources)?;
                 vm.respond(1)?;
                 emit(&Event::PlatformReply {
                     value: 1,
                     simulated: host.simulated(),
                 })?;
-                return Ok(true);
+                Ok(true)
             }
-            if matches!(
-                request,
-                PlatformRequest::CursorPosition
+            Event::ArchiveSearchPath { name, .. } => {
+                resources.register_archive(&name);
+                Ok(true)
+            }
+            Event::ArchiveSearchPathRemoved { name, .. } => {
+                resources.unregister_archive(&name);
+                Ok(true)
+            }
+            Event::End => {
+                self.movies.stop_all(host)?;
+                self.state = SessionState::Ended;
+                Ok(false)
+            }
+            Event::Platform { location, request } => {
+                match &request {
+                    PlatformRequest::ModuleFileName { .. } => {
+                        let executable = shiinario_assets::engine_executable(&project.root)?;
+                        let relative = executable
+                            .strip_prefix(&project.root)?
+                            .to_str()
+                            .context("module filename is not UTF-8")?
+                            .replace('/', "\\");
+                        let (bytes, _, bad) = encoding_rs::SHIFT_JIS.encode(&relative);
+                        ensure!(!bad, "module filename cannot use CP932");
+                        vm.respond_bytes(&bytes)?;
+                        emit(&Event::PlatformBytesReply {
+                            bytes: bytes.into_owned(),
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::EngineIntegrity => {
+                        let value = shiinario_assets::engine_integrity(&project.root)?;
+                        vm.respond(value)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: false,
+                        })?;
+                    }
+                    _ if !host.available() => bail!(
+                        "{}:{:#x}: platform reply required: {request:?}; use --simulate-platform for a synthetic host",
+                        location.scenario,
+                        location.offset
+                    ),
+                    PlatformRequest::PostWindowMessage {
+                        window,
+                        message,
+                        wparam,
+                        lparam,
+                    } => {
+                        ensure!(
+                            *window == 0 && *message == 0x10,
+                            "unsupported posted window message: {request:?}"
+                        );
+                        // Queue WM_CLOSE so a registered window procedure can consume
+                        // it. An unhandled close ends the session via its normal path.
+                        vm.window_message(*message, *wparam, *lparam);
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::CursorPosition
                     | PlatformRequest::MapCursor { .. }
                     | PlatformRequest::MouseButtons
-                    | PlatformRequest::ReadJoystick
-            ) {
-                let point = host.point(&request)?;
-                vm.respond_point(point)?;
-                emit(&Event::PointReply {
-                    point,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::Movie { id, command }
-            | PlatformRequest::DirectMovie { id, command } = &request
-            {
-                let id = *id
-                    + if matches!(request, PlatformRequest::DirectMovie { .. }) {
-                        16
-                    } else {
-                        0
-                    };
-                if matches!(command, MovieCommand::Dimensions) {
-                    let point = self.movies.dimensions(id)?;
-                    vm.respond_point(point)?;
-                    emit(&Event::PointReply {
-                        point,
-                        simulated: false,
-                    })?;
-                } else {
-                    let value = if let MovieCommand::Open { name, .. } = command {
-                        self.movies
-                            .open(id, command, project.read(name)?, resources, host)
-                    } else {
-                        self.movies.command(id, command, resources, host)
+                    | PlatformRequest::ReadJoystick => {
+                        let point = host.point(&request)?;
+                        vm.respond_point(point)?;
+                        emit(&Event::PointReply {
+                            point,
+                            simulated: host.simulated(),
+                        })?;
                     }
-                    .with_context(|| {
-                        format!(
-                            "{}:{:#x}: movie slot {id}: {command:?}",
-                            location.scenario, location.offset
-                        )
-                    })?;
-                    vm.respond(value)?;
-                    emit(&Event::PlatformReply {
-                        value,
-                        simulated: host.simulated(),
-                    })?;
-                }
-                return Ok(true);
-            }
-            if let PlatformRequest::PlayMovies { ids } = &request {
-                for id in ids {
-                    self.movies
-                        .command(*id, &MovieCommand::Play, resources, host)?;
-                }
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if matches!(request, PlatformRequest::DirectShowAvailable) {
-                // This probes COM support, not the legacy 05b5 movie backend.
-                // Keep the script on the portable MPEG path on all hosts.
-                vm.respond(0)?;
-                emit(&Event::PlatformReply {
-                    value: 0,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if matches!(&request, PlatformRequest::ReadRepeatedControls) {
-                let mask = host.respond(&PlatformRequest::ReadMergedControls)?;
-                let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
-                let value = self.control_repeat.query(mask, now);
-                vm.respond(value)?;
-                emit(&Event::PlatformReply {
-                    value,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ReadRepeatedScanKey { scan } = &request {
-                let mask = host.respond(&PlatformRequest::ReadScanKey { scan: *scan })?;
-                let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
-                let value = self
-                    .scan_repeats
-                    .entry(*scan)
-                    .or_insert_with(|| self.input_settings.repeat())
-                    .query(mask, now);
-                vm.respond(value)?;
-                emit(&Event::PlatformReply {
-                    value,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ImageOrigin { id, frame } = &request {
-                let [x, y, _, _] = resources.image_bounds(*id, *frame)?;
-                vm.respond_point([x, y])?;
-                emit(&Event::PointReply {
-                    point: [x, y],
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ImageBounds { id, frame } = &request {
-                let bounds = resources.image_bounds(*id, *frame).with_context(|| {
-                    format!("{}:{:#x}: image bounds", location.scenario, location.offset)
-                })?;
-                vm.respond_image_bounds(bounds)?;
-                emit(&Event::ImageBoundsReply { bounds })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ImageStride { image, frame } = &request {
-                let value = resources.image_stride(*image, *frame)?;
-                vm.respond(value)?;
-                emit(&Event::PlatformReply {
-                    value,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ImagePixels {
-                image,
-                frame,
-                position,
-            } = &request
-            {
-                let (memory, offset) = resources.image_pixels(*image, *frame, *position)?;
-                let value = vm.respond_image_pixels(memory, offset)?;
-                emit(&Event::PlatformReply {
-                    value,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::WindowText { window, capacity } = &request {
-                let bytes = host.window_text(*window, *capacity)?;
-                vm.respond_bytes(&bytes)?;
-                emit(&Event::PlatformReply {
-                    value: bytes.len() as u32,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::FadeFrame { from, to, duration } = &request {
-                let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
-                let (epoch, _) = *self.frame_fade.get_or_insert((now, *duration));
-                let elapsed = now.wrapping_sub(epoch).min(*duration);
-                let level = if *duration == 0 {
-                    *to
-                } else {
-                    (i64::from(*from)
-                        + (i64::from(*to) - i64::from(*from)) * i64::from(elapsed)
-                            / i64::from(*duration)) as u32
-                };
-                resources.fade_frame(level)?;
-                host.respond(&PlatformRequest::UpdateWindow)?;
-                host.poll()?;
-                self.movies.update(host, resources)?;
-                let completed = elapsed == *duration;
-                vm.respond(u32::from(completed))?;
-                if completed {
-                    self.frame_fade = None;
-                } else {
-                    self.state = SessionState::Waiting {
-                        epoch: now,
-                        duration: (duration - elapsed).min(16),
-                    };
-                }
-                emit(&Event::PlatformReply {
-                    value: u32::from(completed),
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::SurfacePixels { id } = &request {
-                let address = vm.respond_surface_pixels(resources.surface_memory(*id))?;
-                emit(&Event::PlatformReply {
-                    value: address,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::BindImageMemory { id, address } = &request {
-                let memory = vm.share_allocation(*address)?;
-                resources.bind_image_memory(*id, *address, memory)?;
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::LoadSoundMemory { id, address, flags } = &request {
-                resources.load_sound(*id, &vm.allocation_bytes(*address)?, *flags)?;
-                host.install_sound(
-                    *id,
-                    resources
-                        .sound_buffer(*id)
-                        .context("loaded sound missing")?,
-                )?;
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::CreateAudioStream { address, flags } = &request {
-                let handle = resources
-                    .create_audio_stream(&vm.allocation_bytes(*address)?, *flags)
-                    .with_context(|| {
-                        format!(
-                            "{}:{:#x}: create audio stream",
-                            location.scenario, location.offset
-                        )
-                    })?;
-                vm.respond(handle)?;
-                emit(&Event::PlatformReply {
-                    value: handle,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::FadeAudioStream {
-                handle,
-                interval,
-                step,
-                target,
-            } = &request
-            {
-                if *handle != 0 {
-                    resources
-                        .audio_stream(*handle)
-                        .context("unknown audio stream in fade")?;
-                    host.fade_stream(*handle, *interval, *step, *target)?;
-                }
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::SetAudioStreamVolume { handle, percent } = &request {
-                if *handle != 0 {
-                    resources
-                        .audio_stream(*handle)
-                        .with_context(|| {
+                    PlatformRequest::Movie { id, command }
+                    | PlatformRequest::DirectMovie { id, command } => {
+                        let id = *id
+                            + if matches!(request, PlatformRequest::DirectMovie { .. }) {
+                                16
+                            } else {
+                                0
+                            };
+                        match command {
+                            MovieCommand::Dimensions => {
+                                let point = self.movies.dimensions(id)?;
+                                vm.respond_point(point)?;
+                                emit(&Event::PointReply {
+                                    point,
+                                    simulated: false,
+                                })?;
+                            }
+                            _ => {
+                                let value = match command {
+                                    MovieCommand::Open { name, .. } => self.movies.open(
+                                        id,
+                                        command,
+                                        project.read(name)?,
+                                        resources,
+                                        host,
+                                    ),
+                                    _ => self.movies.command(id, command, resources, host),
+                                }
+                                .with_context(|| {
+                                    format!(
+                                        "{}:{:#x}: movie slot {id}: {command:?}",
+                                        location.scenario, location.offset
+                                    )
+                                })?;
+                                vm.respond(value)?;
+                                emit(&Event::PlatformReply {
+                                    value,
+                                    simulated: host.simulated(),
+                                })?;
+                            }
+                        }
+                    }
+                    PlatformRequest::PlayMovies { ids } => {
+                        for id in ids {
+                            self.movies
+                                .command(*id, &MovieCommand::Play, resources, host)?;
+                        }
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::DirectShowAvailable => {
+                        // This probes COM support, not the legacy 05b5 movie backend.
+                        // Keep the script on the portable MPEG path on all hosts.
+                        vm.respond(0)?;
+                        emit(&Event::PlatformReply {
+                            value: 0,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::ReadRepeatedControls => {
+                        let mask = host.respond(&PlatformRequest::ReadMergedControls)?;
+                        let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                        let value = self.control_repeat.query(mask, now);
+                        vm.respond(value)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::ReadRepeatedScanKey { scan } => {
+                        let mask = host.respond(&PlatformRequest::ReadScanKey { scan: *scan })?;
+                        let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                        let value = self
+                            .scan_repeats
+                            .entry(*scan)
+                            .or_insert_with(|| self.input_settings.repeat())
+                            .query(mask, now);
+                        vm.respond(value)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::ImageOrigin { id, frame } => {
+                        let [x, y, _, _] = resources.image_bounds(*id, *frame)?;
+                        vm.respond_point([x, y])?;
+                        emit(&Event::PointReply {
+                            point: [x, y],
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::ImageBounds { id, frame } => {
+                        let bounds = resources.image_bounds(*id, *frame).with_context(|| {
+                            format!("{}:{:#x}: image bounds", location.scenario, location.offset)
+                        })?;
+                        vm.respond_image_bounds(bounds)?;
+                        emit(&Event::ImageBoundsReply { bounds })?;
+                    }
+                    PlatformRequest::ImageStride { image, frame } => {
+                        let value = resources.image_stride(*image, *frame)?;
+                        vm.respond(value)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::ImagePixels {
+                        image,
+                        frame,
+                        position,
+                    } => {
+                        let (memory, offset) = resources.image_pixels(*image, *frame, *position)?;
+                        let value = vm.respond_image_pixels(memory, offset)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::WindowText { window, capacity } => {
+                        let bytes = host.window_text(*window, *capacity)?;
+                        vm.respond_bytes(&bytes)?;
+                        emit(&Event::PlatformReply {
+                            value: bytes.len() as u32,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::FadeFrame { from, to, duration } => {
+                        let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                        let (epoch, _) = *self.frame_fade.get_or_insert((now, *duration));
+                        let elapsed = now.wrapping_sub(epoch).min(*duration);
+                        let level = if *duration == 0 {
+                            *to
+                        } else {
+                            (i64::from(*from)
+                                + (i64::from(*to) - i64::from(*from)) * i64::from(elapsed)
+                                    / i64::from(*duration)) as u32
+                        };
+                        resources.fade_frame(level)?;
+                        host.respond(&PlatformRequest::UpdateWindow)?;
+                        host.poll()?;
+                        self.movies.update(host, resources)?;
+                        let completed = elapsed == *duration;
+                        vm.respond(u32::from(completed))?;
+                        if completed {
+                            self.frame_fade = None;
+                        } else {
+                            self.state = SessionState::Waiting {
+                                epoch: now,
+                                duration: (duration - elapsed).min(16),
+                            };
+                        }
+                        emit(&Event::PlatformReply {
+                            value: u32::from(completed),
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::SurfacePixels { id } => {
+                        let address = vm.respond_surface_pixels(resources.surface_memory(*id))?;
+                        emit(&Event::PlatformReply {
+                            value: address,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::BindImageMemory { id, address } => {
+                        let memory = vm.share_allocation(*address)?;
+                        resources.bind_image_memory(*id, *address, memory)?;
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::LoadSoundMemory { id, address, flags } => {
+                        resources.load_sound(*id, &vm.allocation_bytes(*address)?, *flags)?;
+                        host.install_sound(
+                            *id,
+                            resources
+                                .sound_buffer(*id)
+                                .context("loaded sound missing")?,
+                        )?;
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::CreateAudioStream { address, flags } => {
+                        let handle = resources
+                            .create_audio_stream(&vm.allocation_bytes(*address)?, *flags)
+                            .with_context(|| {
+                                format!(
+                                    "{}:{:#x}: create audio stream",
+                                    location.scenario, location.offset
+                                )
+                            })?;
+                        vm.respond(handle)?;
+                        emit(&Event::PlatformReply {
+                            value: handle,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::FadeAudioStream {
+                        handle,
+                        interval,
+                        step,
+                        target,
+                    } => {
+                        if *handle != 0 {
+                            resources
+                                .audio_stream(*handle)
+                                .context("unknown audio stream in fade")?;
+                            host.fade_stream(*handle, *interval, *step, *target)?;
+                        }
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::SetAudioStreamVolume { handle, percent } => {
+                        if *handle != 0 {
+                            resources
+                                .audio_stream(*handle)
+                                .with_context(|| {
+                                    format!(
+                                        "{}:{:#x}: unknown audio stream handle {handle:#x}",
+                                        location.scenario, location.offset
+                                    )
+                                })?
+                                .volume
+                                .set_percent(*percent)?;
+                        }
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::ReleaseAudio => {
+                        host.respond(&request)?;
+                        resources.release_sounds();
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::Sound { id, command } => {
+                        let value = host.sound_command(*id, command).with_context(|| {
                             format!(
-                                "{}:{:#x}: unknown audio stream handle {handle:#x}",
+                                "{}:{:#x}: sound slot {id}: {command:?}",
                                 location.scenario, location.offset
                             )
-                        })?
-                        .volume
-                        .set_percent(*percent)?;
-                }
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if matches!(request, PlatformRequest::ReleaseAudio) {
-                host.respond(&request)?;
-                resources.release_sounds();
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::Sound { id, command } = &request {
-                let value = host.sound_command(*id, command).with_context(|| {
-                    format!(
-                        "{}:{:#x}: sound slot {id}: {command:?}",
-                        location.scenario, location.offset
-                    )
-                })?;
-                if matches!(command, SoundCommand::Release) {
-                    resources.release_sound(*id);
-                }
-                vm.respond(value)?;
-                emit(&Event::PlatformReply {
-                    value,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::EnumerateFonts { .. } = &request {
-                let value = vm.respond_font_names(&crate::text_render::font_names()?)?;
-                emit(&Event::PlatformReply {
-                    value,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::PauseAudioStream { handle, paused } = &request {
-                if *handle != 0 {
-                    resources
-                        .audio_stream(*handle)
-                        .context("unknown audio stream in pause")?;
-                    host.pause_stream(*handle, *paused)?;
-                }
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::WaitControl { mask } = &request {
-                host.poll()?;
-                let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
-                let controls = host.respond(&PlatformRequest::ReadMergedControls)?;
-                let repeated = self.control_repeat.query(controls, now);
-                let ready = self.control_wait_released && repeated & mask != 0;
-                self.control_wait_released =
-                    !ready && (self.control_wait_released || repeated == 0);
-                vm.respond(u32::from(ready))?;
-                if !ready {
-                    self.state = SessionState::Waiting {
-                        epoch: now,
-                        duration: 10,
-                    };
-                }
-                emit(&Event::PlatformReply {
-                    value: u32::from(ready),
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::StopAudioStream { handle }
-            | PlatformRequest::ReleaseAudioStream { handle } = &request
-            {
-                if *handle != 0 {
-                    resources.audio_stream(*handle).with_context(|| {
-                        format!(
-                            "{}:{:#x}: unknown audio stream handle {handle:#x}",
-                            location.scenario, location.offset
-                        )
-                    })?;
-                    host.stop_stream(*handle).with_context(|| {
-                        format!(
-                            "{}:{:#x}: stop audio stream",
-                            location.scenario, location.offset
-                        )
-                    })?;
-                }
-                if matches!(request, PlatformRequest::ReleaseAudioStream { .. }) {
-                    resources.release_audio_stream(*handle)?;
-                }
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::PlayAudioStream { handle, flags } = &request {
-                let stream = resources
-                    .audio_stream(*handle)
-                    .context("unknown audio stream handle")?;
-                host.play_stream(*handle, stream.clone(), *flags)
-                    .with_context(|| {
-                        format!(
-                            "{}:{:#x}: play audio stream",
-                            location.scenario, location.offset
-                        )
-                    })?;
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::LocalCalendar { time } = &request {
-                vm.respond_calendar(host.calendar(*time)?)?;
-                return Ok(true);
-            }
-            if let PlatformRequest::OpenFile { name, access } = &request {
-                vm.respond_file_open(resources.open_file(project, name, *access)?)?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ReadFile { handle, length, .. } = &request {
-                vm.respond_file_read(&resources.read_file(*handle, *length)?)?;
-                return Ok(true);
-            }
-            if let PlatformRequest::WriteFileHandle { handle, .. } = &request {
-                let count = resources.write_file_handle(
-                    project,
-                    *handle,
-                    vm.file_write_bytes()?,
-                    host.simulated(),
-                )?;
-                vm.respond(count)?;
-                return Ok(true);
-            }
-            if let PlatformRequest::CloseFile { handle } = &request {
-                resources.close_file(*handle)?;
-                vm.respond(1)?;
-                return Ok(true);
-            }
-            if let PlatformRequest::SeekFile {
-                handle,
-                distance,
-                origin,
-            } = &request
-            {
-                vm.respond(resources.seek_file(*handle, *distance, *origin)?)?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ReadFlags { name, .. } = &request {
-                vm.respond_flags(&resources.read_file_contents(project, name)?)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::WriteFlags { name, .. } = &request {
-                resources.write_file(project, name, vm.flag_write_bytes()?, host.simulated())?;
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::WriteFile { name, .. } = &request {
-                resources
-                    .write_file(project, name, vm.file_write_bytes()?, host.simulated())
-                    .with_context(|| {
-                        format!("{}:{:#x}: write {name}", location.scenario, location.offset)
-                    })?;
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::AssetSizes { name } = &request {
-                let sizes = resources.asset_sizes(project, name).with_context(|| {
-                    format!(
-                        "{}:{:#x}: asset sizes {name}",
-                        location.scenario, location.offset
-                    )
-                })?;
-                vm.respond_asset_sizes(sizes)?;
-                emit(&Event::AssetSizesReply { sizes })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::ReadAssetInto { name, .. } = &request {
-                let bytes = resources.read_asset(project, name).with_context(|| {
-                    format!(
-                        "{}:{:#x}: read asset {name}",
-                        location.scenario, location.offset
-                    )
-                })?;
-                if name.to_ascii_lowercase().ends_with(".txt") {
-                    vm.detect_text_encoding(&bytes);
-                }
-                vm.respond_asset_into(&bytes).with_context(|| {
-                    format!(
-                        "{}:{:#x}: asset destination",
-                        location.scenario, location.offset
-                    )
-                })?;
-                emit(&Event::PlatformReply {
-                    value: bytes.len() as u32,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::LoadAsset { name } | PlatformRequest::BeginAssetLoad { name } =
-                &request
-            {
-                let bytes = resources.read_asset(project, name).with_context(|| {
-                    format!(
-                        "{}:{:#x}: load asset {name}",
-                        location.scenario, location.offset
-                    )
-                })?;
-                if name.to_ascii_lowercase().ends_with(".txt") {
-                    vm.detect_text_encoding(&bytes);
-                }
-                let address = vm.respond_asset(bytes)?;
-                emit(&Event::PlatformReply {
-                    value: address,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::LoadScenario { name, .. } = &request {
-                let bytes = resources.read_asset(project, name).with_context(|| {
-                    format!(
-                        "{}:{:#x}: load scenario {name}",
-                        location.scenario, location.offset
-                    )
-                })?;
-                vm.respond_scenario(bytes)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::SetWindowTimer { id, milliseconds } = &request {
-                let id = if *id == 0 {
-                    (1..=256)
-                        .find(|id| !self.window_timers.contains_key(id))
-                        .context("window timer slots exhausted")?
-                } else {
-                    *id
-                };
-                ensure!(
-                    self.window_timers.contains_key(&id) || self.window_timers.len() < 256,
-                    "window timer slots exhausted"
-                );
-                let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
-                self.window_timers
-                    .insert(id, (now, (*milliseconds).clamp(10, 0x7fffffff)));
-                vm.respond(id)?;
-                emit(&Event::PlatformReply {
-                    value: id,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::KillWindowTimer { id } = &request {
-                ensure!(
-                    self.window_timers.remove(id).is_some(),
-                    "window timer {id} does not exist"
-                );
-                vm.respond(1)?;
-                emit(&Event::PlatformReply {
-                    value: 1,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::FindMedia { name } = &request {
-                let bytes = resources.find_media(project, name)?;
-                vm.respond_bytes(&bytes)?;
-                emit(&Event::PlatformBytesReply {
-                    bytes,
-                    simulated: false,
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::SetMediaRoot { root } = &request {
-                resources.select_media(root)?;
-                vm.respond(1)?;
-                return Ok(true);
-            }
-            if matches!(
-                &request,
-                PlatformRequest::ProjectDirectory | PlatformRequest::ReadRegistryString { .. }
-            ) {
-                // Registry paths must be nonempty: scripts use an empty value
-                // to detect a missing installation. Keep paths project-relative.
-                let bytes: &[u8] = match &request {
-                    PlatformRequest::ReadRegistryString { name, .. }
-                        if name.eq_ignore_ascii_case("DataPath")
-                            && project.directory_exists("savedata")? =>
-                    {
-                        b"savedata\\"
+                        })?;
+                        if matches!(command, SoundCommand::Release) {
+                            resources.release_sound(*id);
+                        }
+                        vm.respond(value)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: host.simulated(),
+                        })?;
                     }
-                    PlatformRequest::ReadRegistryString { .. } => b".\\",
-                    _ => &[],
-                };
-                emit(&Event::PlatformBytesReply {
-                    bytes: bytes.to_vec(),
-                    simulated: host.simulated(),
-                })?;
-                vm.respond_bytes(bytes)?;
-                return Ok(true);
-            }
-            if matches!(&request, PlatformRequest::ReadRegistryValue { .. }) {
-                vm.respond(0)?;
-                emit(&Event::PlatformReply {
-                    value: 0,
-                    simulated: host.simulated(),
-                })?;
-                return Ok(true);
-            }
-            if let PlatformRequest::MessageBox { text, title, flags } = &request {
-                if let Some(value) = host.message_box(text, title, *flags)? {
-                    vm.respond(value)?;
-                    emit(&Event::PlatformReply {
-                        value,
-                        simulated: host.simulated(),
-                    })?;
-                } else {
-                    let epoch = host.respond(&PlatformRequest::ClockMilliseconds)?;
-                    self.state = SessionState::Waiting {
-                        epoch,
-                        duration: 20,
-                    };
+                    PlatformRequest::EnumerateFonts { .. } => {
+                        let value = vm.respond_font_names(&crate::text_render::font_names()?)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::PauseAudioStream { handle, paused } => {
+                        if *handle != 0 {
+                            resources
+                                .audio_stream(*handle)
+                                .context("unknown audio stream in pause")?;
+                            host.pause_stream(*handle, *paused)?;
+                        }
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::WaitControl { mask } => {
+                        host.poll()?;
+                        let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                        let controls = host.respond(&PlatformRequest::ReadMergedControls)?;
+                        let repeated = self.control_repeat.query(controls, now);
+                        let ready = self.control_wait_released && repeated & mask != 0;
+                        self.control_wait_released =
+                            !ready && (self.control_wait_released || repeated == 0);
+                        vm.respond(u32::from(ready))?;
+                        if !ready {
+                            self.state = SessionState::Waiting {
+                                epoch: now,
+                                duration: 10,
+                            };
+                        }
+                        emit(&Event::PlatformReply {
+                            value: u32::from(ready),
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::StopAudioStream { handle }
+                    | PlatformRequest::ReleaseAudioStream { handle } => {
+                        if *handle != 0 {
+                            resources.audio_stream(*handle).with_context(|| {
+                                format!(
+                                    "{}:{:#x}: unknown audio stream handle {handle:#x}",
+                                    location.scenario, location.offset
+                                )
+                            })?;
+                            host.stop_stream(*handle).with_context(|| {
+                                format!(
+                                    "{}:{:#x}: stop audio stream",
+                                    location.scenario, location.offset
+                                )
+                            })?;
+                        }
+                        if matches!(request, PlatformRequest::ReleaseAudioStream { .. }) {
+                            resources.release_audio_stream(*handle)?;
+                        }
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::PlayAudioStream { handle, flags } => {
+                        let stream = resources
+                            .audio_stream(*handle)
+                            .context("unknown audio stream handle")?;
+                        host.play_stream(*handle, stream.clone(), *flags)
+                            .with_context(|| {
+                                format!(
+                                    "{}:{:#x}: play audio stream",
+                                    location.scenario, location.offset
+                                )
+                            })?;
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::LocalCalendar { time } => {
+                        vm.respond_calendar(host.calendar(*time)?)?;
+                    }
+                    PlatformRequest::OpenFile { name, access } => {
+                        vm.respond_file_open(resources.open_file(project, name, *access)?)?;
+                    }
+                    PlatformRequest::ReadFile { handle, length, .. } => {
+                        vm.respond_file_read(&resources.read_file(*handle, *length)?)?;
+                    }
+                    PlatformRequest::WriteFileHandle { handle, .. } => {
+                        let count = resources.write_file_handle(
+                            project,
+                            *handle,
+                            vm.file_write_bytes()?,
+                            host.simulated(),
+                        )?;
+                        vm.respond(count)?;
+                    }
+                    PlatformRequest::CloseFile { handle } => {
+                        resources.close_file(*handle)?;
+                        vm.respond(1)?;
+                    }
+                    PlatformRequest::SeekFile {
+                        handle,
+                        distance,
+                        origin,
+                    } => {
+                        vm.respond(resources.seek_file(*handle, *distance, *origin)?)?;
+                    }
+                    PlatformRequest::ReadFlags { name, .. } => {
+                        vm.respond_flags(&resources.read_file_contents(project, name)?)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::WriteFlags { name, .. } => {
+                        resources.write_file(
+                            project,
+                            name,
+                            vm.flag_write_bytes()?,
+                            host.simulated(),
+                        )?;
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::WriteFile { name, .. } => {
+                        resources
+                            .write_file(project, name, vm.file_write_bytes()?, host.simulated())
+                            .with_context(|| {
+                                format!(
+                                    "{}:{:#x}: write {name}",
+                                    location.scenario, location.offset
+                                )
+                            })?;
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::AssetSizes { name } => {
+                        let sizes = resources.asset_sizes(project, name).with_context(|| {
+                            format!(
+                                "{}:{:#x}: asset sizes {name}",
+                                location.scenario, location.offset
+                            )
+                        })?;
+                        vm.respond_asset_sizes(sizes)?;
+                        emit(&Event::AssetSizesReply { sizes })?;
+                    }
+                    PlatformRequest::ReadAssetInto { name, .. } => {
+                        let bytes = resources.read_asset(project, name).with_context(|| {
+                            format!(
+                                "{}:{:#x}: read asset {name}",
+                                location.scenario, location.offset
+                            )
+                        })?;
+                        if name.to_ascii_lowercase().ends_with(".txt") {
+                            vm.detect_text_encoding(&bytes);
+                        }
+                        vm.respond_asset_into(&bytes).with_context(|| {
+                            format!(
+                                "{}:{:#x}: asset destination",
+                                location.scenario, location.offset
+                            )
+                        })?;
+                        emit(&Event::PlatformReply {
+                            value: bytes.len() as u32,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::LoadAsset { name }
+                    | PlatformRequest::BeginAssetLoad { name } => {
+                        let bytes = resources.read_asset(project, name).with_context(|| {
+                            format!(
+                                "{}:{:#x}: load asset {name}",
+                                location.scenario, location.offset
+                            )
+                        })?;
+                        if name.to_ascii_lowercase().ends_with(".txt") {
+                            vm.detect_text_encoding(&bytes);
+                        }
+                        let address = vm.respond_asset(bytes)?;
+                        emit(&Event::PlatformReply {
+                            value: address,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::LoadScenario { name, .. } => {
+                        let bytes = resources.read_asset(project, name).with_context(|| {
+                            format!(
+                                "{}:{:#x}: load scenario {name}",
+                                location.scenario, location.offset
+                            )
+                        })?;
+                        vm.respond_scenario(bytes)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::SetWindowTimer { id, milliseconds } => {
+                        let id = if *id == 0 {
+                            (1..=256)
+                                .find(|id| !self.window_timers.contains_key(id))
+                                .context("window timer slots exhausted")?
+                        } else {
+                            *id
+                        };
+                        ensure!(
+                            self.window_timers.contains_key(&id) || self.window_timers.len() < 256,
+                            "window timer slots exhausted"
+                        );
+                        let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                        self.window_timers
+                            .insert(id, (now, (*milliseconds).clamp(10, 0x7fffffff)));
+                        vm.respond(id)?;
+                        emit(&Event::PlatformReply {
+                            value: id,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::KillWindowTimer { id } => {
+                        ensure!(
+                            self.window_timers.remove(id).is_some(),
+                            "window timer {id} does not exist"
+                        );
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::FindMedia { name } => {
+                        let bytes = resources.find_media(project, name)?;
+                        vm.respond_bytes(&bytes)?;
+                        emit(&Event::PlatformBytesReply {
+                            bytes,
+                            simulated: false,
+                        })?;
+                    }
+                    PlatformRequest::SetMediaRoot { root } => {
+                        resources.select_media(root)?;
+                        vm.respond(1)?;
+                    }
+                    PlatformRequest::ProjectDirectory
+                    | PlatformRequest::ReadRegistryString { .. } => {
+                        // Registry paths must be nonempty: scripts use an empty value
+                        // to detect a missing installation. Keep paths project-relative.
+                        let bytes: &[u8] = match &request {
+                            PlatformRequest::ReadRegistryString { name, .. }
+                                if name.eq_ignore_ascii_case("DataPath")
+                                    && project.directory_exists("savedata")? =>
+                            {
+                                b"savedata\\"
+                            }
+                            PlatformRequest::ReadRegistryString { .. } => b".\\",
+                            _ => &[],
+                        };
+                        emit(&Event::PlatformBytesReply {
+                            bytes: bytes.to_vec(),
+                            simulated: host.simulated(),
+                        })?;
+                        vm.respond_bytes(bytes)?;
+                    }
+                    PlatformRequest::ReadRegistryValue { .. } => {
+                        vm.respond(0)?;
+                        emit(&Event::PlatformReply {
+                            value: 0,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::MessageBox { text, title, flags } => {
+                        match host.message_box(text, title, *flags)? {
+                            Some(value) => {
+                                vm.respond(value)?;
+                                emit(&Event::PlatformReply {
+                                    value,
+                                    simulated: host.simulated(),
+                                })?;
+                            }
+                            None => {
+                                let epoch = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                                self.state = SessionState::Waiting {
+                                    epoch,
+                                    duration: 20,
+                                };
+                            }
+                        }
+                    }
+                    _ => {
+                        let resource_reply =
+                            resources.respond(project, &request).with_context(|| {
+                                format!(
+                                    "{}:{:#x}: resource request {request:?}",
+                                    location.scenario, location.offset
+                                )
+                            })?;
+                        // Bulk drawing modifies the working DIB until a queued paint runs.
+                        // Text also submits its own glyph rectangles at TextTick, matching
+                        // the native text renderer without exposing the rest of the DIB.
+                        match &request {
+                            PlatformRequest::ClearSurface { id: 0 }
+                            | PlatformRequest::RippleSurface(shiinario_scenario::SurfaceRipple {
+                                destination: 0,
+                                ..
+                            }) => {
+                                resources.invalidate_display([
+                                    0,
+                                    0,
+                                    project.config.width as i32,
+                                    project.config.height as i32,
+                                ]);
+                            }
+                            PlatformRequest::ArithmeticSurface(
+                                shiinario_scenario::SurfaceArithmetic { copy, .. },
+                            )
+                            | PlatformRequest::WaveSurface(shiinario_scenario::SurfaceWave {
+                                copy,
+                                ..
+                            }) if copy.destination.id == 0 => {
+                                resources.invalidate_display([
+                                    copy.destination.x,
+                                    copy.destination.y,
+                                    copy.destination.x.saturating_add(copy.size[0]),
+                                    copy.destination.y.saturating_add(copy.size[1]),
+                                ]);
+                            }
+                            PlatformRequest::BitBlt { copy, .. }
+                            | PlatformRequest::CopySurfaceAndInvalidate(copy)
+                                if copy.destination.id == 0 =>
+                            {
+                                let rect = [
+                                    copy.destination.x,
+                                    copy.destination.y,
+                                    copy.destination
+                                        .x
+                                        .checked_add(copy.size[0])
+                                        .context("screen copy rectangle overflow")?,
+                                    copy.destination
+                                        .y
+                                        .checked_add(copy.size[1])
+                                        .context("screen copy rectangle overflow")?,
+                                ];
+                                resources.invalidate_display(rect);
+                            }
+                            PlatformRequest::StretchSurface(stretch)
+                                if stretch.destination.id == 0 =>
+                            {
+                                let rect = [
+                                    stretch.destination.x,
+                                    stretch.destination.y,
+                                    stretch
+                                        .destination
+                                        .x
+                                        .checked_add(stretch.destination_size[0])
+                                        .context("screen stretch rectangle overflow")?,
+                                    stretch
+                                        .destination
+                                        .y
+                                        .checked_add(stretch.destination_size[1])
+                                        .context("screen stretch rectangle overflow")?,
+                                ];
+                                resources.invalidate_display(rect);
+                            }
+                            PlatformRequest::LoadSound { id, .. } => {
+                                host.install_sound(
+                                    *id,
+                                    resources
+                                        .sound_buffer(*id)
+                                        .context("loaded sound missing")?,
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "{}:{:#x}: install sound {id}",
+                                        location.scenario, location.offset
+                                    )
+                                })?;
+                            }
+                            PlatformRequest::DrawImages { id, .. } => {
+                                let memory = resources
+                                    .surface_memory(*id)
+                                    .context("draw surface missing")?;
+                                let bgr_sha256 = base16ct::lower::encode_string(&Sha256::digest(
+                                    memory.read(0, memory.len())?,
+                                ));
+                                emit(&Event::SurfaceDigest {
+                                    id: *id,
+                                    bgr_sha256,
+                                })?;
+                            }
+                            _ => {}
+                        }
+                        let value = match (resource_reply, &request) {
+                            (Some(value), _) => value,
+                            (None, PlatformRequest::InvalidateRect { rect }) => {
+                                resources.invalidate_display(*rect);
+                                1
+                            }
+                            (None, PlatformRequest::ValidateRect { rect }) => {
+                                resources.validate_display(*rect);
+                                1
+                            }
+                            (None, PlatformRequest::FileExists { path }) => {
+                                u32::from(resources.file_exists(project, path)?)
+                            }
+                            (None, PlatformRequest::CreateDirectory { path }) => u32::from(
+                                resources.create_directory(project, path, host.simulated())?,
+                            ),
+                            (None, PlatformRequest::DeleteFile { path }) => {
+                                u32::from(resources.delete_file(project, path, host.simulated())?)
+                            }
+                            (None, _) => host.respond(&request)?,
+                        };
+                        // A task can remain in a timer retry without reaching another
+                        // scheduler poll. Movie playback must keep advancing during it.
+                        if matches!(
+                            request,
+                            PlatformRequest::WaitTaskTimer { .. } | PlatformRequest::PumpMessages
+                        ) {
+                            self.movies.update(host, resources)?;
+                        }
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: resource_reply.is_none() && host.simulated(),
+                        })?;
+                        vm.respond(value)?;
+                        if let PlatformRequest::WaitTaskTimer { epoch, duration } = request
+                            && value == 0
+                        {
+                            self.state = SessionState::Waiting { epoch, duration };
+                        }
+                    }
                 }
-                return Ok(true);
+                Ok(true)
             }
-            let resource_reply = resources.respond(project, &request).with_context(|| {
-                format!(
-                    "{}:{:#x}: resource request {request:?}",
-                    location.scenario, location.offset
-                )
-            })?;
-            if matches!(&request, PlatformRequest::ClearSurface { id: 0 }) {
-                let rect = [
-                    0,
-                    0,
-                    project.config.width as i32,
-                    project.config.height as i32,
-                ];
-                resources.invalidate_display(rect);
-            }
-            let effect_damage = match &request {
-                PlatformRequest::ArithmeticSurface(effect) => Some(&effect.copy),
-                PlatformRequest::WaveSurface(effect) => Some(&effect.copy),
-                _ => None,
-            };
-            if let Some(copy) = effect_damage
-                && copy.destination.id == 0
-            {
-                resources.invalidate_display([
-                    copy.destination.x,
-                    copy.destination.y,
-                    copy.destination.x.saturating_add(copy.size[0]),
-                    copy.destination.y.saturating_add(copy.size[1]),
-                ]);
-            }
-            if matches!(
-                &request,
-                PlatformRequest::RippleSurface(shiinario_scenario::SurfaceRipple {
-                    destination: 0,
-                    ..
-                })
-            ) {
-                resources.invalidate_display([
-                    0,
-                    0,
-                    project.config.width as i32,
-                    project.config.height as i32,
-                ]);
-            }
-            if let PlatformRequest::BitBlt { copy, .. }
-            | PlatformRequest::CopySurfaceAndInvalidate(copy) = &request
-                && copy.destination.id == 0
-            {
-                let rect = [
-                    copy.destination.x,
-                    copy.destination.y,
-                    copy.destination
-                        .x
-                        .checked_add(copy.size[0])
-                        .context("screen copy rectangle overflow")?,
-                    copy.destination
-                        .y
-                        .checked_add(copy.size[1])
-                        .context("screen copy rectangle overflow")?,
-                ];
-                resources.invalidate_display(rect);
-            }
-            if let PlatformRequest::StretchSurface(stretch) = &request
-                && stretch.destination.id == 0
-            {
-                let rect = [
-                    stretch.destination.x,
-                    stretch.destination.y,
-                    stretch
-                        .destination
-                        .x
-                        .checked_add(stretch.destination_size[0])
-                        .context("screen stretch rectangle overflow")?,
-                    stretch
-                        .destination
-                        .y
-                        .checked_add(stretch.destination_size[1])
-                        .context("screen stretch rectangle overflow")?,
-                ];
-                resources.invalidate_display(rect);
-            }
-            // Bulk drawing modifies the working DIB until a queued paint runs.
-            // Text also submits its own glyph rectangles at TextTick, matching
-            // the native text renderer without exposing the rest of the DIB.
-            if let PlatformRequest::LoadSound { id, .. } = &request {
-                host.install_sound(
-                    *id,
-                    resources
-                        .sound_buffer(*id)
-                        .context("loaded sound missing")?,
-                )
-                .with_context(|| {
-                    format!(
-                        "{}:{:#x}: install sound {id}",
-                        location.scenario, location.offset
-                    )
-                })?;
-            }
-            if let PlatformRequest::DrawImages { id, .. } = &request {
-                let memory = resources
-                    .surface_memory(*id)
-                    .context("draw surface missing")?;
-                let bgr_sha256 =
-                    base16ct::lower::encode_string(&Sha256::digest(memory.read(0, memory.len())?));
-                emit(&Event::SurfaceDigest {
-                    id: *id,
-                    bgr_sha256,
-                })?;
-            }
-            let value = if let Some(value) = resource_reply {
-                value
-            } else if let PlatformRequest::InvalidateRect { rect } = &request {
-                resources.invalidate_display(*rect);
-                1
-            } else if let PlatformRequest::ValidateRect { rect } = &request {
-                resources.validate_display(*rect);
-                1
-            } else if let PlatformRequest::FileExists { path } = &request {
-                u32::from(resources.file_exists(project, path)?)
-            } else if let PlatformRequest::CreateDirectory { path } = &request {
-                u32::from(resources.create_directory(project, path, host.simulated())?)
-            } else if let PlatformRequest::DeleteFile { path } = &request {
-                u32::from(resources.delete_file(project, path, host.simulated())?)
-            } else {
-                host.respond(&request)?
-            };
-            // A task can remain in a timer retry without reaching another
-            // scheduler poll. Movie playback must keep advancing during it.
-            if matches!(
-                request,
-                PlatformRequest::WaitTaskTimer { .. } | PlatformRequest::PumpMessages
-            ) {
-                self.movies.update(host, resources)?;
-            }
-            emit(&Event::PlatformReply {
-                value,
-                simulated: resource_reply.is_none() && host.simulated(),
-            })?;
-            vm.respond(value)?;
-            if let PlatformRequest::WaitTaskTimer { epoch, duration } = request
-                && value == 0
-            {
-                self.state = SessionState::Waiting { epoch, duration };
-            }
+            _ => Ok(true),
         }
-        Ok(true)
     }
 }
