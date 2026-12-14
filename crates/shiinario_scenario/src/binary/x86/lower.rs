@@ -86,8 +86,9 @@ fn decode_operand(i: &Instruction, op: u32) -> Result<Operand, String> {
             }
         }
         OpKind::Memory => {
-            let width = Width::from_bytes(i.memory_size().size())
-                .ok_or_else(|| format!("unsupported native x86 operand kind {:?}", i.op_kind(op)))?;
+            let width = Width::from_bytes(i.memory_size().size()).ok_or_else(|| {
+                format!("unsupported native x86 operand kind {:?}", i.op_kind(op))
+            })?;
             let addr = decode_mem_addr(i)
                 .ok_or_else(|| "unsupported native x86 memory address".to_string())?;
             Ok(Operand::Mem(addr, width))
@@ -472,9 +473,7 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         flags: true,
                     }
                 }
-                (AluOp::Add, Operand::Reg(d), Operand::Imm(v, _))
-                    if d.width == IntWidth::Dword =>
-                {
+                (AluOp::Add, Operand::Reg(d), Operand::Imm(v, _)) if d.width == IntWidth::Dword => {
                     MicroOp::BinR32Imm {
                         op: HotBinOp::Add,
                         dst: d.slot,
@@ -512,9 +511,7 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         flags: true,
                     }
                 }
-                (AluOp::Sub, Operand::Reg(d), Operand::Imm(v, _))
-                    if d.width == IntWidth::Dword =>
-                {
+                (AluOp::Sub, Operand::Reg(d), Operand::Imm(v, _)) if d.width == IntWidth::Dword => {
                     MicroOp::BinR32Imm {
                         op: HotBinOp::Sub,
                         dst: d.slot,
@@ -550,9 +547,7 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         rhs: s.slot,
                     }
                 }
-                (AluOp::Cmp, Operand::Reg(d), Operand::Imm(v, _))
-                    if d.width == IntWidth::Dword =>
-                {
+                (AluOp::Cmp, Operand::Reg(d), Operand::Imm(v, _)) if d.width == IntWidth::Dword => {
                     MicroOp::CmpR32Imm {
                         lhs: d.slot,
                         imm: v as u32,
@@ -678,9 +673,11 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         flags: true,
                     }
                 }
-                (LogicOp::And | LogicOp::Or | LogicOp::Xor, Operand::Reg(d), Operand::Imm(v, _))
-                    if d.width == IntWidth::Dword =>
-                {
+                (
+                    LogicOp::And | LogicOp::Or | LogicOp::Xor,
+                    Operand::Reg(d),
+                    Operand::Imm(v, _),
+                ) if d.width == IntWidth::Dword => {
                     let op = match logic_op {
                         LogicOp::And => HotBinOp::And,
                         LogicOp::Or => HotBinOp::Or,
@@ -743,9 +740,11 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
             };
             let may_write_mem = dst.is_mem();
             match (shift_op, dst, count) {
-                (ShiftOp::Shl | ShiftOp::Shr | ShiftOp::Sar, Operand::Reg(d), Operand::Imm(c, _))
-                    if d.width == IntWidth::Dword =>
-                {
+                (
+                    ShiftOp::Shl | ShiftOp::Shr | ShiftOp::Sar,
+                    Operand::Reg(d),
+                    Operand::Imm(c, _),
+                ) if d.width == IntWidth::Dword => {
                     let amount = (c & 31) as u8;
                     if amount == 0 {
                         Ok(LoweredStep {
@@ -755,7 +754,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                             may_write_mem: false,
                         })
                     } else {
-                        let writes_flags = F_CF | F_ZF | F_SF | F_PF | if amount == 1 { F_OF } else { 0 };
+                        let writes_flags =
+                            F_CF | F_ZF | F_SF | F_PF | if amount == 1 { F_OF } else { 0 };
                         let hot_op = match shift_op {
                             ShiftOp::Shl => HotShiftOp::Shl,
                             ShiftOp::Shr => HotShiftOp::Shr,

@@ -97,7 +97,8 @@ fn lanes(a: u64, b: u64, width: usize, operation: impl Fn(u64, u64) -> u64) -> u
     let lane_mask = mask(width);
     for index in 0..8 / width {
         let shift = index * width * 8;
-        output |= (operation((a >> shift) & lane_mask, (b >> shift) & lane_mask) & lane_mask) << shift;
+        output |=
+            (operation((a >> shift) & lane_mask, (b >> shift) & lane_mask) & lane_mask) << shift;
     }
     output
 }

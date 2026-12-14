@@ -574,13 +574,7 @@ impl RegionCompiler {
         }
     }
 
-    fn emit_mem_read(
-        &mut self,
-        addr: MemAddr,
-        width: Width,
-        fault_ip: u32,
-        dest: ReadDest,
-    ) {
+    fn emit_mem_read(&mut self, addr: MemAddr, width: Width, fault_ip: u32, dest: ReadDest) {
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
@@ -722,7 +716,10 @@ impl RegionCompiler {
         match op {
             MicroOp::Nop => {}
             MicroOp::MovR32R32 { dst, src } => {
-                let (d, s) = (HostReg::from_guest(dst).raw(), HostReg::from_guest(src).raw());
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
                 asm!(self.ops; mov Rd(d), Rd(s));
             }
             MicroOp::MovR32Imm { dst, imm } => {
@@ -806,11 +803,17 @@ impl RegionCompiler {
                 );
             }
             MicroOp::MovdMmR32 { dst, src } => {
-                let (d, s) = (HostXmm::from_guest(dst).raw(), HostReg::from_guest(src).raw());
+                let (d, s) = (
+                    HostXmm::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
                 asm!(self.ops; movd Rx(d), Rd(s));
             }
             MicroOp::MovdR32Mm { dst, src } => {
-                let (d, s) = (HostReg::from_guest(dst).raw(), HostXmm::from_guest(src).raw());
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostXmm::from_guest(src).raw(),
+                );
                 asm!(self.ops; movd Rd(d), Rx(s));
             }
             MicroOp::MovdMmMem32 { dst, addr } => {
@@ -832,7 +835,10 @@ impl RegionCompiler {
                 );
             }
             MicroOp::MovqMmMm { dst, src } => {
-                let (d, s) = (HostXmm::from_guest(dst).raw(), HostXmm::from_guest(src).raw());
+                let (d, s) = (
+                    HostXmm::from_guest(dst).raw(),
+                    HostXmm::from_guest(src).raw(),
+                );
                 asm!(self.ops; movq Rx(d), Rx(s));
             }
             MicroOp::MovqMmMem64 { dst, addr } => {
@@ -873,7 +879,10 @@ impl RegionCompiler {
                 src,
                 flags,
             } => {
-                let (d, s) = (HostReg::from_guest(dst).raw(), HostReg::from_guest(src).raw());
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
                 match op {
                     HotBinOp::Add => {
                         if flags {
@@ -988,7 +997,10 @@ impl RegionCompiler {
                 self.emit_mem_rmw32(addr, kind, flags, fault_ip, next_ip, smc_step_refund);
             }
             MicroOp::CmpR32R32 { lhs, rhs } => {
-                let (l, r) = (HostReg::from_guest(lhs).raw(), HostReg::from_guest(rhs).raw());
+                let (l, r) = (
+                    HostReg::from_guest(lhs).raw(),
+                    HostReg::from_guest(rhs).raw(),
+                );
                 asm!(self.ops; cmp Rd(l), Rd(r));
                 self.host_flags = HostFlags::InHostExact;
             }
@@ -1027,7 +1039,10 @@ impl RegionCompiler {
                 self.emit_mem_rmw32(addr, kind, flags, fault_ip, next_ip, smc_step_refund);
             }
             MicroOp::TestR32R32 { lhs, rhs } => {
-                let (l, r) = (HostReg::from_guest(lhs).raw(), HostReg::from_guest(rhs).raw());
+                let (l, r) = (
+                    HostReg::from_guest(lhs).raw(),
+                    HostReg::from_guest(rhs).raw(),
+                );
                 asm!(self.ops; test Rd(l), Rd(r));
                 self.host_flags = HostFlags::InHostLogic;
             }
@@ -1154,7 +1169,8 @@ impl RegionCompiler {
                 self.flush_flags();
                 let packed = (u64::from(view.slot.raw())
                     | (u64::from(view.shift) << 8)
-                    | (u64::from(view.width.bytes() as u8) << 16)) as i64;
+                    | (u64::from(view.width.bytes() as u8) << 16))
+                    as i64;
                 let helper = helper_read_reg_view as *const () as usize as i64;
                 asm!(self.ops;
                     mov rsi, QWORD packed
@@ -1230,7 +1246,8 @@ impl RegionCompiler {
                     smc_step_refund,
                     src,
                 } => {
-                    let width_and_ip = ((u64::from(fault_ip) << 32) | (width.bytes() as u64)) as i64;
+                    let width_and_ip =
+                        ((u64::from(fault_ip) << 32) | (width.bytes() as u64)) as i64;
                     let helper = helper_write as *const () as usize as i64;
                     let smc = STATUS_SMC as i32;
                     asm!(self.ops;

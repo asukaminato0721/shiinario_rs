@@ -34,7 +34,9 @@ pub(super) fn evaluate(op: SimdOp, a: u64, b: u64) -> u64 {
             Pslld => _mm_sll_epi32(a, b),
             Psraw => _mm_sra_epi16(a, b),
             Psrad => _mm_sra_epi32(a, b),
-            Pxor | Por | Pand | Pandn | Psrlq | Psllq => unreachable!("handled in scalar GPR fast path"),
+            Pxor | Por | Pand | Pandn | Psrlq | Psllq => {
+                unreachable!("handled in scalar GPR fast path")
+            }
         };
         _mm_cvtsi128_si64(result) as u64
     }
