@@ -286,7 +286,10 @@ fn read_iso_volumes(file: &mut fs::File) -> Result<Vec<(IsoDirEntry, bool)>> {
             } else {
                 if sector[0] == 1 && pvd_root.is_none() {
                     pvd_root = parse_root_record(&sector);
-                } else if sector[0] == 2 && joliet_root.is_none() && is_joliet_escape(&sector[88..120]) {
+                } else if sector[0] == 2
+                    && joliet_root.is_none()
+                    && is_joliet_escape(&sector[88..120])
+                {
                     joliet_root = parse_root_record(&sector);
                 }
                 sector_idx += 1;
@@ -307,7 +310,9 @@ fn read_iso_volumes(file: &mut fs::File) -> Result<Vec<(IsoDirEntry, bool)>> {
 fn decode_iso_name(raw: &[u8], joliet: bool) -> String {
     let decoded = if joliet {
         let units: Vec<u16> = raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -330,7 +335,10 @@ fn find_in_iso_dir(
     joliet: bool,
 ) -> Result<Option<IsoDirEntry>> {
     let dir_len = dir.size as usize;
-    ensure!(dir_len <= MAX_ISO_DIR_BYTES, "ISO9660 directory exceeds cap");
+    ensure!(
+        dir_len <= MAX_ISO_DIR_BYTES,
+        "ISO9660 directory exceeds cap"
+    );
     let file_len = file.metadata()?.len();
     let dir_offset = u64::from(dir.lba) * ISO_SECTOR;
     if dir_offset >= file_len {
@@ -515,8 +523,8 @@ mod tests {
         }
 
         let mut image = vec![0u8; (root_lba as usize + 1) * ISO_SECTOR as usize];
-        let pvd = &mut image[(ISO_PVD_SECTOR * ISO_SECTOR) as usize
-            ..((ISO_PVD_SECTOR + 1) * ISO_SECTOR) as usize];
+        let pvd = &mut image
+            [(ISO_PVD_SECTOR * ISO_SECTOR) as usize..((ISO_PVD_SECTOR + 1) * ISO_SECTOR) as usize];
         pvd[0] = 1;
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[156] = 34;
@@ -539,7 +547,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("shiinario-iso-{}", std::process::id()));
         fs::create_dir_all(&root)?;
         let iso_path = root.join("DISC.ISO");
-        fs::write(&iso_path, build_minimal_iso(&[("MAHOST.BIN", b"hello-iso-disc")]))?;
+        fs::write(
+            &iso_path,
+            build_minimal_iso(&[("MAHOST.BIN", b"hello-iso-disc")]),
+        )?;
         let mut media = Media::default();
         let result = (|| -> Result<()> {
             assert_eq!(media.find(&root, "mahost.bin")?, b"D:\\");

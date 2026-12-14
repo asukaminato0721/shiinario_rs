@@ -652,7 +652,11 @@ impl RegionCompiler {
             ),
             Psrlw | Psrld | Psllw | Pslld => {
                 self.flush_flags();
-                let limit = if matches!(op, Psrlw | Psllw) { 16u32 } else { 32u32 };
+                let limit = if matches!(op, Psrlw | Psllw) {
+                    16u32
+                } else {
+                    32u32
+                };
                 let zero_lbl = self.ops.new_dynamic_label();
                 let done_lbl = self.ops.new_dynamic_label();
                 asm!(self.ops;
@@ -804,13 +808,7 @@ impl RegionCompiler {
         }
     }
 
-    fn emit_mem_read(
-        &mut self,
-        addr: MemAddr,
-        width: Width,
-        fault_ip: u32,
-        dest: ReadDest,
-    ) {
+    fn emit_mem_read(&mut self, addr: MemAddr, width: Width, fault_ip: u32, dest: ReadDest) {
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();

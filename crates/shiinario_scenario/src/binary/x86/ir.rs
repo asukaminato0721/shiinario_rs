@@ -125,7 +125,12 @@ pub(super) struct MemAddr {
     scale_shift: u8,
 }
 impl MemAddr {
-    pub const fn new(base: Option<RegSlot>, index: Option<RegSlot>, scale: u32, displacement: u32) -> Option<Self> {
+    pub const fn new(
+        base: Option<RegSlot>,
+        index: Option<RegSlot>,
+        scale: u32,
+        displacement: u32,
+    ) -> Option<Self> {
         let scale_shift = match scale {
             1 => 0,
             2 => 1,
@@ -343,40 +348,145 @@ impl HotShiftOp {
 pub(super) enum MicroOp {
     Nop,
     // 32-bit GPR movement
-    MovR32R32 { dst: RegSlot, src: RegSlot },
-    MovR32Imm { dst: RegSlot, imm: u32 },
-    MovR32Mem32 { dst: RegSlot, addr: MemAddr },
-    MovMem32R32 { addr: MemAddr, src: RegSlot },
-    MovMem32Imm { addr: MemAddr, imm: u32 },
-    MovzxR32Mem8 { dst: RegSlot, addr: MemAddr },
-    MovzxR32Mem16 { dst: RegSlot, addr: MemAddr },
-    Lea32 { dst: RegSlot, addr: MemAddr },
+    MovR32R32 {
+        dst: RegSlot,
+        src: RegSlot,
+    },
+    MovR32Imm {
+        dst: RegSlot,
+        imm: u32,
+    },
+    MovR32Mem32 {
+        dst: RegSlot,
+        addr: MemAddr,
+    },
+    MovMem32R32 {
+        addr: MemAddr,
+        src: RegSlot,
+    },
+    MovMem32Imm {
+        addr: MemAddr,
+        imm: u32,
+    },
+    MovzxR32Mem8 {
+        dst: RegSlot,
+        addr: MemAddr,
+    },
+    MovzxR32Mem16 {
+        dst: RegSlot,
+        addr: MemAddr,
+    },
+    Lea32 {
+        dst: RegSlot,
+        addr: MemAddr,
+    },
     PushR32(RegSlot),
     PopR32(RegSlot),
     // MMX movement & SIMD
-    MovdMmR32 { dst: MmxSlot, src: RegSlot },
-    MovdR32Mm { dst: RegSlot, src: MmxSlot },
-    MovdMmMem32 { dst: MmxSlot, addr: MemAddr },
-    MovdMem32Mm { addr: MemAddr, src: MmxSlot },
-    MovqMmMm { dst: MmxSlot, src: MmxSlot },
-    MovqMmMem64 { dst: MmxSlot, addr: MemAddr },
-    MovqMem64Mm { addr: MemAddr, src: MmxSlot },
-    SimdMmMm { op: SimdOp, dst: MmxSlot, src: MmxSlot },
-    SimdMmMem { op: SimdOp, dst: MmxSlot, addr: MemAddr },
-    SimdMmImm { op: SimdOp, dst: MmxSlot, imm: u8 },
+    MovdMmR32 {
+        dst: MmxSlot,
+        src: RegSlot,
+    },
+    MovdR32Mm {
+        dst: RegSlot,
+        src: MmxSlot,
+    },
+    MovdMmMem32 {
+        dst: MmxSlot,
+        addr: MemAddr,
+    },
+    MovdMem32Mm {
+        addr: MemAddr,
+        src: MmxSlot,
+    },
+    MovqMmMm {
+        dst: MmxSlot,
+        src: MmxSlot,
+    },
+    MovqMmMem64 {
+        dst: MmxSlot,
+        addr: MemAddr,
+    },
+    MovqMem64Mm {
+        addr: MemAddr,
+        src: MmxSlot,
+    },
+    SimdMmMm {
+        op: SimdOp,
+        dst: MmxSlot,
+        src: MmxSlot,
+    },
+    SimdMmMem {
+        op: SimdOp,
+        dst: MmxSlot,
+        addr: MemAddr,
+    },
+    SimdMmImm {
+        op: SimdOp,
+        dst: MmxSlot,
+        imm: u8,
+    },
     // 32-bit ALU with dead-flag elimination
-    BinR32R32 { op: HotBinOp, dst: RegSlot, src: RegSlot, flags: bool },
-    BinR32Imm { op: HotBinOp, dst: RegSlot, imm: u32, flags: bool },
-    AddSubR32Mem32 { op: AddSubOp, dst: RegSlot, addr: MemAddr, flags: bool },
-    AddSubMem32R32 { op: AddSubOp, addr: MemAddr, src: RegSlot, flags: bool },
-    CmpR32R32 { lhs: RegSlot, rhs: RegSlot },
-    CmpR32Imm { lhs: RegSlot, imm: u32 },
-    CmpR32Mem32 { lhs: RegSlot, addr: MemAddr },
-    IncDecR32 { dst: RegSlot, dec: bool, flags: bool },
-    IncDecMem32 { addr: MemAddr, dec: bool, flags: bool },
-    TestR32R32 { lhs: RegSlot, rhs: RegSlot },
-    TestR32Imm { lhs: RegSlot, imm: u32 },
-    ShiftR32Imm { op: HotShiftOp, dst: RegSlot, count: u8, flags: bool },
+    BinR32R32 {
+        op: HotBinOp,
+        dst: RegSlot,
+        src: RegSlot,
+        flags: bool,
+    },
+    BinR32Imm {
+        op: HotBinOp,
+        dst: RegSlot,
+        imm: u32,
+        flags: bool,
+    },
+    AddSubR32Mem32 {
+        op: AddSubOp,
+        dst: RegSlot,
+        addr: MemAddr,
+        flags: bool,
+    },
+    AddSubMem32R32 {
+        op: AddSubOp,
+        addr: MemAddr,
+        src: RegSlot,
+        flags: bool,
+    },
+    CmpR32R32 {
+        lhs: RegSlot,
+        rhs: RegSlot,
+    },
+    CmpR32Imm {
+        lhs: RegSlot,
+        imm: u32,
+    },
+    CmpR32Mem32 {
+        lhs: RegSlot,
+        addr: MemAddr,
+    },
+    IncDecR32 {
+        dst: RegSlot,
+        dec: bool,
+        flags: bool,
+    },
+    IncDecMem32 {
+        addr: MemAddr,
+        dec: bool,
+        flags: bool,
+    },
+    TestR32R32 {
+        lhs: RegSlot,
+        rhs: RegSlot,
+    },
+    TestR32Imm {
+        lhs: RegSlot,
+        imm: u32,
+    },
+    ShiftR32Imm {
+        op: HotShiftOp,
+        dst: RegSlot,
+        count: u8,
+        flags: bool,
+    },
     // Generic / rare instructions stored in block's `cold` table.
     Cold(u16),
 }
@@ -385,12 +495,32 @@ const _: () = assert!(std::mem::size_of::<MicroOp>() <= 16);
 
 #[derive(Clone, Debug)]
 pub(super) enum ColdOp {
-    Mov { dst: Operand, src: Operand, mask32: bool },
-    Movsx { dst: Operand, src: Operand, src_width: IntWidth },
-    Lea { dst: Operand, addr: MemAddr },
-    Xchg { a: Operand, b: Operand },
-    Push { src: Operand, width: IntWidth },
-    Pop { dst: Operand, width: IntWidth },
+    Mov {
+        dst: Operand,
+        src: Operand,
+        mask32: bool,
+    },
+    Movsx {
+        dst: Operand,
+        src: Operand,
+        src_width: IntWidth,
+    },
+    Lea {
+        dst: Operand,
+        addr: MemAddr,
+    },
+    Xchg {
+        a: Operand,
+        b: Operand,
+    },
+    Push {
+        src: Operand,
+        width: IntWidth,
+    },
+    Pop {
+        dst: Operand,
+        width: IntWidth,
+    },
     Pushfd,
     Popfd,
     Pushad,
@@ -400,21 +530,65 @@ pub(super) enum ColdOp {
     Cmc,
     Cld,
     Std,
-    Alu { op: AluOp, dst: Operand, src: Operand, width: IntWidth, flags: bool },
-    IncDec { dst: Operand, width: IntWidth, dec: bool, flags: bool },
-    Neg { dst: Operand, width: IntWidth, flags: bool },
-    Not { dst: Operand },
-    Logic { op: LogicOp, dst: Operand, src: Operand, width: IntWidth, flags: bool },
-    Shift { op: ShiftOp, dst: Operand, count: Operand, width: IntWidth },
-    Bswap { dst: Operand },
+    Alu {
+        op: AluOp,
+        dst: Operand,
+        src: Operand,
+        width: IntWidth,
+        flags: bool,
+    },
+    IncDec {
+        dst: Operand,
+        width: IntWidth,
+        dec: bool,
+        flags: bool,
+    },
+    Neg {
+        dst: Operand,
+        width: IntWidth,
+        flags: bool,
+    },
+    Not {
+        dst: Operand,
+    },
+    Logic {
+        op: LogicOp,
+        dst: Operand,
+        src: Operand,
+        width: IntWidth,
+        flags: bool,
+    },
+    Shift {
+        op: ShiftOp,
+        dst: Operand,
+        count: Operand,
+        width: IntWidth,
+    },
+    Bswap {
+        dst: Operand,
+    },
     Cdq,
     Cwde,
     Cwd,
     Cbw,
-    Mul { signed: bool, dst: Option<Operand>, lhs: Option<Operand>, rhs: Operand, width: IntWidth },
-    Div { signed: bool, divisor: Operand, width: IntWidth },
+    Mul {
+        signed: bool,
+        dst: Option<Operand>,
+        lhs: Option<Operand>,
+        rhs: Operand,
+        width: IntWidth,
+    },
+    Div {
+        signed: bool,
+        divisor: Operand,
+        width: IntWidth,
+    },
     Leave,
-    String { op: StringOp, width: IntWidth, repeated: bool },
+    String {
+        op: StringOp,
+        width: IntWidth,
+        repeated: bool,
+    },
     Trap(Box<str>),
 }
 

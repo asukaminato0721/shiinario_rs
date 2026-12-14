@@ -60,7 +60,9 @@ pub(super) fn evaluate(op: SimdOp, a: u64, b: u64) -> u64 {
         }
         Psraw => i16x8_shr(va, b.min(15) as u32),
         Psrad => i32x4_shr(va, b.min(31) as u32),
-        Pxor | Por | Pand | Pandn | Psrlq | Psllq => unreachable!("handled in scalar GPR fast path"),
+        Pxor | Por | Pand | Pandn | Psrlq | Psllq => {
+            unreachable!("handled in scalar GPR fast path")
+        }
     };
     u64x2_extract_lane::<0>(out)
 }

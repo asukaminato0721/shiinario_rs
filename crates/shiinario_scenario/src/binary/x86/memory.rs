@@ -280,10 +280,9 @@ impl<'a> Memory<'a> {
                 base,
                 SegmentStorage::Borrowed(&self.vm.scenarios[&base].data),
             ),
-            MemoryRange::Heap(base, _) => (
-                base,
-                SegmentStorage::Borrowed(&self.vm.allocations[&base]),
-            ),
+            MemoryRange::Heap(base, _) => {
+                (base, SegmentStorage::Borrowed(&self.vm.allocations[&base]))
+            }
             MemoryRange::Shared(base, _) => (
                 base,
                 SegmentStorage::Shared(self.vm.shared_regions[&base].borrow()),
@@ -291,12 +290,18 @@ impl<'a> Memory<'a> {
             MemoryRange::Bank(bank, range) => {
                 let base = address - range.start as u32;
                 let size = CELLS * if bank == 6 { 1 } else { 4 };
-                (base, SegmentStorage::Owned(self.vm.memory_read(base, size)?))
+                (
+                    base,
+                    SegmentStorage::Owned(self.vm.memory_read(base, size)?),
+                )
             }
             MemoryRange::TaskBank(_, _, range) => {
                 let base = address - range.start as u32;
                 let size = CELLS * 4;
-                (base, SegmentStorage::Owned(self.vm.memory_read(base, size)?))
+                (
+                    base,
+                    SegmentStorage::Owned(self.vm.memory_read(base, size)?),
+                )
             }
         };
         let size = storage.len();
@@ -336,7 +341,11 @@ impl<'a> Memory<'a> {
                 // SAFETY: `TlbEntry` invariant guarantees `host_ptr` points to a live
                 // buffer of `seg_len` bytes and `offset + N <= seg_len`.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(entry.host_ptr.add(offset), bytes.as_mut_ptr(), N);
+                    std::ptr::copy_nonoverlapping(
+                        entry.host_ptr.add(offset),
+                        bytes.as_mut_ptr(),
+                        N,
+                    );
                 }
                 return Ok(bytes);
             }
@@ -439,22 +448,12 @@ impl<'a> Memory<'a> {
 
     #[inline(always)]
     pub fn write_u16(&mut self, address: u32, value: u16) -> Result<()> {
-        self.write_fixed(
-            address,
-            Width::Word,
-            value.to_le_bytes(),
-            u64::from(value),
-        )
+        self.write_fixed(address, Width::Word, value.to_le_bytes(), u64::from(value))
     }
 
     #[inline(always)]
     pub fn write_u32(&mut self, address: u32, value: u32) -> Result<()> {
-        self.write_fixed(
-            address,
-            Width::Dword,
-            value.to_le_bytes(),
-            u64::from(value),
-        )
+        self.write_fixed(address, Width::Dword, value.to_le_bytes(), u64::from(value))
     }
 
     #[inline(always)]
@@ -583,7 +582,13 @@ impl<'a> Memory<'a> {
 
     /// Bulk forward fill for REP STOS when destination lies in a single
     /// non-flag, non-executable segment. Returns `Ok(true)` if handled.
-    pub fn try_bulk_fill(&mut self, dst: u32, value: u32, width: Width, count: usize) -> Result<bool> {
+    pub fn try_bulk_fill(
+        &mut self,
+        dst: u32,
+        value: u32,
+        width: Width,
+        count: usize,
+    ) -> Result<bool> {
         let Some(byte_len) = count.checked_mul(width.bytes()) else {
             return Ok(false);
         };

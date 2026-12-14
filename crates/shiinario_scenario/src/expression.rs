@@ -501,7 +501,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, 0x0056_3412);
-        assert_eq!(evaluate(b"RGB(256, 257, 258)", |_| Ok(0)).unwrap(), 0x0002_0100);
+        assert_eq!(
+            evaluate(b"RGB(256, 257, 258)", |_| Ok(0)).unwrap(),
+            0x0002_0100
+        );
         assert_eq!(
             evaluate(b"RGBA(1, 2, 3, 4)", |_| Ok(0)).unwrap(),
             0x0403_0201
@@ -523,12 +526,15 @@ mod tests {
         .unwrap();
         assert!((diag - (2.0f64 * 400.0 * 400.0).sqrt()).abs() < 1e-12);
 
-        let angle = evaluate_real(b"atan2(-_Z002i,_Z003i)*180.0/{PI}f+180.0", |var| match var {
-            Variable::Bank { bank: 8, index: 2 } => Ok((-1i32) as u32),
-            Variable::Bank { bank: 8, index: 3 } => Ok(1),
-            Variable::Named(b"PI") => Ok(std::f32::consts::PI.to_bits()),
-            _ => bail!("unexpected variable"),
-        })
+        let angle = evaluate_real(
+            b"atan2(-_Z002i,_Z003i)*180.0/{PI}f+180.0",
+            |var| match var {
+                Variable::Bank { bank: 8, index: 2 } => Ok((-1i32) as u32),
+                Variable::Bank { bank: 8, index: 3 } => Ok(1),
+                Variable::Named(b"PI") => Ok(std::f32::consts::PI.to_bits()),
+                _ => bail!("unexpected variable"),
+            },
+        )
         .unwrap();
         assert!((angle - 225.0).abs() < 1e-4);
 
@@ -566,7 +572,10 @@ mod tests {
             "fmod(1, 0)",
             "clamp(5, 10, 0)",
         ] {
-            assert!(evaluate_real(invalid.as_bytes(), |_| Ok(0)).is_err(), "{invalid}");
+            assert!(
+                evaluate_real(invalid.as_bytes(), |_| Ok(0)).is_err(),
+                "{invalid}"
+            );
         }
     }
 

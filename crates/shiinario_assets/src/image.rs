@@ -510,9 +510,21 @@ mod tests {
         let mut data = b"S25\0".to_vec();
         // count=2, frame0 @ 16, frame1 @ 40
         for word in [
-            2u32, 16, 40, // header + frame table
-            2, 1, 0, 0, 0x8000_0000, 64, // frame 0: 2x1 incremental, row @ 64
-            2, 1, 0, 0, 0x8000_0000, 64, // frame 1: 2x1 incremental, shared row @ 64
+            2u32,
+            16,
+            40, // header + frame table
+            2,
+            1,
+            0,
+            0,
+            0x8000_0000,
+            64, // frame 0: 2x1 incremental, row @ 64
+            2,
+            1,
+            0,
+            0,
+            0x8000_0000,
+            64, // frame 1: 2x1 incremental, shared row @ 64
         ] {
             data.extend(word.to_le_bytes());
         }

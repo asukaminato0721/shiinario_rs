@@ -10,12 +10,22 @@ pub(super) fn evaluate(op: SimdOp, a: u64, b: u64) -> u64 {
         let b8 = vreinterpret_u8_u64(vdup_n_u64(b));
         let out = match op {
             Paddb => vadd_u8(a8, b8),
-            Paddw => vreinterpret_u8_u16(vadd_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8))),
-            Paddd => vreinterpret_u8_u32(vadd_u32(vreinterpret_u32_u8(a8), vreinterpret_u32_u8(b8))),
+            Paddw => {
+                vreinterpret_u8_u16(vadd_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8)))
+            }
+            Paddd => {
+                vreinterpret_u8_u32(vadd_u32(vreinterpret_u32_u8(a8), vreinterpret_u32_u8(b8)))
+            }
             Psubb => vsub_u8(a8, b8),
-            Psubw => vreinterpret_u8_u16(vsub_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8))),
-            Psubd => vreinterpret_u8_u32(vsub_u32(vreinterpret_u32_u8(a8), vreinterpret_u32_u8(b8))),
-            Pmullw => vreinterpret_u8_u16(vmul_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8))),
+            Psubw => {
+                vreinterpret_u8_u16(vsub_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8)))
+            }
+            Psubd => {
+                vreinterpret_u8_u32(vsub_u32(vreinterpret_u32_u8(a8), vreinterpret_u32_u8(b8)))
+            }
+            Pmullw => {
+                vreinterpret_u8_u16(vmul_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8)))
+            }
             Pmulhw => {
                 let prod = vmull_s16(vreinterpret_s16_u8(a8), vreinterpret_s16_u8(b8));
                 vreinterpret_u8_s16(vshrn_n_s32::<16>(prod))
@@ -82,7 +92,9 @@ pub(super) fn evaluate(op: SimdOp, a: u64, b: u64) -> u64 {
                 let shift = b.min(31) as i32;
                 vreinterpret_u8_s32(vshl_s32(vreinterpret_s32_u8(a8), vdup_n_s32(-shift)))
             }
-            Pxor | Por | Pand | Pandn | Psrlq | Psllq => unreachable!("handled in scalar GPR fast path"),
+            Pxor | Por | Pand | Pandn | Psrlq | Psllq => {
+                unreachable!("handled in scalar GPR fast path")
+            }
         };
         vget_lane_u64::<0>(vreinterpret_u64_u8(out))
     }

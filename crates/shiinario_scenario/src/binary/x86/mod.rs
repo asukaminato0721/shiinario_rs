@@ -197,7 +197,9 @@ impl CodeCache {
                         let room = region_blocks.len() + queue.len() < MAX_REGION_BLOCKS;
                         if room && candidate != RETURN && !visited.contains_key(&candidate) {
                             // Secondary block decode errors stay deferred until actually reached.
-                            if let Ok(target_id) = self.get_or_compile(candidate, memory, call_decoded) {
+                            if let Ok(target_id) =
+                                self.get_or_compile(candidate, memory, call_decoded)
+                            {
                                 visited.insert(candidate, ());
                                 queue.push_back((candidate, target_id));
                             }
@@ -253,7 +255,8 @@ fn decode_one(
         "native x86 decoded instruction limit exceeded"
     );
     let bytes = memory.instruction(address)?;
-    let instruction = Decoder::with_ip(32, bytes, u64::from(address), DecoderOptions::NONE).decode();
+    let instruction =
+        Decoder::with_ip(32, bytes, u64::from(address), DecoderOptions::NONE).decode();
     ensure!(
         !instruction.is_invalid(),
         "invalid native x86 instruction at {address:#x}"
@@ -525,7 +528,9 @@ impl CpuState {
     #[inline(always)]
     fn charge_many(&mut self, count: u64) -> Result<()> {
         ensure!(
-            self.steps.checked_add(count).is_some_and(|s| s <= STEP_LIMIT),
+            self.steps
+                .checked_add(count)
+                .is_some_and(|s| s <= STEP_LIMIT),
             "native x86 execution exceeds {STEP_LIMIT} steps"
         );
         self.steps += count;
@@ -679,12 +684,7 @@ impl CpuState {
     }
 
     #[inline(always)]
-    fn exec_micro(
-        &mut self,
-        op: MicroOp,
-        cold: &[ColdOp],
-        memory: &mut Memory<'_>,
-    ) -> Result<()> {
+    fn exec_micro(&mut self, op: MicroOp, cold: &[ColdOp], memory: &mut Memory<'_>) -> Result<()> {
         match op {
             MicroOp::Nop => Ok(()),
             MicroOp::MovR32R32 { dst, src } => {
@@ -702,9 +702,7 @@ impl CpuState {
             MicroOp::MovMem32R32 { addr, src } => {
                 memory.write_u32(addr.evaluate(&self.regs), self.regs[src.index()])
             }
-            MicroOp::MovMem32Imm { addr, imm } => {
-                memory.write_u32(addr.evaluate(&self.regs), imm)
-            }
+            MicroOp::MovMem32Imm { addr, imm } => memory.write_u32(addr.evaluate(&self.regs), imm),
             MicroOp::MovzxR32Mem8 { dst, addr } => {
                 self.regs[dst.index()] = u32::from(memory.read_u8(addr.evaluate(&self.regs))?);
                 Ok(())
@@ -1696,7 +1694,8 @@ fn execute_block(
         Terminator::JumpIndirect { src } => {
             let target_ip = state
                 .read_op(memory, *src)
-                .with_context(|| format!("native x86 {term_ip:#x}"))? as u32;
+                .with_context(|| format!("native x86 {term_ip:#x}"))?
+                as u32;
             state.ip = target_ip;
             if target_ip == RETURN {
                 StepNext::Returned
@@ -1789,7 +1788,8 @@ fn execute_block(
         Terminator::CallIndirect { src, return_ip } => {
             let target_ip = state
                 .read_op(memory, *src)
-                .with_context(|| format!("native x86 {term_ip:#x}"))? as u32;
+                .with_context(|| format!("native x86 {term_ip:#x}"))?
+                as u32;
             state
                 .push32(memory, *return_ip)
                 .with_context(|| format!("native x86 {term_ip:#x}"))?;
@@ -2141,11 +2141,10 @@ mod tests {
         let (src, dst, table) = (0x2000_0000u32, 0x2100_0000u32, 0x2200_0000u32);
         let pixels = 1024usize;
         let src_bytes: Vec<u8> = (0..pixels * 4).map(|i| ((i * 37) & 0xff) as u8).collect();
-        let dst_init: Vec<u8> = (0..pixels * 4).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
-        let weight_bytes: Vec<u8> = [128u16; 4]
-            .into_iter()
-            .flat_map(u16::to_le_bytes)
+        let dst_init: Vec<u8> = (0..pixels * 4)
+            .map(|i| ((i * 19 + 7) & 0xff) as u8)
             .collect();
+        let weight_bytes: Vec<u8> = [128u16; 4].into_iter().flat_map(u16::to_le_bytes).collect();
         vm.allocations.insert(src, src_bytes.clone());
         vm.allocations.insert(dst, dst_init.clone());
         vm.allocations.insert(table, weight_bytes);
@@ -2219,7 +2218,10 @@ mod tests {
         for w in vm.emulate_native(0x1000_0000).unwrap() {
             w.apply(&mut vm);
         }
-        let expected: Vec<u8> = [pattern; 16].into_iter().flat_map(u32::to_le_bytes).collect();
+        let expected: Vec<u8> = [pattern; 16]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
         assert_eq!(vm.allocations[&buf_a], expected);
         assert_eq!(vm.allocations[&buf_b], expected);
     }
@@ -2246,7 +2248,10 @@ mod tests {
         for w in vm.emulate_native(0x1000_0000).unwrap() {
             w.apply(&mut vm);
         }
-        assert_eq!(u32::from_le_bytes(vm.allocations[&dst][..4].try_into().unwrap()), 0x22);
+        assert_eq!(
+            u32::from_le_bytes(vm.allocations[&dst][..4].try_into().unwrap()),
+            0x22
+        );
     }
 
     #[test]
@@ -2272,7 +2277,10 @@ mod tests {
         let pixels = 640usize * 480;
         vm.allocations.insert(src, vec![0x5a; pixels * 4]);
         vm.allocations.insert(dst, vec![0xa5; pixels * 4]);
-        vm.allocations.insert(table, [128u16; 4].into_iter().flat_map(u16::to_le_bytes).collect());
+        vm.allocations.insert(
+            table,
+            [128u16; 4].into_iter().flat_map(u16::to_le_bytes).collect(),
+        );
         vm.sp = 0;
         vm.banks.get_mut(&8).unwrap()[..4].copy_from_slice(&[dst, src, table, pixels as u32]);
 
@@ -2344,7 +2352,7 @@ mod tests {
         // add_double: eax = ecx * 2 + 1; ret
         program.extend_from_slice(&[
             0x8d, 0x44, 0x09, 0x01, // lea eax, [ecx + ecx + 1]
-            0xc3,                   // ret
+            0xc3, // ret
         ]);
 
         let mut vm = BinaryVm::new("rmw-call.scn", program).unwrap();
@@ -2458,12 +2466,16 @@ mod tests {
         let mut memory = Memory::new(&vm);
         let mut cache = CodeCache::default();
         let mut decoded = 0usize;
-        let b0 = cache.get_or_compile(0x1000_0000, &mut memory, &mut decoded).unwrap();
+        let b0 = cache
+            .get_or_compile(0x1000_0000, &mut memory, &mut decoded)
+            .unwrap();
         let b1 = cache
             .get_or_compile(0x1000_0000 + 3, &mut memory, &mut decoded)
             .unwrap();
         let b2_ip = 0x1000_0000 + (code_len - 2) as u32;
-        let b2 = cache.get_or_compile(b2_ip, &mut memory, &mut decoded).unwrap();
+        let b2 = cache
+            .get_or_compile(b2_ip, &mut memory, &mut decoded)
+            .unwrap();
         let region = jit_aarch64::compile_region(
             &[(0x1000_0000, b0), (0x1000_0003, b1), (b2_ip, b2)],
             &cache.blocks,
