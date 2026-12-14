@@ -1,17 +1,18 @@
-name: Autofix
+# autofix.ci: the workflow name must stay exactly "autofix.ci" for the GitHub App to accept it.
+# Applies `cargo clippy --fix` and `cargo fmt`, then the app pushes the result onto the PR branch
+# (or onto master for direct pushes). Requires https://github.com/apps/autofix-ci to be installed.
+name: autofix.ci
 
-# Apply `cargo clippy --fix` and `cargo fmt`, then open (or refresh) one PR against master.
 on:
-  schedule:
-    - cron: "0 3 * * 1" # Mondays 03:00 UTC
-  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [master]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
-  group: autofix
+  group: autofix-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -23,8 +24,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: master
 
       - name: Setup Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -60,15 +59,7 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all
 
-      - name: Open pull request
-        uses: peter-evans/create-pull-request@v8
+      - name: Push fixes
+        uses: autofix-ci/action@c5b2d67aa2274e7b5a18224e8171550871fc7e4a # v1.3.4
         with:
-          base: master
-          branch: autofix/clippy-fmt
-          delete-branch: true
           commit-message: "autofix: cargo clippy --fix + cargo fmt"
-          title: "autofix: cargo clippy --fix + cargo fmt"
-          body: |
-            Automated run of `cargo clippy --fix --workspace --all-targets` followed by `cargo fmt --all`.
-
-            Clippy fixes were applied for the Linux host target only.

@@ -55,7 +55,7 @@ impl Presentation {
             .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(wgpu::TextureFormat::has_srgb_suffix)
             .context("window surface has no sRGB format")?;
         config.present_mode = wgpu::PresentMode::Fifo;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -76,6 +76,7 @@ impl Presentation {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
