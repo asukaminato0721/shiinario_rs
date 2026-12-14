@@ -7,6 +7,12 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
     groups:
+      # wgpu and winit share raw-window-handle and surface APIs: move them in lockstep, majors
+      # included. Listed first because Dependabot puts a dependency in the first group it matches.
+      graphics:
+        patterns:
+          - "wgpu"
+          - "winit"
       # Compatible updates rarely need code changes; land them as one PR.
       cargo-compatible:
         update-types:
