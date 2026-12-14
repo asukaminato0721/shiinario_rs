@@ -21,13 +21,12 @@ pub struct Co<Y> {
 impl<Y> Co<Y> {
     pub async fn yield_(&self, value: Y) {
         let mut value = Some(value);
-        poll_fn(|_| {
-            if let Some(value) = value.take() {
+        poll_fn(|_| match value.take() {
+            Some(value) => {
                 *self.yielded.borrow_mut() = Some(value);
                 Poll::Pending
-            } else {
-                Poll::Ready(())
             }
+            None => Poll::Ready(()),
         })
         .await
     }

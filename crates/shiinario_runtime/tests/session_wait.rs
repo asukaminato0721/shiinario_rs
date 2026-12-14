@@ -912,31 +912,32 @@ fn main_coroutine_preserves_single_step_events_with_different_slice_budgets() {
             };
             let mut events = Vec::new();
             for _ in 0..100 {
-                let state = if let Some(budget) = slice_budget {
-                    let now = host.now;
-                    let mut processed = 0;
-                    session
-                        .resume_main(
-                            &project,
-                            &mut host,
-                            Wake::Deadline(now),
-                            |event| {
-                                events.push(event.clone());
-                                Ok(())
-                            },
-                            || {
-                                processed += 1;
-                                processed >= budget
-                            },
-                        )
-                        .unwrap()
-                } else {
-                    session
+                let state = match slice_budget {
+                    Some(budget) => {
+                        let now = host.now;
+                        let mut processed = 0;
+                        session
+                            .resume_main(
+                                &project,
+                                &mut host,
+                                Wake::Deadline(now),
+                                |event| {
+                                    events.push(event.clone());
+                                    Ok(())
+                                },
+                                || {
+                                    processed += 1;
+                                    processed >= budget
+                                },
+                            )
+                            .unwrap()
+                    }
+                    None => session
                         .resume(&project, &mut host, |event| {
                             events.push(event.clone());
                             Ok(())
                         })
-                        .unwrap()
+                        .unwrap(),
                 };
                 match state {
                     SessionState::Ended => return events,

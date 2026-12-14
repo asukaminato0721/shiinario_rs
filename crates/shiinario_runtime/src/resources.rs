@@ -334,25 +334,28 @@ impl Resources {
             "unsupported file access {access:#x}"
         );
         ensure!(self.files.len() < 256, "too many open files");
-        let (key, backing, length) = if let Some(media_file) = self.media.resolve(name)? {
-            ensure!(access == 0x80000000, "media files are read-only");
-            let size = media_file.len()?;
-            let length = u32::try_from(size).context("media file exceeds 32-bit size")?;
-            (name.to_owned(), FileBacking::Media(media_file), length)
-        } else {
-            let key = shiinario_assets::project::normalize(name)?;
-            let bytes = self.read_file_contents(project, name)?;
-            let total: usize = self
-                .files
-                .values()
-                .map(|file| file.backing.memory_len())
-                .sum();
-            ensure!(
-                bytes.len() <= 16 * 1024 * 1024 && total + bytes.len() <= 64 * 1024 * 1024,
-                "open files exceed memory cap"
-            );
-            let length = bytes.len() as u32;
-            (key, FileBacking::Memory(bytes), length)
+        let (key, backing, length) = match self.media.resolve(name)? {
+            Some(media_file) => {
+                ensure!(access == 0x80000000, "media files are read-only");
+                let size = media_file.len()?;
+                let length = u32::try_from(size).context("media file exceeds 32-bit size")?;
+                (name.to_owned(), FileBacking::Media(media_file), length)
+            }
+            None => {
+                let key = shiinario_assets::project::normalize(name)?;
+                let bytes = self.read_file_contents(project, name)?;
+                let total: usize = self
+                    .files
+                    .values()
+                    .map(|file| file.backing.memory_len())
+                    .sum();
+                ensure!(
+                    bytes.len() <= 16 * 1024 * 1024 && total + bytes.len() <= 64 * 1024 * 1024,
+                    "open files exceed memory cap"
+                );
+                let length = bytes.len() as u32;
+                (key, FileBacking::Memory(bytes), length)
+            }
         };
         let handle = (1..=256).find(|id| !self.files.contains_key(id)).unwrap();
         self.files.insert(
@@ -926,16 +929,20 @@ impl Resources {
             self.image_frame_exists(id, frame)?,
             "image frame not present"
         );
-        if let Image::Memory { memory, address } = &self.images[&id] {
-            let pointer =
-                u32::from_le_bytes(memory.read(8 + frame as usize * 4, 4)?.try_into().unwrap());
-            let offset = pointer
-                .checked_sub(*address)
-                .context("image pointer precedes allocation")? as usize;
-            let bytes: Vec<u8> = position.into_iter().flat_map(i32::to_le_bytes).collect();
-            memory.write(offset + 8, &bytes)?;
-        } else {
-            self.image_origins.insert((id, frame), position);
+        match &self.images[&id] {
+            Image::Memory { memory, address } => {
+                let pointer =
+                    u32::from_le_bytes(memory.read(8 + frame as usize * 4, 4)?.try_into().unwrap());
+                let offset = pointer
+                    .checked_sub(*address)
+                    .context("image pointer precedes allocation")?
+                    as usize;
+                let bytes: Vec<u8> = position.into_iter().flat_map(i32::to_le_bytes).collect();
+                memory.write(offset + 8, &bytes)?;
+            }
+            _ => {
+                self.image_origins.insert((id, frame), position);
+            }
         }
         Ok(())
     }

@@ -125,12 +125,11 @@ impl<'a> Bits<'a> {
     }
     fn fill(&mut self) {
         for _ in 0..4 {
+            // Once the data runs out, `pos` stays put and later rounds also miss.
             if let Some(&v) = self.data.get(self.pos) {
                 self.cache = (self.cache >> 8) | (u32::from(v) << 24);
                 self.left += 8;
                 self.pos += 1;
-            } else {
-                break;
             }
         }
     }

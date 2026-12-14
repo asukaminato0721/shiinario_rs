@@ -123,30 +123,31 @@ impl TextRenderer {
         let id = font.glyph_id(character);
         let scale = PxScale::from(style.font_height as f32);
         let glyph = id.with_scale_and_position(scale, point(0.0, font.as_scaled(scale).ascent()));
-        let mask = if let Some(outline) = font.outline_glyph(glyph) {
-            let bounds = outline.px_bounds();
-            let width = bounds.width() as usize;
-            let height = bounds.height() as usize;
-            ensure!(
-                width <= 1024 && height <= 1024,
-                "glyph outline exceeds bounds"
-            );
-            let mut coverage = vec![0; width * height];
-            outline.draw(|x, y, value| {
-                coverage[y as usize * width + x as usize] =
-                    (value * 64.0).round().clamp(0.0, 64.0) as u8
-            });
-            Mask {
-                offset: [bounds.min.x as i32, bounds.min.y as i32],
-                size: [width, height],
-                coverage,
+        let mask = match font.outline_glyph(glyph) {
+            Some(outline) => {
+                let bounds = outline.px_bounds();
+                let width = bounds.width() as usize;
+                let height = bounds.height() as usize;
+                ensure!(
+                    width <= 1024 && height <= 1024,
+                    "glyph outline exceeds bounds"
+                );
+                let mut coverage = vec![0; width * height];
+                outline.draw(|x, y, value| {
+                    coverage[y as usize * width + x as usize] =
+                        (value * 64.0).round().clamp(0.0, 64.0) as u8
+                });
+                Mask {
+                    offset: [bounds.min.x as i32, bounds.min.y as i32],
+                    size: [width, height],
+                    coverage,
+                }
             }
-        } else {
-            Mask {
+            None => Mask {
                 offset: [0, 0],
                 size: [0, 0],
                 coverage: Vec::new(),
-            }
+            },
         };
         if self.cached + mask.coverage.len() > 8 * 1024 * 1024 || self.masks.len() >= 512 {
             self.masks.clear();

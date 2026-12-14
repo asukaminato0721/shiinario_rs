@@ -236,15 +236,18 @@ async fn run_text(co: Co<TextYield>) -> Result<()> {
                     })
                     .await?;
             }
-            if let Some(request) = request {
-                // Commit layout when the host accepts the glyph, as before.
-                co.request_with_reply(request, move |vm, _| {
-                    vm.commit_text_glyph(layout, offset, true)
-                })
-                .await?;
-            } else {
-                co.with_vm(move |vm| vm.commit_text_glyph(layout, offset, false))
+            match request {
+                Some(request) => {
+                    // Commit layout when the host accepts the glyph, as before.
+                    co.request_with_reply(request, move |vm, _| {
+                        vm.commit_text_glyph(layout, offset, true)
+                    })
                     .await?;
+                }
+                None => {
+                    co.with_vm(move |vm| vm.commit_text_glyph(layout, offset, false))
+                        .await?;
+                }
             }
             if timed
                 && co
@@ -473,17 +476,19 @@ impl BinaryVm {
         let mut coroutine = text.coroutine.take().context("missing text coroutine")?;
         let staged = text.staged_destination.is_some();
         let result = self.resume_text(&mut coroutine);
-        if let Some(text) = &mut self.async_text {
-            text.coroutine = Some(coroutine);
-        } else if let Some(callback) = &mut self.text_callback {
-            callback.text.coroutine = Some(coroutine);
-        } else if staged
-            && let Some(text) = self
-                .staged_texts
-                .get_mut(&self.text_context)
-                .and_then(|staged| staged.text.as_mut())
-        {
-            text.coroutine = Some(coroutine);
+        match (&mut self.async_text, &mut self.text_callback) {
+            (Some(text), _) => text.coroutine = Some(coroutine),
+            (None, Some(callback)) => callback.text.coroutine = Some(coroutine),
+            (None, None) => {
+                if staged
+                    && let Some(text) = self
+                        .staged_texts
+                        .get_mut(&self.text_context)
+                        .and_then(|staged| staged.text.as_mut())
+                {
+                    text.coroutine = Some(coroutine);
+                }
+            }
         }
         result
     }
@@ -512,24 +517,28 @@ impl BinaryVm {
             completed,
             cursor: [self.text_cursor[1], self.text_cursor[2]],
         };
-        if let Some(destination) = text.staged_destination.take() {
-            self.write(destination, if completed { 0 } else { 2 })?;
-            let text = self.async_text.take();
-            let context = self.text_snapshot();
-            self.staged_texts.insert(
-                self.text_context,
-                StagedText {
-                    text: if completed { None } else { text },
-                    context,
-                    completed,
-                },
-            );
-            self.context_flags &= !8;
-        } else if completed {
-            self.context_flags &= !8;
-            self.async_text = None;
-        } else {
-            text.ticking = false;
+        match text.staged_destination.take() {
+            Some(destination) => {
+                self.write(destination, if completed { 0 } else { 2 })?;
+                let text = self.async_text.take();
+                let context = self.text_snapshot();
+                self.staged_texts.insert(
+                    self.text_context,
+                    StagedText {
+                        text: if completed { None } else { text },
+                        context,
+                        completed,
+                    },
+                );
+                self.context_flags &= !8;
+            }
+            None if completed => {
+                self.context_flags &= !8;
+                self.async_text = None;
+            }
+            None => {
+                text.ticking = false;
+            }
         }
         self.scheduler.dispatching = false;
         self.scheduler.pass_live |= self.context_flags & 1 != 0;
@@ -625,12 +634,15 @@ impl BinaryVm {
         }
         let (style, clock, consumed) = self.text_style.prefix(&bytes, self.version)?;
         self.async_text.as_mut().unwrap().offset += consumed;
-        if let Some(clock) = clock {
-            self.pending_text_style = Some((style, clock));
-            Ok(TextItem::Control { clock: true })
-        } else {
-            self.text_style = style;
-            Ok(TextItem::Control { clock: false })
+        match clock {
+            Some(clock) => {
+                self.pending_text_style = Some((style, clock));
+                Ok(TextItem::Control { clock: true })
+            }
+            None => {
+                self.text_style = style;
+                Ok(TextItem::Control { clock: false })
+            }
         }
     }
 
