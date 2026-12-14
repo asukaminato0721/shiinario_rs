@@ -20,7 +20,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::{ElementState, Ime, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, run_on_demand::EventLoopExtRunOnDemand},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     icon::RgbaIcon,
     keyboard::{KeyCode, PhysicalKey},
     monitor::Fullscreen,
@@ -77,7 +77,10 @@ pub(crate) fn run_with_event_loop(
         instructions: 0,
         presented: 0,
     };
-    let result = event_loop.run_app_on_demand(&mut app);
+    let result = event_loop
+        .run_on_demand_ext()
+        .context("event loop backend cannot run on demand")?
+        .run_app_on_demand(&mut app);
     // GPU surfaces and windows must be dropped before their display connection.
     app.presentation = None;
     result?;
