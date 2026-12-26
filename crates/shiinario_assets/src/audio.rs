@@ -29,15 +29,6 @@ pub fn ogg_stream(data: &[u8]) -> Result<&[u8]> {
     ensure!(stream.starts_with(b"OggS"), "OGV payload is not Ogg");
     Ok(stream)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bad_wrapper() {
-        assert!(ogg_stream(b"OGV\0").is_err());
-        assert!(ogg_stream(b"RIFF").is_err());
-    }
-}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AudioInfo {
@@ -192,4 +183,13 @@ pub fn wav_stream(data: &[u8]) -> Result<Vec<u8>> {
     wav[36..40].copy_from_slice(b"data");
     wav[40..44].copy_from_slice(&size.to_le_bytes());
     Ok(wav)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bad_wrapper() {
+        assert!(ogg_stream(b"OGV\0").is_err());
+        assert!(ogg_stream(b"RIFF").is_err());
+    }
 }
