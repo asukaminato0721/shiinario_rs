@@ -4,13 +4,14 @@ const context = canvas.getContext('2d', { alpha: false });
 let worker, audio, audioStart, audioNext, clockTimer, closing = false;
 let audioSequence = 0;
 let messageDialog;
+let logicalWidth = canvas.width, logicalHeight = canvas.height;
 const editFields = new Map();
 function placeEditFields() {
   const rect = canvas.getBoundingClientRect();
-  const scale = Math.min(rect.width / 800, rect.height / 600);
+  const scale = Math.min(rect.width / logicalWidth, rect.height / logicalHeight);
   for (const { input, bounds: [x, y, width, height] } of editFields.values()) {
-    Object.assign(input.style, { left: `${rect.left + (rect.width - 800 * scale) / 2 + x * scale}px`,
-      top: `${rect.top + (rect.height - 600 * scale) / 2 + y * scale}px`, width: `${width * scale}px`, height: `${height * scale}px`, fontSize: `${16 * scale}px` });
+    Object.assign(input.style, { left: `${rect.left + (rect.width - logicalWidth * scale) / 2 + x * scale}px`,
+      top: `${rect.top + (rect.height - logicalHeight * scale) / 2 + y * scale}px`, width: `${width * scale}px`, height: `${height * scale}px`, fontSize: `${16 * scale}px` });
   }
 }
 new ResizeObserver(placeEditFields).observe(canvas);
@@ -47,8 +48,12 @@ $('start').onclick = async () => {
     worker.onerror = event => cleanup(`Player error: ${event.message}`);
     worker.onmessage = ({ data }) => {
       switch (data.type) {
-        case 'ready': status('Running. Saves are stored locally in this browser.'); $('stop').disabled = false; canvas.focus(); break;
-        case 'frame': context.putImageData(new ImageData(new Uint8ClampedArray(data.frame), 800, 600), 0, 0); break;
+        case 'ready':
+          logicalWidth = data.width; logicalHeight = data.height;
+          canvas.width = logicalWidth; canvas.height = logicalHeight;
+          placeEditFields();
+          status('Running. Saves are stored locally in this browser.'); $('stop').disabled = false; canvas.focus(); break;
+        case 'frame': context.putImageData(new ImageData(new Uint8ClampedArray(data.frame), logicalWidth, logicalHeight), 0, 0); break;
         case 'edit-create': {
           const existing = editFields.get(data.window);
           if (existing) { existing.input.value = data.text; break; }
@@ -117,9 +122,9 @@ $('stop').onclick = () => { if (!closing) { closing = true; post({ type: 'stop' 
 $('fullscreen').onclick = () => { (document.fullscreenElement ? document.exitFullscreen() : canvas.requestFullscreen()).catch(error => status(String(error))); };
 function pointer(event, pressed, moving = false) {
   const rect = canvas.getBoundingClientRect();
-  const scale = Math.min(rect.width / 800, rect.height / 600);
-  const x = Math.floor((event.clientX - rect.left - (rect.width - 800 * scale) / 2) / scale);
-  const y = Math.floor((event.clientY - rect.top - (rect.height - 600 * scale) / 2) / scale);
+  const scale = Math.min(rect.width / logicalWidth, rect.height / logicalHeight);
+  const x = Math.floor((event.clientX - rect.left - (rect.width - logicalWidth * scale) / 2) / scale);
+  const y = Math.floor((event.clientY - rect.top - (rect.height - logicalHeight * scale) / 2) / scale);
   post({ type: 'pointer', x, y, button: moving ? 0 : event.button === 2 ? 2 : event.button === 1 ? 3 : 1, pressed });
   event.preventDefault();
 }

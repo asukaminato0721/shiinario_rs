@@ -3,7 +3,7 @@ use crate::profile::Catalog;
 use crate::{Archive, Entry, compression::MAX_OUTPUT, profile::Profile};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use shiinario_core::EngineVersion;
+use shiinario_core::{EngineVersion, Viewport};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -13,8 +13,8 @@ use std::{
 pub struct Config {
     pub source: PathBuf,
     pub version: EngineVersion,
-    pub width: u32,
-    pub height: u32,
+    #[serde(flatten)]
+    pub viewport: Viewport,
     pub startup: String,
     pub archive: String,
     pub values: BTreeMap<String, String>,
@@ -57,17 +57,13 @@ impl Config {
         };
         let width = get("windowwidth")?.parse()?;
         let height = get("windowheight")?.parse()?;
-        ensure!(
-            width == 800 && height == 600,
-            "unsupported viewport {width}x{height}"
-        );
+        let viewport = Viewport::new(width, height)?;
         let startup = get("scn")?.clone();
         let archive = get("arc")?.clone();
         Ok(Self {
             source,
             version,
-            width,
-            height,
+            viewport,
             startup,
             archive,
             values,
@@ -137,8 +133,7 @@ impl Project {
             .clone();
         ensure!(
             configs.iter().all(|c| c.version == config.version
-                && c.width == config.width
-                && c.height == config.height
+                && c.viewport == config.viewport
                 && c.startup.eq_ignore_ascii_case(&config.startup)
                 && c.archive.eq_ignore_ascii_case(&config.archive)),
             "ambiguous startup configurations"
@@ -489,8 +484,7 @@ mod tests {
             config: Config {
                 source: root.join("game.ini"),
                 version: EngineVersion::V2_47,
-                width: 800,
-                height: 600,
+                viewport: Viewport::default(),
                 startup: String::new(),
                 archive: String::new(),
                 values: Default::default(),

@@ -337,8 +337,10 @@ impl Movie {
             }
             self.last_frame = Some(frame);
             if !self.explicit && self.surface == 0 {
-                resources.commit_display([0, 0, i32::MAX, i32::MAX]);
-                invalidate(host)?;
+                let [width, height] = resources.surface_dimensions(0)?;
+                let rect = [0, 0, width, height];
+                resources.commit_display(rect);
+                invalidate(host, rect)?;
             }
         }
         if self.video.finished(self.position_ms * 1000) && self.position_ms >= self.audio_end_ms() {
@@ -365,10 +367,8 @@ impl Movie {
     }
 }
 
-fn invalidate(host: &mut impl Host) -> Result<()> {
-    host.respond(&PlatformRequest::InvalidateRect {
-        rect: [0, 0, 800, 600],
-    })?;
+fn invalidate(host: &mut impl Host, rect: [i32; 4]) -> Result<()> {
+    host.respond(&PlatformRequest::InvalidateRect { rect })?;
     Ok(())
 }
 
@@ -577,8 +577,9 @@ impl Movies {
                         source_size: resources.surface_dimensions(movie.surface)?,
                         mode: 0xcc0020,
                     })?;
-                    resources.commit_display([x, y, x.saturating_add(w), y.saturating_add(h)]);
-                    invalidate(host)?;
+                    let rect = [x, y, x.saturating_add(w), y.saturating_add(h)];
+                    resources.commit_display(rect);
+                    invalidate(host, rect)?;
                     movie.last_presentation = Some(PresentationStamp {
                         rect: movie.rect,
                         source_revision: source.revision(),

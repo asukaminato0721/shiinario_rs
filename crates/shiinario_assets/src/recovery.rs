@@ -21,16 +21,24 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// Return a recovered original executable path for GetModuleFileNameA.
 pub fn engine_executable(directory: &Path) -> Result<PathBuf> {
-    in_directory(directory)?
-        .and_then(|game| game.executables.into_iter().next())
+    let executables = match in_directory(directory)? {
+        Some(game) => game.executables,
+        None => crate::profile::Catalog::builtin()?.game_executables(directory)?,
+    };
+    executables
+        .into_iter()
+        .next()
         .context("no original engine executable")
 }
 
 /// Return the original executable checksum used by SCN opcode 03c2.
 pub fn engine_integrity(directory: &Path) -> Result<u32> {
-    let game = in_directory(directory)?.context("no executable for engine integrity query")?;
+    let executables = match in_directory(directory)? {
+        Some(game) => game.executables,
+        None => crate::profile::Catalog::builtin()?.game_executables(directory)?,
+    };
     let mut checksum = None;
-    for path in game.executables {
+    for path in executables {
         let bytes = fs::read(&path)?;
         let value = integrity_from_executable(&bytes)
             .with_context(|| format!("reading engine integrity from {}", path.display()))?;
@@ -453,6 +461,7 @@ fn recover_version(image: &PeImage<'_>, version: EngineVersion) -> Result<Profil
         | EngineVersion::V2_49
         | EngineVersion::Unverified(_) => recover_decoder(image)?,
     };
+    let prefix_xor_key = recover_extra_crypt(image, version)?;
     Ok(Profile {
         extra_crypt: None,
         version,
@@ -468,38 +477,40 @@ fn recover_version(image: &PeImage<'_>, version: EngineVersion) -> Result<Profil
         region,
         decode,
         image: crypt_image,
-        prefix_xor_key: match version {
-            EngineVersion::V2_49 => Some(recover_prefix_xor(image)?),
-            _ => None,
-        },
+        prefix_xor_key,
     })
 }
 
-fn recover_prefix_xor(image: &PeImage<'_>) -> Result<[u8; 64]> {
-    unique(
-        matches(image.bytes, b"\xf6\x05").filter_map(|at| {
+/// Detect any embedded KM6532 extra-crypt descriptor (`0x2001`). Never omit
+/// an unrecognized extra-crypt program, or archive payloads would be corrupted.
+fn recover_extra_crypt(image: &PeImage<'_>, version: EngineVersion) -> Result<Option<[u8; 64]>> {
+    let descriptors: Vec<usize> = matches(image.bytes, b"\xf6\x05")
+        .filter_map(|at| {
             // test byte ptr [extra crypt descriptor],1; jz initialization end.
             if slice(image.bytes, at + 6, 3).ok()? != [1, 0x0f, 0x84] {
                 return None;
             }
             let descriptor = image.pointed(at + 2).ok()?;
-            if word_at(image.bytes, descriptor).ok()? != 0x2001 {
-                return None;
-            }
-            let size = word_at(image.bytes, descriptor + 4).ok()? as usize;
-            let packed = word_at(image.bytes, descriptor + 20).ok()? as usize;
-            if size > 65536 || packed > 65536 {
-                return None;
-            }
-            let code =
-                compression::zlib(slice(image.bytes, descriptor + 32, packed).ok()?, size).ok()?;
-            if code.len() != size {
-                return None;
-            }
-            prefix_xor_program(&code).ok()
-        }),
-        "supported v2.49 extra crypt program",
-    )
+            (word_at(image.bytes, descriptor).ok()? == 0x2001).then_some(descriptor)
+        })
+        .collect();
+    if descriptors.is_empty() {
+        ensure!(
+            version != EngineVersion::V2_49,
+            "missing supported v2.49 extra crypt program"
+        );
+        return Ok(None);
+    }
+    let descriptor = unique(descriptors.into_iter(), "extra crypt descriptor")?;
+    let size = word_at(image.bytes, descriptor + 4)? as usize;
+    let packed = word_at(image.bytes, descriptor + 20)? as usize;
+    ensure!(
+        size <= 65536 && packed <= 65536,
+        "extra crypt program exceeds size limit"
+    );
+    let code = compression::zlib(slice(image.bytes, descriptor + 32, packed)?, size)?;
+    ensure!(code.len() == size, "extra crypt program length mismatch");
+    Ok(Some(prefix_xor_program(&code)?))
 }
 
 fn prefix_xor_program(code: &[u8]) -> Result<[u8; 64]> {

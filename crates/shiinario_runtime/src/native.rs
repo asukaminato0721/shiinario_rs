@@ -420,7 +420,7 @@ impl App<'_> {
         event_loop.exit();
     }
     fn initialize(&mut self, event_loop: &dyn ActiveEventLoop) -> Result<()> {
-        let logical = [self.project.config.width, self.project.config.height];
+        let logical = self.project.config.viewport.size();
         let icon = match shiinario_assets::icon::from_game(&self.project.root) {
             Ok(Some(icon)) => Some(RgbaIcon::new(icon.rgba, icon.width, icon.height)?.into()),
             Ok(None) => None,
@@ -477,7 +477,7 @@ impl ApplicationHandler for App<'_> {
             // Android keeps the session across background/foreground transitions.
             match pollster::block_on(Presentation::new(
                 host.window.clone(),
-                [self.project.config.width, self.project.config.height],
+                self.project.config.viewport.size(),
             )) {
                 Ok(presentation) => {
                     if let Ok(transform) = presentation.transform() {

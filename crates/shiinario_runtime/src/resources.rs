@@ -248,14 +248,14 @@ impl Resources {
         let mut resources = Self::default();
         resources.register_archive(&project.config.archive);
         for id in 0..count as u32 {
-            resources.create_surface(id, project.config.width, project.config.height, 0)?;
+            resources.create_surface(
+                id,
+                project.config.viewport.width(),
+                project.config.viewport.height(),
+                0,
+            )?;
         }
-        resources.commit_display([
-            0,
-            0,
-            project.config.width as i32,
-            project.config.height as i32,
-        ]);
+        resources.commit_display(project.config.viewport.rect());
         Ok(resources)
     }
     pub(crate) fn find_media(&mut self, project: &Project, name: &str) -> Result<Vec<u8>> {
@@ -1963,12 +1963,7 @@ impl Resources {
             } => {
                 self.present_surface(*source, *level)?;
                 if *update {
-                    self.invalidate_display([
-                        0,
-                        0,
-                        project.config.width as i32,
-                        project.config.height as i32,
-                    ]);
+                    self.invalidate_display(project.config.viewport.rect());
                 }
             }
             PlatformRequest::CopySurface(copy)

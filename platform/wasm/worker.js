@@ -68,7 +68,7 @@ onmessage = async ({ data }) => {
         player = new BrowserPlayer(new Uint8Array(data.font));
         audioRate = data.rate;
         started = performance.now();
-        postMessage({ type: 'ready' });
+        postMessage({ type: 'ready', width: player.width(), height: player.height() });
         tick();
         break;
       }

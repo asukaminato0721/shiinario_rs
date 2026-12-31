@@ -114,18 +114,35 @@ fn reference_archive_and_malformed_headers() {
 fn unverified_configuration_reports_parse_failure_with_version() {
     use shiinario_assets::project::Config;
     let text =
-        "[椎名里緒 v2.46]\nWindowWidth=640\nWindowHeight=600\nArc=fixture.war\nScn=start.scn\n";
+        "[椎名里緒 v2.46]\nWindowWidth=0\nWindowHeight=600\nArc=fixture.war\nScn=start.scn\n";
     let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(text);
     let error = Config::parse("game.ini".into(), &bytes).unwrap_err();
     let message = format!("{error:#}");
-    assert!(message.contains("unsupported viewport 640x600"));
+    assert!(message.contains("unsupported viewport 0x600"));
     assert!(message.contains("unverified ShiinaRio v2.46"));
     let temp = Temp::new();
     std::fs::write(temp.0.join("game.ini"), &bytes).unwrap();
     let error = Project::open(&temp.0).err().unwrap();
     let message = format!("{error:#}");
-    assert!(message.contains("unsupported viewport 640x600"));
+    assert!(message.contains("unsupported viewport 0x600"));
     assert!(message.contains("unverified ShiinaRio v2.46"));
+}
+
+#[test]
+fn configuration_accepts_non_800x600_viewports() {
+    use shiinario_assets::project::Config;
+    use shiinario_core::{EngineVersion, Viewport};
+    let text = "[椎名里緒 v2.50]\r\nWindowWidth=1280\r\nWindowHeight=720\r\nArc=fixture.war\r\nScn=start.scn\r\n";
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(text);
+    let config = Config::parse("rio.ini".into(), &bytes).unwrap();
+    assert_eq!(config.version, EngineVersion::Unverified(250));
+    assert_eq!(config.viewport, Viewport::new(1280, 720).unwrap());
+    let json = serde_json::to_value(&config).unwrap();
+    assert_eq!(json["width"], 1280);
+    assert_eq!(json["height"], 720);
+    assert!(Viewport::new(0, 720).is_err());
+    assert!(Viewport::new(1280, 0).is_err());
+    assert!(Viewport::new(Viewport::MAX_DIMENSION + 1, 720).is_err());
 }
 #[test]
 fn project_lookup_and_cache_budget() {

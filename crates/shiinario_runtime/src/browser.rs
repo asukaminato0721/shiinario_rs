@@ -243,7 +243,7 @@ impl BrowserPlayer {
             let project = crate::open(".")?;
             let session = Session::new(&project, &project.config.startup)?;
             session.set_wake_callback(browser_wake);
-            let size = [project.config.width, project.config.height];
+            let size = project.config.viewport.size();
             Ok(Self {
                 project,
                 session,
@@ -272,6 +272,12 @@ impl BrowserPlayer {
             })
         };
         create().map_err(js_error)
+    }
+    pub fn width(&self) -> u32 {
+        self.project.config.viewport.width()
+    }
+    pub fn height(&self) -> u32 {
+        self.project.config.viewport.height()
     }
     /// Resume the main coroutine. The worker schedules its next wake.
     pub fn resume(&mut self, elapsed_ms: u32) -> std::result::Result<bool, JsValue> {
