@@ -1,4 +1,5 @@
 //! Bounded 32-bit x86 execution for SCN 0276 (dynasm template JIT on x86-64/aarch64, Micro-IR interpreter fallback).
+pub mod audit;
 mod ir;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod jit;

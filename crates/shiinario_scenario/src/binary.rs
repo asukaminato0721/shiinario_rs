@@ -10,6 +10,7 @@ pub mod scan;
 mod text_execution;
 mod x86;
 use text_execution::{AsyncText, StagedText, TextCallback, TextStringIndex};
+pub use x86::audit as x86_audit;
 
 /// The original engine stores the full operand and treats every nonzero value as
 /// swapped. Input bits 0, 1 and 2 represent the first three physical mouse buttons.

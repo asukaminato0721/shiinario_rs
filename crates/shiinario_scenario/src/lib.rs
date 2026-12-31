@@ -10,7 +10,7 @@ pub use binary::{
     BinaryVm, GdiCommand, ImageAffine, ImageBlend, ImageCopy, ImageDraw, ImagePoint,
     MaskTransition, MouseButtonMapping, MovieCommand, PlatformRequest, SoundCommand,
     SurfaceArithmetic, SurfaceBlend, SurfaceCapture, SurfaceCopy, SurfacePoint, SurfaceRipple,
-    SurfaceStretch, SurfaceWave, boot_binary, scan,
+    SurfaceStretch, SurfaceWave, boot_binary, scan, x86_audit,
 };
 pub use memory::SharedMemory;
 pub use text::{TextEncoding, TextStyle};
