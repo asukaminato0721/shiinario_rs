@@ -66,7 +66,8 @@ async function worker(delay, wakeDuringResume = false) {
 test('uses the script delay and retains the audio refill deadline', async () => {
   for (const [delay, expected] of [[0, 1], [7, 7], [1000, 20]]) {
     const w = await worker(delay);
-    assert.deepEqual(w.messages.find(m => m.type === 'ready'), { type: 'ready', width: 1280, height: 720 });
+    const ready = w.messages.find(m => m.type === 'ready');
+    assert.deepEqual({ ...ready }, { type: 'ready', width: 1280, height: 720 });
     assert.equal(w.timers.size, 1);
     assert.equal(w.timers.values().next().value.ms, expected);
   }
