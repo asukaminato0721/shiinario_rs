@@ -3,21 +3,24 @@
 //! Host register allocation (AAPCS64 — Linux, Android, macOS, Windows ARM64):
 //! - Guest EAX..EDI    -> W19..W26 (X19..X26 callee-saved; upper 32 bits always zero)
 //! - Guest MM0..MM7    -> D8..D15  (V8..V15 low 64 bits are callee-saved!)
+//! - Guest XMM0..XMM7  -> Q16..Q23 (V16..V23 caller-saved; synced when region uses XMM)
 //! - `&mut JitContext` -> X27 (callee-saved)
 //! - `steps_remaining` -> X28 (callee-saved)
 //! - Lazy flag temps   -> W14 (32-bit result for PF), W15 (`lhs ^ rhs` for AF)
 //! - Scratch GPRs      -> X0..X7, X9..X13 (X18 is NEVER touched — reserved on macOS/Windows)
-//! - Scratch SIMD      -> V0, V1
+//! - Scratch SIMD      -> V0, V1, V2, V3
 use super::ir::{
     AddSubOp, BlockId, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LoopKind, MemAddr,
-    MicroOp, MmxSlot, Operand, REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator,
+    MicroOp, MmxSlot, Operand, REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator, XmmAluOp, XmmOp,
+    XmmShiftImmOp, XmmSlot,
 };
 use super::jit::{
     ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STATUS, OFF_STEPS,
-    OFF_TLB, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC, STATUS_STEP_LIMIT,
-    helper_cold, helper_read, helper_read_reg_view, helper_shift_flags, helper_trap, helper_write,
+    OFF_TLB, OFF_XMM, OFF_XMM_SCRATCH, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC,
+    STATUS_STEP_LIMIT, helper_cold, helper_read, helper_read_reg_view, helper_read128,
+    helper_shift_flags, helper_trap, helper_write, helper_write128,
 };
-use super::memory::Width;
+use super::memory::AccessWidth;
 use super::{CF, OF, PF, RETURN, SF, ZF};
 use anyhow::{Result, anyhow};
 use dynasm::dynasm;
@@ -56,8 +59,12 @@ impl A64Vec {
         self.0
     }
     #[inline(always)]
-    const fn from_guest(slot: MmxSlot) -> Self {
+    const fn from_mmx(slot: MmxSlot) -> Self {
         Self(8 + slot.index() as u8)
+    }
+    #[inline(always)]
+    const fn from_xmm(slot: XmmSlot) -> Self {
+        Self(16 + slot.raw())
     }
 }
 
@@ -79,14 +86,14 @@ enum SlowStub {
     Read {
         slow_label: DynamicLabel,
         done_label: DynamicLabel,
-        width: Width,
+        width: AccessWidth,
         fault_ip: u32,
         dest: ReadDest,
     },
     Write {
         slow_label: DynamicLabel,
         done_label: DynamicLabel,
-        width: Width,
+        width: AccessWidth,
         fault_ip: u32,
         smc_next_ip: Option<u32>,
         smc_step_refund: i32,
@@ -121,7 +128,9 @@ enum ReadDest {
     Gpr32(A64Reg),
     Simd32(A64Vec),
     Simd64(A64Vec),
+    Simd128(A64Vec),
     SimdOp64(SimdOp, A64Vec),
+    XmmAlu128(XmmAluOp, A64Vec),
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +139,7 @@ enum WriteSrc {
     Imm32(u32),
     Simd32(A64Vec),
     Simd64(A64Vec),
+    Simd128(A64Vec),
 }
 
 struct RegionCompiler {
@@ -139,9 +149,10 @@ struct RegionCompiler {
     trampoline_cold: DynamicLabel,
     stubs: Vec<SlowStub>,
     host_flags: A64Flags,
+    uses_xmm: bool,
 }
 impl RegionCompiler {
-    fn new() -> Result<Self> {
+    fn new(uses_xmm: bool) -> Result<Self> {
         let mut ops = Assembler::new()?;
         let epilogue = ops.new_dynamic_label();
         let trampoline_io = ops.new_dynamic_label();
@@ -153,7 +164,26 @@ impl RegionCompiler {
             trampoline_cold,
             stubs: Vec::new(),
             host_flags: A64Flags::InMemory,
+            uses_xmm,
         })
+    }
+
+    fn emit_load_xmm(&mut self) {
+        if self.uses_xmm {
+            for i in 0..8u8 {
+                let off = (OFF_XMM + i32::from(i) * 16) as u32;
+                asm!(self.ops; ldr Q(16 + i), [x27, off]);
+            }
+        }
+    }
+
+    fn emit_store_xmm(&mut self) {
+        if self.uses_xmm {
+            for i in 0..8u8 {
+                let off = (OFF_XMM + i32::from(i) * 16) as u32;
+                asm!(self.ops; str Q(16 + i), [x27, off]);
+            }
+        }
     }
 
     fn emit_mov_w(&mut self, reg: u8, imm: u32) {
@@ -251,6 +281,7 @@ impl RegionCompiler {
             let off = (OFF_MMX + i32::from(i) * 8) as u32;
             asm!(self.ops; ldr D(8 + i), [x27, off]);
         }
+        self.emit_load_xmm();
         let off_steps = OFF_STEPS as u32;
         asm!(self.ops; ldr x28, [x27, off_steps]);
     }
@@ -266,6 +297,7 @@ impl RegionCompiler {
             let off = (OFF_MMX + i32::from(i) * 8) as u32;
             asm!(self.ops; str D(8 + i), [x27, off]);
         }
+        self.emit_store_xmm();
         let off_steps = OFF_STEPS as u32;
         asm!(self.ops;
             str x28, [x27, off_steps]
@@ -284,19 +316,25 @@ impl RegionCompiler {
 
         // --- Shared IO Trampoline ---
         // Input: X9 = helper_fn, X1 = arg1, X2 = arg2, X3 = arg3.
-        // All guest GPRs (X19..X26), MMX regs (D8..D15), CTX (X27), and STEPS (X28)
-        // are AAPCS64 callee-saved, so no guest register spilling is needed!
+        // Guest GPRs (X19..X26), MMX regs (D8..D15), CTX (X27), and STEPS (X28)
+        // are AAPCS64 callee-saved; caller-saved XMM regs (Q16..Q23) are preserved when used.
         asm!(self.ops;
             =>self.trampoline_io
             ; str x30, [sp, #-16]!
-            ; mov x0, x27
+        );
+        self.emit_store_xmm();
+        asm!(self.ops;
+            mov x0, x27
             ; blr x9
-            ; ldr x30, [sp], #16
+        );
+        self.emit_load_xmm();
+        asm!(self.ops;
+            ldr x30, [sp], #16
             ; ret
         );
 
         // --- Shared Cold Trampoline ---
-        // Syncs all 8 guest GPRs, 8 MMX regs, and STEPS around helper(CTX, arg1, arg2, arg3).
+        // Syncs all 8 guest GPRs, 8 MMX regs, active XMM regs, and STEPS around helper(CTX, arg1, arg2, arg3).
         asm!(self.ops;
             =>self.trampoline_cold
             ; str x30, [sp, #-16]!
@@ -309,6 +347,7 @@ impl RegionCompiler {
             let off = (OFF_MMX + i32::from(i) * 8) as u32;
             asm!(self.ops; str D(8 + i), [x27, off]);
         }
+        self.emit_store_xmm();
         asm!(self.ops;
             str x28, [x27, off_steps]
             ; mov x0, x27
@@ -322,6 +361,7 @@ impl RegionCompiler {
             let off = (OFF_MMX + i32::from(i) * 8) as u32;
             asm!(self.ops; ldr D(8 + i), [x27, off]);
         }
+        self.emit_load_xmm();
         asm!(self.ops;
             ldr x28, [x27, off_steps]
             ; ldr x30, [sp], #16
@@ -440,7 +480,12 @@ impl RegionCompiler {
     /// Precondition: `self.host_flags == A64Flags::InMemory`, guest addr in `w0` (zero-extended in `x0`).
     /// Fast path postcondition: `x10 = entry.host_ptr`, `x1 = offset` (zero-extended u32).
     /// Slow path (`slow_label`): guest addr is STILL intact in `w0`.
-    fn emit_tlb_probe_clean(&mut self, width: Width, for_write: bool, slow_label: DynamicLabel) {
+    fn emit_tlb_probe_clean(
+        &mut self,
+        width: AccessWidth,
+        for_write: bool,
+        slow_label: DynamicLabel,
+    ) {
         debug_assert!(self.host_flags == A64Flags::InMemory);
         let width_bytes = width.bytes() as u32;
         let off_tlb = OFF_TLB as u32;
@@ -629,6 +674,13 @@ impl RegionCompiler {
                 umull v0.s4, V(d).h4, V(s).h4
                 ; shrn V(d).h4, v0.s4, #16
             ),
+            Pmaddwd => asm!(self.ops;
+                smull v0.s4, V(d).h4, V(s).h4
+                ; addp v0.s4, v0.s4, v0.s4
+                ; fmov D(d), d0
+            ),
+            Pcmpeqb => asm!(self.ops; cmeq V(d).b8, V(d).b8, V(s).b8),
+            Pcmpgtw => asm!(self.ops; cmgt V(d).h4, V(d).h4, V(s).h4),
             Punpcklbw => asm!(self.ops; zip1 V(d).b8, V(d).b8, V(s).b8),
             Punpcklwd => asm!(self.ops; zip1 V(d).h4, V(d).h4, V(s).h4),
             Punpckldq => asm!(self.ops; zip1 V(d).s2, V(d).s2, V(s).s2),
@@ -808,32 +860,380 @@ impl RegionCompiler {
         }
     }
 
-    fn emit_mem_read(&mut self, addr: MemAddr, width: Width, fault_ip: u32, dest: ReadDest) {
+    fn emit_xmm_alu_rr(&mut self, op: XmmAluOp, dst: A64Vec, src: A64Vec) {
+        use XmmAluOp::*;
+        let d = dst.raw();
+        let s = src.raw();
+        match op {
+            Addps => asm!(self.ops; fadd V(d).s4, V(d).s4, V(s).s4),
+            Subps => asm!(self.ops; fsub V(d).s4, V(d).s4, V(s).s4),
+            Mulps => asm!(self.ops; fmul V(d).s4, V(d).s4, V(s).s4),
+            Divps => asm!(self.ops; fdiv V(d).s4, V(d).s4, V(s).s4),
+            Rcpps => asm!(self.ops;
+                movz w9, #0x3f80, lsl #16
+                ; dup v0.s4, w9
+                ; fdiv V(d).s4, v0.s4, V(s).s4
+            ),
+            Cvtdq2ps => asm!(self.ops; scvtf V(d).s4, V(s).s4),
+            Cvtps2dq | Cvttps2dq => {
+                if op == Cvtps2dq {
+                    asm!(self.ops; fcvtns v0.s4, V(s).s4);
+                } else {
+                    asm!(self.ops; fcvtzs v0.s4, V(s).s4);
+                }
+                // Match SSE2 out-of-range / NaN sentinel (0x8000_0000 = i32::MIN):
+                // valid lanes satisfy `-2^31 <= x < +2^31`.
+                asm!(self.ops;
+                    movz w9, #0x4f00, lsl #16
+                    ; dup v2.s4, w9
+                    ; movz w9, #0xcf00, lsl #16
+                    ; dup v3.s4, w9
+                    ; fcmgt v2.s4, v2.s4, V(s).s4
+                    ; fcmge v3.s4, V(s).s4, v3.s4
+                    ; and v2.b16, v2.b16, v3.b16
+                    ; movz w9, #0x8000, lsl #16
+                    ; dup v3.s4, w9
+                    ; bsl v2.b16, v0.b16, v3.b16
+                    ; orr V(d).b16, v2.b16, v2.b16
+                );
+            }
+            Pxor => asm!(self.ops; eor V(d).b16, V(d).b16, V(s).b16),
+            Por => asm!(self.ops; orr V(d).b16, V(d).b16, V(s).b16),
+            Pand => asm!(self.ops; and V(d).b16, V(d).b16, V(s).b16),
+            Pandn => asm!(self.ops; bic V(d).b16, V(s).b16, V(d).b16),
+            Paddb => asm!(self.ops; add V(d).b16, V(d).b16, V(s).b16),
+            Paddw => asm!(self.ops; add V(d).h8, V(d).h8, V(s).h8),
+            Paddd => asm!(self.ops; add V(d).s4, V(d).s4, V(s).s4),
+            Psubb => asm!(self.ops; sub V(d).b16, V(d).b16, V(s).b16),
+            Psubw => asm!(self.ops; sub V(d).h8, V(d).h8, V(s).h8),
+            Psubd => asm!(self.ops; sub V(d).s4, V(d).s4, V(s).s4),
+            Pmullw => asm!(self.ops; mul V(d).h8, V(d).h8, V(s).h8),
+            Pmulhw => asm!(self.ops;
+                smull v0.s4, V(d).h4, V(s).h4
+                ; smull2 v2.s4, V(d).h8, V(s).h8
+                ; shrn V(d).h4, v0.s4, #16
+                ; shrn2 V(d).h8, v2.s4, #16
+            ),
+            Pmulhuw => asm!(self.ops;
+                umull v0.s4, V(d).h4, V(s).h4
+                ; umull2 v2.s4, V(d).h8, V(s).h8
+                ; shrn V(d).h4, v0.s4, #16
+                ; shrn2 V(d).h8, v2.s4, #16
+            ),
+            Pmaddwd => asm!(self.ops;
+                smull v0.s4, V(d).h4, V(s).h4
+                ; smull2 v2.s4, V(d).h8, V(s).h8
+                ; addp V(d).s4, v0.s4, v2.s4
+            ),
+            Pcmpeqb => asm!(self.ops; cmeq V(d).b16, V(d).b16, V(s).b16),
+            Pcmpgtw => asm!(self.ops; cmgt V(d).h8, V(d).h8, V(s).h8),
+            Punpcklbw => asm!(self.ops; zip1 V(d).b16, V(d).b16, V(s).b16),
+            Punpcklwd => asm!(self.ops; zip1 V(d).h8, V(d).h8, V(s).h8),
+            Punpckldq => asm!(self.ops; zip1 V(d).s4, V(d).s4, V(s).s4),
+            Punpckhbw => asm!(self.ops; zip2 V(d).b16, V(d).b16, V(s).b16),
+            Punpckhwd => asm!(self.ops; zip2 V(d).h8, V(d).h8, V(s).h8),
+            Punpckhdq => asm!(self.ops; zip2 V(d).s4, V(d).s4, V(s).s4),
+            Packuswb => asm!(self.ops;
+                sqxtun v0.b8, V(d).h8
+                ; sqxtun2 v0.b16, V(s).h8
+                ; orr V(d).b16, v0.b16, v0.b16
+            ),
+            Packsswb => asm!(self.ops;
+                sqxtn v0.b8, V(d).h8
+                ; sqxtn2 v0.b16, V(s).h8
+                ; orr V(d).b16, v0.b16, v0.b16
+            ),
+            Packssdw => asm!(self.ops;
+                sqxtn v0.h4, V(d).s4
+                ; sqxtn2 v0.h8, V(s).s4
+                ; orr V(d).b16, v0.b16, v0.b16
+            ),
+            Psrlw | Psrld | Psrlq | Psllw | Pslld | Psllq => {
+                self.flush_flags();
+                let limit = match op {
+                    Psrlw | Psllw => 16u32,
+                    Psrld | Pslld => 32u32,
+                    Psrlq | Psllq => 64u32,
+                    _ => unreachable!(),
+                };
+                let zero_lbl = self.ops.new_dynamic_label();
+                let done_lbl = self.ops.new_dynamic_label();
+                asm!(self.ops;
+                    fmov x9, D(s)
+                    ; cmp x9, limit
+                    ; b.hs =>zero_lbl
+                );
+                match op {
+                    Psrlw => asm!(self.ops;
+                        neg w9, w9
+                        ; dup v0.h8, w9
+                        ; ushl V(d).h8, V(d).h8, v0.h8
+                    ),
+                    Psrld => asm!(self.ops;
+                        neg w9, w9
+                        ; dup v0.s4, w9
+                        ; ushl V(d).s4, V(d).s4, v0.s4
+                    ),
+                    Psrlq => asm!(self.ops;
+                        neg x9, x9
+                        ; dup v0.d2, x9
+                        ; ushl V(d).d2, V(d).d2, v0.d2
+                    ),
+                    Psllw => asm!(self.ops;
+                        dup v0.h8, w9
+                        ; ushl V(d).h8, V(d).h8, v0.h8
+                    ),
+                    Pslld => asm!(self.ops;
+                        dup v0.s4, w9
+                        ; ushl V(d).s4, V(d).s4, v0.s4
+                    ),
+                    Psllq => asm!(self.ops;
+                        dup v0.d2, x9
+                        ; ushl V(d).d2, V(d).d2, v0.d2
+                    ),
+                    _ => unreachable!(),
+                }
+                asm!(self.ops;
+                    b =>done_lbl
+                    ; =>zero_lbl
+                    ; movi V(d).b16, #0
+                    ; =>done_lbl
+                );
+            }
+            Psraw => {
+                self.flush_flags();
+                asm!(self.ops;
+                    fmov x9, D(s)
+                    ; movz x10, #15
+                    ; cmp x9, x10
+                    ; csel x9, x10, x9, hi
+                    ; neg w9, w9
+                    ; dup v0.h8, w9
+                    ; sshl V(d).h8, V(d).h8, v0.h8
+                );
+            }
+            Psrad => {
+                self.flush_flags();
+                asm!(self.ops;
+                    fmov x9, D(s)
+                    ; movz x10, #31
+                    ; cmp x9, x10
+                    ; csel x9, x10, x9, hi
+                    ; neg w9, w9
+                    ; dup v0.s4, w9
+                    ; sshl V(d).s4, V(d).s4, v0.s4
+                );
+            }
+        }
+    }
+
+    fn emit_xmm_shift_imm(&mut self, op: XmmShiftImmOp, dst: A64Vec, imm: u8) {
+        use XmmShiftImmOp::*;
+        let d = dst.raw();
+        let c = u32::from(imm);
+        match op {
+            Psrlw => {
+                if c >= 16 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    asm!(self.ops; ushr V(d).h8, V(d).h8, c);
+                }
+            }
+            Psrld => {
+                if c >= 32 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    asm!(self.ops; ushr V(d).s4, V(d).s4, c);
+                }
+            }
+            Psrlq => {
+                if c >= 64 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    asm!(self.ops; ushr V(d).d2, V(d).d2, c);
+                }
+            }
+            Psllw => {
+                if c >= 16 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    asm!(self.ops; shl V(d).h8, V(d).h8, c);
+                }
+            }
+            Pslld => {
+                if c >= 32 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    asm!(self.ops; shl V(d).s4, V(d).s4, c);
+                }
+            }
+            Psllq => {
+                if c >= 64 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    asm!(self.ops; shl V(d).d2, V(d).d2, c);
+                }
+            }
+            Psraw => {
+                if c > 0 {
+                    let clamped = c.min(15);
+                    asm!(self.ops; sshr V(d).h8, V(d).h8, clamped);
+                }
+            }
+            Psrad => {
+                if c > 0 {
+                    let clamped = c.min(31);
+                    asm!(self.ops; sshr V(d).s4, V(d).s4, clamped);
+                }
+            }
+            Pslldq => {
+                if c >= 16 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    let idx = 16 - c;
+                    asm!(self.ops;
+                        movi v0.b16, #0
+                        ; ext V(d).b16, v0.b16, V(d).b16, idx
+                    );
+                }
+            }
+            Psrldq => {
+                if c >= 16 {
+                    asm!(self.ops; movi V(d).b16, #0);
+                } else if c > 0 {
+                    asm!(self.ops;
+                        movi v0.b16, #0
+                        ; ext V(d).b16, V(d).b16, v0.b16, c
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_xmm(&mut self, op: XmmOp, fault_ip: u32, next_ip: u32, smc_step_refund: i32) {
+        debug_assert!(self.uses_xmm);
+        match op {
+            XmmOp::Mov128RegReg { dst, src } => {
+                let (d, s) = (A64Vec::from_xmm(dst).raw(), A64Vec::from_xmm(src).raw());
+                asm!(self.ops; orr V(d).b16, V(s).b16, V(s).b16);
+            }
+            XmmOp::Mov128RegMem { dst, addr } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Oword,
+                    fault_ip,
+                    ReadDest::Simd128(A64Vec::from_xmm(dst)),
+                );
+            }
+            XmmOp::Mov128MemReg { addr, src } => {
+                self.emit_mem_write(
+                    addr,
+                    AccessWidth::Oword,
+                    fault_ip,
+                    Some(next_ip),
+                    smc_step_refund,
+                    WriteSrc::Simd128(A64Vec::from_xmm(src)),
+                );
+            }
+            XmmOp::MovdXmmR32 { dst, src } => {
+                let (d, s) = (A64Vec::from_xmm(dst).raw(), A64Reg::from_guest(src).raw());
+                asm!(self.ops; fmov S(d), W(s));
+            }
+            XmmOp::MovdR32Xmm { dst, src } => {
+                let (d, s) = (A64Reg::from_guest(dst).raw(), A64Vec::from_xmm(src).raw());
+                asm!(self.ops; fmov W(d), S(s));
+            }
+            XmmOp::MovdXmmMem32 { dst, addr } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Dword,
+                    fault_ip,
+                    ReadDest::Simd32(A64Vec::from_xmm(dst)),
+                );
+            }
+            XmmOp::MovdMem32Xmm { addr, src } => {
+                self.emit_mem_write(
+                    addr,
+                    AccessWidth::Dword,
+                    fault_ip,
+                    Some(next_ip),
+                    smc_step_refund,
+                    WriteSrc::Simd32(A64Vec::from_xmm(src)),
+                );
+            }
+            XmmOp::MovqXmmXmm { dst, src } => {
+                let (d, s) = (A64Vec::from_xmm(dst).raw(), A64Vec::from_xmm(src).raw());
+                asm!(self.ops; fmov D(d), D(s));
+            }
+            XmmOp::MovqXmmMem64 { dst, addr } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Qword,
+                    fault_ip,
+                    ReadDest::Simd64(A64Vec::from_xmm(dst)),
+                );
+            }
+            XmmOp::MovqMem64Xmm { addr, src } => {
+                self.emit_mem_write(
+                    addr,
+                    AccessWidth::Qword,
+                    fault_ip,
+                    Some(next_ip),
+                    smc_step_refund,
+                    WriteSrc::Simd64(A64Vec::from_xmm(src)),
+                );
+            }
+            XmmOp::AluReg { op, dst, src } => {
+                self.emit_xmm_alu_rr(op, A64Vec::from_xmm(dst), A64Vec::from_xmm(src));
+            }
+            XmmOp::AluMem { op, dst, addr } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Oword,
+                    fault_ip,
+                    ReadDest::XmmAlu128(op, A64Vec::from_xmm(dst)),
+                );
+            }
+            XmmOp::ShiftImm { op, dst, imm } => {
+                self.emit_xmm_shift_imm(op, A64Vec::from_xmm(dst), imm);
+            }
+        }
+    }
+
+    fn emit_mem_read(&mut self, addr: MemAddr, width: AccessWidth, fault_ip: u32, dest: ReadDest) {
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
         self.emit_eval_addr(A64Reg::W0, addr);
         self.emit_tlb_probe_clean(width, false, slow);
         match (width, dest) {
-            (Width::Byte, ReadDest::Gpr32(dst)) => {
+            (AccessWidth::Byte, ReadDest::Gpr32(dst)) => {
                 asm!(self.ops; ldrb W(dst.raw()), [x10, x1]);
             }
-            (Width::Word, ReadDest::Gpr32(dst)) => {
+            (AccessWidth::Word, ReadDest::Gpr32(dst)) => {
                 asm!(self.ops; ldrh W(dst.raw()), [x10, x1]);
             }
-            (Width::Dword, ReadDest::Gpr32(dst)) => {
+            (AccessWidth::Dword, ReadDest::Gpr32(dst)) => {
                 asm!(self.ops; ldr W(dst.raw()), [x10, x1]);
             }
-            (Width::Dword, ReadDest::Simd32(dst)) => {
-                // `ldr S(d)` zeroes upper 96 bits -> exact match for `movd mm, m32`.
+            (AccessWidth::Dword, ReadDest::Simd32(dst)) => {
+                // `ldr S(d)` zeroes upper 96 bits -> exact match for `movd mm/xmm, m32`.
                 asm!(self.ops; ldr S(dst.raw()), [x10, x1]);
             }
-            (Width::Qword, ReadDest::Simd64(dst)) => {
+            (AccessWidth::Qword, ReadDest::Simd64(dst)) => {
+                // `ldr D(d)` zeroes upper 64 bits -> exact match for `movq mm/xmm, m64`.
                 asm!(self.ops; ldr D(dst.raw()), [x10, x1]);
             }
-            (Width::Qword, ReadDest::SimdOp64(op, dst)) => {
+            (AccessWidth::Oword, ReadDest::Simd128(dst)) => {
+                asm!(self.ops; ldr Q(dst.raw()), [x10, x1]);
+            }
+            (AccessWidth::Qword, ReadDest::SimdOp64(op, dst)) => {
                 asm!(self.ops; ldr d1, [x10, x1]);
                 self.emit_simd_rr(op, dst, A64Vec::V1);
+            }
+            (AccessWidth::Oword, ReadDest::XmmAlu128(op, dst)) => {
+                asm!(self.ops; ldr q1, [x10, x1]);
+                self.emit_xmm_alu_rr(op, dst, A64Vec::V1);
             }
             _ => unreachable!("matched width/dest"),
         }
@@ -850,7 +1250,7 @@ impl RegionCompiler {
     fn emit_mem_write(
         &mut self,
         addr: MemAddr,
-        width: Width,
+        width: AccessWidth,
         fault_ip: u32,
         smc_next_ip: Option<u32>,
         smc_step_refund: i32,
@@ -862,23 +1262,26 @@ impl RegionCompiler {
         self.emit_eval_addr(A64Reg::W0, addr);
         self.emit_tlb_probe_clean(width, true, slow);
         match (width, src) {
-            (Width::Dword, WriteSrc::Gpr32(reg)) => {
+            (AccessWidth::Dword, WriteSrc::Gpr32(reg)) => {
                 asm!(self.ops; str W(reg.raw()), [x10, x1]);
             }
-            (Width::Dword, WriteSrc::Imm32(imm)) => {
+            (AccessWidth::Dword, WriteSrc::Imm32(imm)) => {
                 self.emit_mov_w(9, imm);
                 asm!(self.ops; str w9, [x10, x1]);
             }
-            (Width::Dword, WriteSrc::Simd32(vec)) => {
+            (AccessWidth::Dword, WriteSrc::Simd32(vec)) => {
                 asm!(self.ops; str S(vec.raw()), [x10, x1]);
             }
-            (Width::Qword, WriteSrc::Simd64(vec)) => {
+            (AccessWidth::Qword, WriteSrc::Simd64(vec)) => {
                 asm!(self.ops; str D(vec.raw()), [x10, x1]);
             }
-            (Width::Byte, WriteSrc::Gpr32(reg)) => {
+            (AccessWidth::Oword, WriteSrc::Simd128(vec)) => {
+                asm!(self.ops; str Q(vec.raw()), [x10, x1]);
+            }
+            (AccessWidth::Byte, WriteSrc::Gpr32(reg)) => {
                 asm!(self.ops; strb W(reg.raw()), [x10, x1]);
             }
-            (Width::Word, WriteSrc::Gpr32(reg)) => {
+            (AccessWidth::Word, WriteSrc::Gpr32(reg)) => {
                 asm!(self.ops; strh W(reg.raw()), [x10, x1]);
             }
             _ => unreachable!("matched width/src"),
@@ -908,7 +1311,7 @@ impl RegionCompiler {
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
         self.emit_eval_addr(A64Reg::W0, addr);
-        self.emit_tlb_probe_clean(Width::Dword, true, slow);
+        self.emit_tlb_probe_clean(AccessWidth::Dword, true, slow);
         asm!(self.ops; ldr w9, [x10, x1]);
         match kind {
             Rmw32Kind::Add(src) => {
@@ -997,7 +1400,7 @@ impl RegionCompiler {
             MicroOp::MovR32Mem32 { dst, addr } => {
                 self.emit_mem_read(
                     addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     fault_ip,
                     ReadDest::Gpr32(A64Reg::from_guest(dst)),
                 );
@@ -1005,7 +1408,7 @@ impl RegionCompiler {
             MicroOp::MovMem32R32 { addr, src } => {
                 self.emit_mem_write(
                     addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     fault_ip,
                     Some(next_ip),
                     smc_step_refund,
@@ -1015,7 +1418,7 @@ impl RegionCompiler {
             MicroOp::MovMem32Imm { addr, imm } => {
                 self.emit_mem_write(
                     addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     fault_ip,
                     Some(next_ip),
                     smc_step_refund,
@@ -1025,7 +1428,7 @@ impl RegionCompiler {
             MicroOp::MovzxR32Mem8 { dst, addr } => {
                 self.emit_mem_read(
                     addr,
-                    Width::Byte,
+                    AccessWidth::Byte,
                     fault_ip,
                     ReadDest::Gpr32(A64Reg::from_guest(dst)),
                 );
@@ -1033,7 +1436,7 @@ impl RegionCompiler {
             MicroOp::MovzxR32Mem16 { dst, addr } => {
                 self.emit_mem_read(
                     addr,
-                    Width::Word,
+                    AccessWidth::Word,
                     fault_ip,
                     ReadDest::Gpr32(A64Reg::from_guest(dst)),
                 );
@@ -1047,7 +1450,7 @@ impl RegionCompiler {
                 let esp_addr = MemAddr::new(Some(RegSlot::ESP), None, 1, 0).unwrap();
                 self.emit_mem_write(
                     esp_addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     fault_ip,
                     Some(next_ip),
                     smc_step_refund,
@@ -1058,7 +1461,7 @@ impl RegionCompiler {
                 let esp_addr = MemAddr::new(Some(RegSlot::ESP), None, 1, 0).unwrap();
                 self.emit_mem_read(
                     esp_addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     fault_ip,
                     ReadDest::Gpr32(A64Reg::W9),
                 );
@@ -1070,67 +1473,70 @@ impl RegionCompiler {
                 );
             }
             MicroOp::MovdMmR32 { dst, src } => {
-                let (d, s) = (A64Vec::from_guest(dst).raw(), A64Reg::from_guest(src).raw());
+                let (d, s) = (A64Vec::from_mmx(dst).raw(), A64Reg::from_guest(src).raw());
                 // `fmov S(d), W(s)` zero-extends into upper 96 bits of V(d)!
                 asm!(self.ops; fmov S(d), W(s));
             }
             MicroOp::MovdR32Mm { dst, src } => {
-                let (d, s) = (A64Reg::from_guest(dst).raw(), A64Vec::from_guest(src).raw());
+                let (d, s) = (A64Reg::from_guest(dst).raw(), A64Vec::from_mmx(src).raw());
                 asm!(self.ops; fmov W(d), S(s));
             }
             MicroOp::MovdMmMem32 { dst, addr } => {
                 self.emit_mem_read(
                     addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     fault_ip,
-                    ReadDest::Simd32(A64Vec::from_guest(dst)),
+                    ReadDest::Simd32(A64Vec::from_mmx(dst)),
                 );
             }
             MicroOp::MovdMem32Mm { addr, src } => {
                 self.emit_mem_write(
                     addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     fault_ip,
                     Some(next_ip),
                     smc_step_refund,
-                    WriteSrc::Simd32(A64Vec::from_guest(src)),
+                    WriteSrc::Simd32(A64Vec::from_mmx(src)),
                 );
             }
             MicroOp::MovqMmMm { dst, src } => {
-                let (d, s) = (A64Vec::from_guest(dst).raw(), A64Vec::from_guest(src).raw());
+                let (d, s) = (A64Vec::from_mmx(dst).raw(), A64Vec::from_mmx(src).raw());
                 asm!(self.ops; fmov D(d), D(s));
             }
             MicroOp::MovqMmMem64 { dst, addr } => {
                 self.emit_mem_read(
                     addr,
-                    Width::Qword,
+                    AccessWidth::Qword,
                     fault_ip,
-                    ReadDest::Simd64(A64Vec::from_guest(dst)),
+                    ReadDest::Simd64(A64Vec::from_mmx(dst)),
                 );
             }
             MicroOp::MovqMem64Mm { addr, src } => {
                 self.emit_mem_write(
                     addr,
-                    Width::Qword,
+                    AccessWidth::Qword,
                     fault_ip,
                     Some(next_ip),
                     smc_step_refund,
-                    WriteSrc::Simd64(A64Vec::from_guest(src)),
+                    WriteSrc::Simd64(A64Vec::from_mmx(src)),
                 );
             }
             MicroOp::SimdMmMm { op, dst, src } => {
-                self.emit_simd_rr(op, A64Vec::from_guest(dst), A64Vec::from_guest(src));
+                self.emit_simd_rr(op, A64Vec::from_mmx(dst), A64Vec::from_mmx(src));
             }
             MicroOp::SimdMmMem { op, dst, addr } => {
                 self.emit_mem_read(
                     addr,
-                    Width::Qword,
+                    AccessWidth::Qword,
                     fault_ip,
-                    ReadDest::SimdOp64(op, A64Vec::from_guest(dst)),
+                    ReadDest::SimdOp64(op, A64Vec::from_mmx(dst)),
                 );
             }
             MicroOp::SimdMmImm { op, dst, imm } => {
-                self.emit_simd_imm(op, A64Vec::from_guest(dst), imm);
+                self.emit_simd_imm(op, A64Vec::from_mmx(dst), imm);
+            }
+            MicroOp::Xmm(xmm_op) => {
+                self.emit_xmm(xmm_op, fault_ip, next_ip, smc_step_refund);
             }
             MicroOp::BinR32R32 {
                 op,
@@ -1255,7 +1661,12 @@ impl RegionCompiler {
                 addr,
                 flags,
             } => {
-                self.emit_mem_read(addr, Width::Dword, fault_ip, ReadDest::Gpr32(A64Reg::W9));
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Dword,
+                    fault_ip,
+                    ReadDest::Gpr32(A64Reg::W9),
+                );
                 let d = A64Reg::from_guest(dst).raw();
                 match op {
                     AddSubOp::Add => {
@@ -1314,7 +1725,12 @@ impl RegionCompiler {
                 self.host_flags = A64Flags::Sub;
             }
             MicroOp::CmpR32Mem32 { lhs, addr } => {
-                self.emit_mem_read(addr, Width::Dword, fault_ip, ReadDest::Gpr32(A64Reg::W9));
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Dword,
+                    fault_ip,
+                    ReadDest::Gpr32(A64Reg::W9),
+                );
                 let l = A64Reg::from_guest(lhs).raw();
                 asm!(self.ops;
                     eor w15, W(l), w9
@@ -1503,13 +1919,18 @@ impl RegionCompiler {
                 );
             }
             Operand::Mem(addr, width) => {
-                self.emit_mem_read(addr, width, fault_ip, ReadDest::Gpr32(A64Reg::W9));
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::from_width(width),
+                    fault_ip,
+                    ReadDest::Gpr32(A64Reg::W9),
+                );
             }
             Operand::Imm(v, _) => {
                 self.emit_mov_w(9, v as u32);
             }
             Operand::Mmx(slot) => {
-                let s = A64Vec::from_guest(slot).raw();
+                let s = A64Vec::from_mmx(slot).raw();
                 asm!(self.ops; fmov w9, S(s));
             }
         }
@@ -1528,19 +1949,36 @@ impl RegionCompiler {
                     fault_ip,
                     dest,
                 } => {
-                    let helper = helper_read as *const () as usize as u64;
-                    asm!(self.ops;
-                        =>slow_label
-                        ; mov w1, w0
-                    );
-                    self.emit_mov_w(2, width.bytes() as u32);
-                    self.emit_mov_w(3, fault_ip);
-                    self.emit_mov_x(9, helper);
-                    asm!(self.ops;
-                        bl =>self.trampoline_io
-                        ; ldr w9, [x27, off_status]
-                        ; cbnz w9, =>self.epilogue
-                    );
+                    let off_xmm_scratch = OFF_XMM_SCRATCH as u32;
+                    if width == AccessWidth::Oword {
+                        let helper = helper_read128 as *const () as usize as u64;
+                        asm!(self.ops;
+                            =>slow_label
+                            ; mov w1, w0
+                        );
+                        self.emit_mov_w(2, fault_ip);
+                        asm!(self.ops; movz x3, #0);
+                        self.emit_mov_x(9, helper);
+                        asm!(self.ops;
+                            bl =>self.trampoline_io
+                            ; ldr w9, [x27, off_status]
+                            ; cbnz w9, =>self.epilogue
+                        );
+                    } else {
+                        let helper = helper_read as *const () as usize as u64;
+                        asm!(self.ops;
+                            =>slow_label
+                            ; mov w1, w0
+                        );
+                        self.emit_mov_w(2, width.bytes() as u32);
+                        self.emit_mov_w(3, fault_ip);
+                        self.emit_mov_x(9, helper);
+                        asm!(self.ops;
+                            bl =>self.trampoline_io
+                            ; ldr w9, [x27, off_status]
+                            ; cbnz w9, =>self.epilogue
+                        );
+                    }
                     match dest {
                         ReadDest::Gpr32(dst) => {
                             if dst != A64Reg::W0 {
@@ -1553,9 +1991,16 @@ impl RegionCompiler {
                         ReadDest::Simd64(dst) => {
                             asm!(self.ops; fmov D(dst.raw()), x0);
                         }
+                        ReadDest::Simd128(dst) => {
+                            asm!(self.ops; ldr Q(dst.raw()), [x27, off_xmm_scratch]);
+                        }
                         ReadDest::SimdOp64(op, dst) => {
                             asm!(self.ops; fmov d1, x0);
                             self.emit_simd_rr(op, dst, A64Vec::V1);
+                        }
+                        ReadDest::XmmAlu128(op, dst) => {
+                            asm!(self.ops; ldr q1, [x27, off_xmm_scratch]);
+                            self.emit_xmm_alu_rr(op, dst, A64Vec::V1);
                         }
                     }
                     asm!(self.ops; b =>done_label);
@@ -1569,29 +2014,53 @@ impl RegionCompiler {
                     smc_step_refund,
                     src,
                 } => {
-                    let width_and_ip = (u64::from(fault_ip) << 32) | (width.bytes() as u64);
-                    let helper = helper_write as *const () as usize as u64;
-                    asm!(self.ops;
-                        =>slow_label
-                        ; mov w1, w0
-                    );
-                    self.emit_mov_x(2, width_and_ip);
-                    match src {
-                        WriteSrc::Gpr32(reg) => asm!(self.ops; mov w3, W(reg.raw())),
-                        WriteSrc::Imm32(imm) => self.emit_mov_w(3, imm),
-                        WriteSrc::Simd32(vec) => asm!(self.ops; fmov w3, S(vec.raw())),
-                        WriteSrc::Simd64(vec) => asm!(self.ops; fmov x3, D(vec.raw())),
-                    }
                     let ok_label = self.ops.new_dynamic_label();
                     let err_label = self.ops.new_dynamic_label();
-                    self.emit_mov_x(9, helper);
-                    asm!(self.ops;
-                        bl =>self.trampoline_io
-                        ; ldr w9, [x27, off_status]
-                        ; cbz w9, =>ok_label
-                        ; cmp w9, STATUS_SMC
-                        ; b.ne =>err_label
-                    );
+                    if width == AccessWidth::Oword {
+                        let WriteSrc::Simd128(vec) = src else {
+                            unreachable!("128-bit write requires Simd128 source");
+                        };
+                        let off_xmm_scratch = OFF_XMM_SCRATCH as u32;
+                        let helper = helper_write128 as *const () as usize as u64;
+                        asm!(self.ops;
+                            =>slow_label
+                            ; str Q(vec.raw()), [x27, off_xmm_scratch]
+                            ; mov w1, w0
+                        );
+                        self.emit_mov_w(2, fault_ip);
+                        asm!(self.ops; movz x3, #0);
+                        self.emit_mov_x(9, helper);
+                        asm!(self.ops;
+                            bl =>self.trampoline_io
+                            ; ldr w9, [x27, off_status]
+                            ; cbz w9, =>ok_label
+                            ; cmp w9, STATUS_SMC
+                            ; b.ne =>err_label
+                        );
+                    } else {
+                        let width_and_ip = (u64::from(fault_ip) << 32) | (width.bytes() as u64);
+                        let helper = helper_write as *const () as usize as u64;
+                        asm!(self.ops;
+                            =>slow_label
+                            ; mov w1, w0
+                        );
+                        self.emit_mov_x(2, width_and_ip);
+                        match src {
+                            WriteSrc::Gpr32(reg) => asm!(self.ops; mov w3, W(reg.raw())),
+                            WriteSrc::Imm32(imm) => self.emit_mov_w(3, imm),
+                            WriteSrc::Simd32(vec) => asm!(self.ops; fmov w3, S(vec.raw())),
+                            WriteSrc::Simd64(vec) => asm!(self.ops; fmov x3, D(vec.raw())),
+                            WriteSrc::Simd128(_) => unreachable!("128-bit handled above"),
+                        }
+                        self.emit_mov_x(9, helper);
+                        asm!(self.ops;
+                            bl =>self.trampoline_io
+                            ; ldr w9, [x27, off_status]
+                            ; cbz w9, =>ok_label
+                            ; cmp w9, STATUS_SMC
+                            ; b.ne =>err_label
+                        );
+                    }
                     if smc_step_refund != 0 {
                         let refund = smc_step_refund as u32;
                         asm!(self.ops; add x28, x28, refund);
@@ -1741,8 +2210,8 @@ pub(super) fn compile_region(
     region_blocks: &[(u32, BlockId)],
     all_blocks: &[CompiledBlock],
 ) -> Result<JitRegion> {
-    let mut compiler = RegionCompiler::new()?;
     let plan = RegionPlan::build(region_blocks, all_blocks);
+    let mut compiler = RegionCompiler::new(plan.uses_xmm)?;
     let mut block_labels: HashMap<u32, (DynamicLabel, bool)> =
         HashMap::with_capacity(region_blocks.len());
     let mut trap_messages: Vec<Box<str>> = Vec::new();
@@ -1913,7 +2382,7 @@ pub(super) fn compile_region(
                 let esp_addr = MemAddr::new(Some(RegSlot::ESP), None, 1, 0).unwrap();
                 compiler.emit_mem_write(
                     esp_addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     term_ip,
                     Some(*target_ip),
                     0,
@@ -1934,7 +2403,7 @@ pub(super) fn compile_region(
                 let esp_addr = MemAddr::new(Some(RegSlot::ESP), None, 1, 0).unwrap();
                 compiler.emit_mem_write(
                     esp_addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     term_ip,
                     None,
                     0,
@@ -1948,7 +2417,7 @@ pub(super) fn compile_region(
                 let esp_addr = MemAddr::new(Some(RegSlot::ESP), None, 1, 0).unwrap();
                 compiler.emit_mem_read(
                     esp_addr,
-                    Width::Dword,
+                    AccessWidth::Dword,
                     term_ip,
                     ReadDest::Gpr32(A64Reg::W9),
                 );

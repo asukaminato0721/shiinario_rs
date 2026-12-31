@@ -37,6 +37,34 @@ impl Width {
     }
 }
 
+/// Memory access width for JIT TLB probes (includes 128-bit XMM loads/stores).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum AccessWidth {
+    Byte = 1,
+    Word = 2,
+    Dword = 4,
+    Qword = 8,
+    Oword = 16,
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl AccessWidth {
+    #[inline(always)]
+    pub const fn bytes(self) -> usize {
+        self as usize
+    }
+    #[inline(always)]
+    pub const fn from_width(width: Width) -> Self {
+        match width {
+            Width::Byte => Self::Byte,
+            Width::Word => Self::Word,
+            Width::Dword => Self::Dword,
+            Width::Qword => Self::Qword,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SegmentId(usize);
 
@@ -381,6 +409,35 @@ impl<'a> Memory<'a> {
     }
 
     #[inline(always)]
+    pub fn read_u128(&mut self, address: u32) -> Result<u128> {
+        let page = address >> PAGE_SHIFT;
+        let entry = self.tlb[tlb_index(page)];
+        if entry.page == page {
+            let offset = address.wrapping_sub(entry.seg_base) as usize;
+            let seg_len = entry.seg_len as usize;
+            if offset <= seg_len && 16 <= seg_len - offset {
+                let mut bytes = [0u8; 16];
+                // SAFETY: `TlbEntry` invariant guarantees `host_ptr` points to a live
+                // buffer of `seg_len` bytes and `offset + 16 <= seg_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        entry.host_ptr.add(offset),
+                        bytes.as_mut_ptr(),
+                        16,
+                    );
+                }
+                return Ok(u128::from_le_bytes(bytes));
+            }
+        }
+        let hi_addr = address
+            .checked_add(8)
+            .context("native x86 128-bit memory address overflow")?;
+        let lo = self.read_u64(address)?;
+        let hi = self.read_u64(hi_addr)?;
+        Ok(u128::from(lo) | (u128::from(hi) << 64))
+    }
+
+    #[inline(always)]
     pub fn read(&mut self, address: u32, width: Width) -> Result<u64> {
         match width {
             Width::Byte => self.read_u8(address).map(u64::from),
@@ -462,6 +519,33 @@ impl<'a> Memory<'a> {
     }
 
     #[inline(always)]
+    pub fn write_u128(&mut self, address: u32, value: u128) -> Result<()> {
+        let page = address >> PAGE_SHIFT;
+        let entry = self.tlb[tlb_index(page)];
+        if entry.page == page && entry.fast_writable != 0 {
+            let offset = address.wrapping_sub(entry.seg_base) as usize;
+            let seg_len = entry.seg_len as usize;
+            if offset <= seg_len && 16 <= seg_len - offset {
+                let bytes = value.to_le_bytes();
+                // SAFETY: `fast_writable != 0` guarantees `Owned` non-executable storage
+                // with mutable `host_ptr` valid for `seg_len` bytes and `offset + 16 <= seg_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.host_ptr.add(offset), 16);
+                }
+                if entry.writable == 0 {
+                    self.segments[entry.seg_index as usize].mark_dirty(offset, 16);
+                }
+                return Ok(());
+            }
+        }
+        let hi_addr = address
+            .checked_add(8)
+            .context("native x86 128-bit memory address overflow")?;
+        self.write_u64(address, value as u64)?;
+        self.write_u64(hi_addr, (value >> 64) as u64)
+    }
+
+    #[inline(always)]
     pub fn write(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
         match width {
             Width::Byte => self.write_u8(address, value as u8),
@@ -524,6 +608,16 @@ impl<'a> Memory<'a> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn write_for_jit(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
         self.write_slow_inner(address, width, value, DirtyPolicy::PromoteWholeVm)
+    }
+
+    /// Slow-path 128-bit write invoked from JIT code.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub fn write_u128_for_jit(&mut self, address: u32, value: u128) -> Result<()> {
+        let hi_addr = address
+            .checked_add(8)
+            .context("native x86 128-bit memory address overflow")?;
+        self.write_for_jit(address, Width::Qword, value as u64)?;
+        self.write_for_jit(hi_addr, Width::Qword, (value >> 64) as u64)
     }
 
     /// Bulk forward copy for REP MOVS when both ranges lie in non-overlapping,

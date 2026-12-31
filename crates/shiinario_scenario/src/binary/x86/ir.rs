@@ -52,6 +52,11 @@ impl XmmSlot {
     pub const fn index(self) -> usize {
         self.0 as usize
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
 }
 
 /// Identifier of a compiled basic block in `CodeCache::blocks`.
@@ -243,6 +248,9 @@ pub(super) enum SimdOp {
     Pmullw,
     Pmulhw,
     Pmulhuw,
+    Pmaddwd,
+    Pcmpeqb,
+    Pcmpgtw,
     Punpcklbw,
     Punpcklwd,
     Punpckldq,
@@ -291,28 +299,10 @@ pub(super) enum ShiftOp {
     Ror,
 }
 
+/// 128-bit XMM ALU / conversion / shuffle / shift operation (`dst: XmmSlot`, `src: Xmm | Mem128`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum MmxExtraOp {
-    Pcmpeqb,
-    Pcmpgtw,
-    Pmaddwd,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum XmmOperand {
-    Xmm(XmmSlot),
-    Mem128(MemAddr),
-    Mem64(MemAddr),
-    Mem32(MemAddr),
-    Reg32(RegSlot),
-    Imm(u8),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum XmmOp {
-    Mov128,
-    Movd,
-    Movq,
+#[repr(u8)]
+pub(super) enum XmmAluOp {
     Addps,
     Subps,
     Mulps,
@@ -354,8 +344,82 @@ pub(super) enum XmmOp {
     Psllq,
     Psraw,
     Psrad,
+}
+
+/// 128-bit XMM immediate shift operation (`dst: XmmSlot`, `imm: u8`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum XmmShiftImmOp {
+    Psrlw,
+    Psrld,
+    Psrlq,
+    Psllw,
+    Pslld,
+    Psllq,
+    Psraw,
+    Psrad,
     Pslldq,
     Psrldq,
+}
+
+/// Safe-by-construction 128-bit SSE/SSE2 XMM micro-operation.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum XmmOp {
+    Mov128RegReg {
+        dst: XmmSlot,
+        src: XmmSlot,
+    },
+    Mov128RegMem {
+        dst: XmmSlot,
+        addr: MemAddr,
+    },
+    Mov128MemReg {
+        addr: MemAddr,
+        src: XmmSlot,
+    },
+    MovdXmmR32 {
+        dst: XmmSlot,
+        src: RegSlot,
+    },
+    MovdR32Xmm {
+        dst: RegSlot,
+        src: XmmSlot,
+    },
+    MovdXmmMem32 {
+        dst: XmmSlot,
+        addr: MemAddr,
+    },
+    MovdMem32Xmm {
+        addr: MemAddr,
+        src: XmmSlot,
+    },
+    MovqXmmXmm {
+        dst: XmmSlot,
+        src: XmmSlot,
+    },
+    MovqXmmMem64 {
+        dst: XmmSlot,
+        addr: MemAddr,
+    },
+    MovqMem64Xmm {
+        addr: MemAddr,
+        src: XmmSlot,
+    },
+    AluReg {
+        op: XmmAluOp,
+        dst: XmmSlot,
+        src: XmmSlot,
+    },
+    AluMem {
+        op: XmmAluOp,
+        dst: XmmSlot,
+        addr: MemAddr,
+    },
+    ShiftImm {
+        op: XmmShiftImmOp,
+        dst: XmmSlot,
+        imm: u8,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -508,6 +572,8 @@ pub(super) enum MicroOp {
         dst: MmxSlot,
         imm: u8,
     },
+    // SSE/SSE2 128-bit XMM
+    Xmm(XmmOp),
     // 32-bit ALU with dead-flag elimination
     BinR32R32 {
         op: HotBinOp,
@@ -662,16 +728,6 @@ pub(super) enum ColdOp {
         dst: Operand,
         src: Operand,
         width: IntWidth,
-    },
-    MmxExtra {
-        op: MmxExtraOp,
-        dst: MmxSlot,
-        src: Operand,
-    },
-    Xmm {
-        op: XmmOp,
-        dst: XmmOperand,
-        src: XmmOperand,
     },
     Mul {
         signed: bool,
