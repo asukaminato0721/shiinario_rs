@@ -2,7 +2,7 @@
 use super::ir::{
     BlockId, ColdOp, CompiledBlock, IntWidth, MicroOp, Operand, RegSlot, ShiftOp, Terminator,
 };
-use super::memory::{JitTlbEntry, Memory, Width};
+use super::memory::{JitTlbEntry, Memory, SegCacheEntry, Width};
 use super::{AF, CF, CpuState, FlagState, OF, STEP_LIMIT, zsp_bits};
 use dynasmrt::{AssemblyOffset, ExecutableBuffer};
 use std::marker::PhantomData;
@@ -15,6 +15,8 @@ pub(super) const STATUS_SMC: u32 = 3;
 pub(super) const STATUS_STEP_LIMIT: u32 = 4;
 pub(super) const STATUS_ERROR: u32 = 5;
 
+pub(super) const SEG_CACHE_SLOTS: usize = 9;
+
 /// ABI-stable execution context passed to JIT-compiled regions in `RBX` (x86-64) / `X27` (AArch64).
 #[repr(C, align(16))]
 pub(super) struct JitContext<'a, 'b> {
@@ -22,6 +24,8 @@ pub(super) struct JitContext<'a, 'b> {
     pub mmx: [u64; 8],
     pub xmm: [[u64; 2]; 8],
     pub xmm_scratch: [u64; 2],
+    pub read_seg: [SegCacheEntry; SEG_CACHE_SLOTS],
+    pub write_seg: [SegCacheEntry; SEG_CACHE_SLOTS],
     pub eflags: u32,
     pub status: u32,
     pub steps_remaining: i64,
@@ -33,18 +37,34 @@ pub(super) struct JitContext<'a, 'b> {
     pub memory: *mut Memory<'a>,
     pub error: *mut Option<anyhow::Error>,
     pub code_revision: u64,
+    pub storage_epoch: u64,
     pub cold_ops: *const ColdOp,
     _marker: PhantomData<&'b ()>,
+}
+impl JitContext<'_, '_> {
+    #[inline(always)]
+    fn sync_storage_epoch(&mut self, memory: &Memory<'_>) {
+        if self.storage_epoch != memory.storage_epoch {
+            self.read_seg = [SegCacheEntry::EMPTY; SEG_CACHE_SLOTS];
+            self.write_seg = [SegCacheEntry::EMPTY; SEG_CACHE_SLOTS];
+            self.storage_epoch = memory.storage_epoch;
+        }
+    }
 }
 
 pub(super) const OFF_REGS: i32 = offset_of!(JitContext<'_, '_>, regs) as i32;
 pub(super) const OFF_MMX: i32 = offset_of!(JitContext<'_, '_>, mmx) as i32;
 pub(super) const OFF_XMM: i32 = offset_of!(JitContext<'_, '_>, xmm) as i32;
 pub(super) const OFF_XMM_SCRATCH: i32 = offset_of!(JitContext<'_, '_>, xmm_scratch) as i32;
+#[cfg(target_arch = "x86_64")]
+pub(super) const OFF_READ_SEG: i32 = offset_of!(JitContext<'_, '_>, read_seg) as i32;
+#[cfg(target_arch = "x86_64")]
+pub(super) const OFF_WRITE_SEG: i32 = offset_of!(JitContext<'_, '_>, write_seg) as i32;
 pub(super) const OFF_EFLAGS: i32 = offset_of!(JitContext<'_, '_>, eflags) as i32;
 pub(super) const OFF_STATUS: i32 = offset_of!(JitContext<'_, '_>, status) as i32;
 pub(super) const OFF_STEPS: i32 = offset_of!(JitContext<'_, '_>, steps_remaining) as i32;
 pub(super) const OFF_EXIT_IP: i32 = offset_of!(JitContext<'_, '_>, exit_ip) as i32;
+#[allow(dead_code)]
 pub(super) const OFF_TLB: i32 = offset_of!(JitContext<'_, '_>, tlb) as i32;
 pub(super) const OFF_STACK_PTR: i32 = offset_of!(JitContext<'_, '_>, stack_ptr) as i32;
 
@@ -385,6 +405,7 @@ impl JitRegion {
         let tlb_ptr = memory.jit_tlb_ptr();
         let stack_ptr = memory.stack_ptr();
         let initial_rev = memory.code_revision;
+        let initial_storage_epoch = memory.storage_epoch;
         let mut ctx = JitContext {
             regs: [
                 state.regs[0],
@@ -399,6 +420,8 @@ impl JitRegion {
             mmx: state.mmx,
             xmm: xmm_to_u64_pairs(&state.xmm),
             xmm_scratch: [0; 2],
+            read_seg: [SegCacheEntry::EMPTY; SEG_CACHE_SLOTS],
+            write_seg: [SegCacheEntry::EMPTY; SEG_CACHE_SLOTS],
             eflags: state.flags.materialize(),
             status: STATUS_OK,
             steps_remaining: (STEP_LIMIT.saturating_sub(state.steps)) as i64,
@@ -410,6 +433,7 @@ impl JitRegion {
             memory: std::ptr::from_mut(memory),
             error: std::ptr::from_mut(&mut error_slot),
             code_revision: initial_rev,
+            storage_epoch: initial_storage_epoch,
             cold_ops: self.cold_ops.as_ptr(),
             _marker: PhantomData,
         };
@@ -445,16 +469,20 @@ impl JitRegion {
     }
 }
 
-/// Slow-path memory read called from JIT on TLB miss or flag-bank access.
+/// Slow-path memory read called from JIT on cache miss or flag-bank access.
+/// `width_and_slot` packs `width_bytes | (slot_tag << 8)` where `slot_tag == 0` skips segment cache fill
+/// and `1..=SEG_CACHE_SLOTS` populates `ctx.read_seg[slot_tag - 1]`.
 pub(super) extern "C" fn helper_read(
     ctx_ptr: *mut JitContext<'_, '_>,
     addr: u64,
-    width_bytes: u64,
+    width_and_slot: u64,
     fault_ip: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
-    let Some(width) = Width::from_bytes(width_bytes as usize) else {
+    let width_bytes = (width_and_slot & 0xff) as usize;
+    let slot_tag = ((width_and_slot >> 8) & 0xff) as usize;
+    let Some(width) = Width::from_bytes(width_bytes) else {
         ctx.status = STATUS_ERROR;
         ctx.exit_ip = fault_ip as u32;
         unsafe {
@@ -466,7 +494,16 @@ pub(super) extern "C" fn helper_read(
         return 0;
     };
     match memory.read(addr as u32, width) {
-        Ok(value) => value,
+        Ok(value) => {
+            ctx.sync_storage_epoch(memory);
+            if slot_tag > 0
+                && slot_tag <= SEG_CACHE_SLOTS
+                && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, false)
+            {
+                ctx.read_seg[slot_tag - 1] = entry;
+            }
+            value
+        }
         Err(err) => {
             ctx.status = STATUS_ERROR;
             ctx.exit_ip = fault_ip as u32;
@@ -478,8 +515,8 @@ pub(super) extern "C" fn helper_read(
     }
 }
 
-/// Slow-path memory write called from JIT on TLB miss, CoW promotion, flag access, or SMC.
-/// `width_and_ip` packs `(fault_ip << 32) | width_bytes`.
+/// Slow-path memory write called from JIT on cache miss, CoW promotion, flag access, or SMC.
+/// `width_and_ip` packs `(fault_ip << 32) | (slot_tag << 8) | width_bytes`.
 pub(super) extern "C" fn helper_write(
     ctx_ptr: *mut JitContext<'_, '_>,
     addr: u64,
@@ -488,7 +525,8 @@ pub(super) extern "C" fn helper_write(
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
-    let width_bytes = (width_and_ip & 0xffff_ffff) as usize;
+    let width_bytes = (width_and_ip & 0xff) as usize;
+    let slot_tag = ((width_and_ip >> 8) & 0xff) as usize;
     let fault_ip = (width_and_ip >> 32) as u32;
     let Some(width) = Width::from_bytes(width_bytes) else {
         ctx.status = STATUS_ERROR;
@@ -502,8 +540,14 @@ pub(super) extern "C" fn helper_write(
     };
     match memory.write_for_jit(addr as u32, width, value) {
         Ok(()) => {
+            ctx.sync_storage_epoch(memory);
             if memory.code_revision != ctx.code_revision {
                 ctx.status = STATUS_SMC;
+            } else if slot_tag > 0
+                && slot_tag <= SEG_CACHE_SLOTS
+                && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, true)
+            {
+                ctx.write_seg[slot_tag - 1] = entry;
             }
         }
         Err(err) => {
@@ -516,19 +560,27 @@ pub(super) extern "C" fn helper_write(
     }
 }
 
-/// Slow-path 128-bit memory read called from JIT on TLB miss or flag-bank access.
+/// Slow-path 128-bit memory read called from JIT on cache miss or flag-bank access.
 /// Writes the 128-bit result into `ctx.xmm_scratch`.
 pub(super) extern "C" fn helper_read128(
     ctx_ptr: *mut JitContext<'_, '_>,
     addr: u64,
     fault_ip: u64,
-    _unused: u64,
+    slot_tag: u64,
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
     match memory.read_u128(addr as u32) {
         Ok(value) => {
             ctx.xmm_scratch = [value as u64, (value >> 64) as u64];
+            ctx.sync_storage_epoch(memory);
+            let slot_tag = slot_tag as usize;
+            if slot_tag > 0
+                && slot_tag <= SEG_CACHE_SLOTS
+                && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, false)
+            {
+                ctx.read_seg[slot_tag - 1] = entry;
+            }
         }
         Err(err) => {
             ctx.status = STATUS_ERROR;
@@ -540,13 +592,13 @@ pub(super) extern "C" fn helper_read128(
     }
 }
 
-/// Slow-path 128-bit memory write called from JIT on TLB miss, CoW promotion, flag access, or SMC.
+/// Slow-path 128-bit memory write called from JIT on cache miss, CoW promotion, flag access, or SMC.
 /// Reads the 128-bit value from `ctx.xmm_scratch`.
 pub(super) extern "C" fn helper_write128(
     ctx_ptr: *mut JitContext<'_, '_>,
     addr: u64,
     fault_ip: u64,
-    _unused: u64,
+    slot_tag: u64,
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
@@ -554,8 +606,17 @@ pub(super) extern "C" fn helper_write128(
     let value = u128::from(lo) | (u128::from(hi) << 64);
     match memory.write_u128_for_jit(addr as u32, value) {
         Ok(()) => {
+            ctx.sync_storage_epoch(memory);
             if memory.code_revision != ctx.code_revision {
                 ctx.status = STATUS_SMC;
+            } else {
+                let slot_tag = slot_tag as usize;
+                if slot_tag > 0
+                    && slot_tag <= SEG_CACHE_SLOTS
+                    && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, true)
+                {
+                    ctx.write_seg[slot_tag - 1] = entry;
+                }
             }
         }
         Err(err) => {
@@ -595,6 +656,7 @@ pub(super) extern "C" fn helper_cold(
     ctx.xmm = xmm_to_u64_pairs(&cpu.xmm);
     ctx.eflags = cpu.flags.materialize();
     ctx.steps_remaining = (STEP_LIMIT.saturating_sub(cpu.steps)) as i64;
+    ctx.sync_storage_epoch(memory);
 
     match result {
         Ok(()) => {

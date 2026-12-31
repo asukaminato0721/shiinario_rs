@@ -209,6 +209,12 @@ impl CodeCache {
                 }
             }
 
+            if region_blocks.len() > 2 {
+                // Keep entry at index 0; sort remaining blocks by guest IP to preserve
+                // straight-line fallthrough layout and enable jump elision + cache carry.
+                region_blocks[1..].sort_by_key(|&(ip, _)| ip);
+            }
+
             #[cfg(target_arch = "x86_64")]
             let compiled = jit_x64::compile_region(&region_blocks, &self.blocks).ok();
             #[cfg(target_arch = "aarch64")]
