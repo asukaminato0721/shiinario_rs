@@ -127,11 +127,85 @@ impl SegmentStorage<'_> {
     }
 }
 
+/// Exact byte intervals within a `Segment` that have been decoded or verified
+/// as executable x86 instructions. Writes outside these intervals cannot alter
+/// cached code, even when data buffers share the same segment or 4 KiB page.
+#[derive(Default)]
+struct CodeCoverage {
+    /// Sorted, disjoint, non-adjacent half-open `[start, end)` segment byte ranges.
+    ranges: Vec<(usize, usize)>,
+}
+impl CodeCoverage {
+    fn clear(&mut self) {
+        self.ranges.clear();
+    }
+
+    fn mark(&mut self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let first = self.ranges.partition_point(|&(_, r_end)| r_end < start);
+        if let Some(&(r_start, r_end)) = self.ranges.get(first)
+            && r_start <= start
+            && end <= r_end
+        {
+            return false;
+        }
+        let last = self.ranges.partition_point(|&(r_start, _)| r_start <= end);
+        let (merged_start, merged_end) = if first < last {
+            (
+                self.ranges[first].0.min(start),
+                self.ranges[last - 1].1.max(end),
+            )
+        } else {
+            (start, end)
+        };
+        self.ranges
+            .splice(first..last, [(merged_start, merged_end)]);
+        true
+    }
+
+    #[inline]
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        if self.ranges.is_empty() || start >= end {
+            return false;
+        }
+        let idx = self.ranges.partition_point(|&(_, r_end)| r_end <= start);
+        self.ranges
+            .get(idx)
+            .is_some_and(|&(r_start, _)| r_start < end)
+    }
+
+    #[inline]
+    fn next_covered_at_or_after(&self, offset: usize) -> Option<usize> {
+        let idx = self.ranges.partition_point(|&(_, r_end)| r_end <= offset);
+        self.ranges
+            .get(idx)
+            .map(|&(r_start, _)| r_start.max(offset))
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline]
+    fn non_code_window(&self, offset: usize, segment_len: usize) -> Option<(usize, usize)> {
+        if offset >= segment_len {
+            return None;
+        }
+        let idx = self.ranges.partition_point(|&(_, r_end)| r_end <= offset);
+        let safe_end = match self.ranges.get(idx) {
+            Some(&(r_start, _)) if r_start <= offset => return None,
+            Some(&(r_start, _)) => r_start.min(segment_len),
+            None => segment_len,
+        };
+        let safe_start = idx.checked_sub(1).map_or(0, |prev| self.ranges[prev].1);
+        Some((safe_start, safe_end))
+    }
+}
+
 struct Segment<'a> {
     base: u32,
     storage: SegmentStorage<'a>,
     backing: Backing,
-    executable: bool,
+    code: CodeCoverage,
     dirty_start: usize,
     dirty_end: usize,
 }
@@ -148,12 +222,8 @@ impl Segment<'_> {
         self.dirty_end = self.dirty_end.max(offset + length);
     }
     #[inline(always)]
-    fn fast_writable(&self) -> bool {
-        self.storage.is_owned() && !self.executable
-    }
-    #[inline(always)]
-    fn jit_writable(&self) -> bool {
-        self.fast_writable()
+    fn jit_writable_storage(&self) -> bool {
+        self.storage.is_owned()
             && match self.backing {
                 Backing::Stack => true,
                 Backing::Vm => self.dirty_start == 0 && self.dirty_end == self.storage.len(),
@@ -275,7 +345,7 @@ impl<'a> Memory<'a> {
                     base: STACK_BASE,
                     storage: SegmentStorage::Owned(vec![0; STACK_SIZE]),
                     backing: Backing::Stack,
-                    executable: false,
+                    code: CodeCoverage::default(),
                     dirty_start: usize::MAX,
                     dirty_end: 0,
                 },
@@ -283,7 +353,7 @@ impl<'a> Memory<'a> {
                     base: FLAGS_BASE,
                     storage: SegmentStorage::Owned(flags_bytes),
                     backing: Backing::Flags,
-                    executable: false,
+                    code: CodeCoverage::default(),
                     dirty_start: usize::MAX,
                     dirty_end: 0,
                 },
@@ -310,13 +380,22 @@ impl<'a> Memory<'a> {
         if !matches!(segment.backing, Backing::Vm | Backing::Stack) {
             return None;
         }
-        if for_write && !segment.jit_writable() {
-            return None;
-        }
         let len = segment.storage.len();
-        let limit = u32::try_from(len).ok()?;
+        let (window_start, window_end) = if for_write {
+            if !segment.jit_writable_storage() {
+                return None;
+            }
+            let offset = (address - segment.base) as usize;
+            segment.code.non_code_window(offset, len)?
+        } else {
+            (0, len)
+        };
+        let guest_base = segment
+            .base
+            .checked_add(u32::try_from(window_start).ok()?)?;
+        let limit = u32::try_from(window_end - window_start).ok()?;
         let fast_limit = limit.saturating_sub(16);
-        let seg_start = u64::from(segment.base);
+        let seg_start = u64::from(guest_base);
         let seg_end = seg_start + u64::from(limit);
         let flag_start = u64::from(bank_base(6));
         let flag_end = flag_start + (CELLS as u64);
@@ -326,10 +405,13 @@ impl<'a> Memory<'a> {
         {
             return None;
         }
+        // SAFETY: `window_start < window_end <= segment.storage.len()`, so adding
+        // `window_start` stays in-bounds and has `limit` live bytes.
+        let host_ptr = unsafe { segment.storage.as_raw_ptr().add(window_start) };
         Some(SegCacheEntry {
-            guest_base: segment.base,
+            guest_base,
             fast_limit,
-            host_ptr: segment.storage.as_raw_ptr(),
+            host_ptr,
         })
     }
 
@@ -362,12 +444,17 @@ impl<'a> Memory<'a> {
         }
         let avail = len - seg_page_offset;
         let read_limit = avail.min(usize::from(u16::MAX)) as u16;
-        let write_limit = if segment.jit_writable() {
-            read_limit
+        let non_code_prefix = segment
+            .code
+            .next_covered_at_or_after(seg_page_offset)
+            .map_or(avail, |code_start| code_start - seg_page_offset);
+        let write_limit = if segment.jit_writable_storage() {
+            non_code_prefix.min(usize::from(read_limit)) as u16
         } else {
             0
         };
-        let fast_writable = segment.fast_writable();
+        let fast_writable =
+            segment.storage.is_owned() && non_code_prefix >= usize::from(read_limit);
         // SAFETY: `seg_page_offset < len`, so `as_raw_ptr().add(seg_page_offset)` stays in-bounds
         // and has at least `read_limit` live bytes.
         let page_host_ptr = unsafe { segment.storage.as_raw_ptr().add(seg_page_offset) };
@@ -461,7 +548,7 @@ impl<'a> Memory<'a> {
             base,
             storage,
             backing: Backing::Vm,
-            executable: false,
+            code: CodeCoverage::default(),
             dirty_start: usize::MAX,
             dirty_end: 0,
         });
@@ -684,8 +771,8 @@ impl<'a> Memory<'a> {
         let segment = &mut self.segments[id.0];
         let bytes = segment.storage.make_owned();
         bytes[offset..offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
-        let executable = segment.executable;
-        if executable {
+        let touches_code = segment.code.overlaps(offset, offset + len);
+        if touches_code {
             self.code_revision = self.code_revision.wrapping_add(1);
             segment.mark_dirty(offset, len);
         } else {
@@ -741,7 +828,10 @@ impl<'a> Memory<'a> {
         let Ok((dst_id, dst_off)) = self.locate_slow(dst, byte_len) else {
             return Ok(false);
         };
-        if self.segments[dst_id.0].executable {
+        if self.segments[dst_id.0]
+            .code
+            .overlaps(dst_off, dst_off + byte_len)
+        {
             return Ok(false);
         }
         if src_id == dst_id {
@@ -801,7 +891,10 @@ impl<'a> Memory<'a> {
         let Ok((dst_id, dst_off)) = self.locate_slow(dst, byte_len) else {
             return Ok(false);
         };
-        if self.segments[dst_id.0].executable {
+        if self.segments[dst_id.0]
+            .code
+            .overlaps(dst_off, dst_off + byte_len)
+        {
             return Ok(false);
         }
         let was_owned = self.segments[dst_id.0].storage.is_owned();
@@ -832,32 +925,55 @@ impl<'a> Memory<'a> {
         Ok(true)
     }
 
-    pub fn instruction(&mut self, address: u32) -> Result<&[u8]> {
+    pub fn instruction_bytes(&mut self, address: u32) -> Result<&[u8]> {
         ensure!(
             self.flag_offset(address, 1)?.is_none(),
             "native x86 cannot execute flag storage"
         );
         let (id, offset) = self.locate_slow(address, 1)?;
-        let segment = &mut self.segments[id.0];
         ensure!(
-            matches!(segment.backing, Backing::Vm),
+            matches!(self.segments[id.0].backing, Backing::Vm),
             "native x86 cannot execute stack or flag storage"
         );
-        if !segment.executable {
-            segment.executable = true;
-            self.invalidate_tlb_for(id);
-        }
         let slice = self.segments[id.0].storage.as_slice();
         Ok(&slice[offset..slice.len().min(offset + 15)])
     }
 
+    /// Record `[address, address + length)` as decoded executable code so any
+    /// subsequent write overlapping these bytes triggers SMC invalidation.
+    pub fn mark_executable(&mut self, address: u32, length: usize) -> Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        ensure!(
+            self.flag_offset(address, length)?.is_none(),
+            "native x86 cannot execute flag storage"
+        );
+        let (id, offset) = self.locate_slow(address, length)?;
+        ensure!(
+            matches!(self.segments[id.0].backing, Backing::Vm),
+            "native x86 cannot execute stack or flag storage"
+        );
+        if self.segments[id.0].code.mark(offset, offset + length) {
+            self.invalidate_tlb_for(id);
+        }
+        Ok(())
+    }
+
+    /// Drop tracked executable code ranges after `CodeCache::clear()`.
+    pub fn clear_executable(&mut self) {
+        for segment in &mut self.segments {
+            segment.code.clear();
+        }
+    }
+
     /// Verify that `expected` matches the current executable VM memory at `address`,
-    /// marking the covering segment as executable so SMC is tracked.
+    /// marking the exact verified byte range as executable so SMC is tracked.
     pub fn verify_executable_bytes(&mut self, address: u32, expected: &[u8]) -> bool {
         if expected.is_empty() {
             return true;
         }
-        let Ok(None) = self.flag_offset(address, 1) else {
+        let Ok(None) = self.flag_offset(address, expected.len()) else {
             return false;
         };
         let Ok((id, offset)) = self.locate_slow(address, expected.len()) else {
@@ -869,8 +985,10 @@ impl<'a> Memory<'a> {
         if &self.segments[id.0].storage.as_slice()[offset..offset + expected.len()] != expected {
             return false;
         }
-        if !self.segments[id.0].executable {
-            self.segments[id.0].executable = true;
+        if self.segments[id.0]
+            .code
+            .mark(offset, offset + expected.len())
+        {
             self.invalidate_tlb_for(id);
         }
         true

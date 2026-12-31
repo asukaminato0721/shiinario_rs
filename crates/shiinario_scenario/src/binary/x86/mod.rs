@@ -95,6 +95,7 @@ impl CodeCache {
             .all(|(addr, bytes)| memory.verify_executable_bytes(*addr, bytes));
         if !still_valid {
             self.clear();
+            memory.clear_executable();
         }
     }
 
@@ -109,6 +110,7 @@ impl CodeCache {
         }
         if self.decoded_instructions + MAX_BLOCK_LEN > DECODE_LIMIT && *call_decoded == 0 {
             self.clear();
+            memory.clear_executable();
         }
         let mut instructions = Vec::with_capacity(16);
         let mut raw_bytes = Vec::with_capacity(64);
@@ -117,7 +119,7 @@ impl CodeCache {
         while !finished && instructions.len() < MAX_BLOCK_LEN {
             match decode_one(address, memory, call_decoded) {
                 Ok((instruction, byte_len)) => {
-                    let bytes = memory.instruction(address)?;
+                    let bytes = memory.instruction_bytes(address)?;
                     raw_bytes.extend_from_slice(&bytes[..byte_len]);
                     address = instruction.next_ip32();
                     finished = instruction.flow_control() != FlowControl::Next;
@@ -261,7 +263,7 @@ fn decode_one(
         *call_decoded < DECODE_LIMIT,
         "native x86 decoded instruction limit exceeded"
     );
-    let bytes = memory.instruction(address)?;
+    let bytes = memory.instruction_bytes(address)?;
     let instruction =
         Decoder::with_ip(32, bytes, u64::from(address), DecoderOptions::NONE).decode();
     ensure!(
@@ -272,8 +274,10 @@ fn decode_one(
         !instruction.has_lock_prefix(),
         "native x86 LOCK is unsupported"
     );
+    let len = instruction.len();
+    memory.mark_executable(address, len)?;
     *call_decoded += 1;
-    Ok((instruction, instruction.len()))
+    Ok((instruction, len))
 }
 
 pub(super) enum Write {
@@ -2490,6 +2494,7 @@ impl BinaryVm {
                     JitOutcome::Smc(next_ip) => {
                         if memory.code_revision != code_revision {
                             cache.clear();
+                            memory.clear_executable();
                             call_decoded = 0;
                             code_revision = memory.code_revision;
                         }
@@ -2537,6 +2542,7 @@ impl BinaryVm {
                 StepNext::Smc(next_ip) => {
                     if memory.code_revision != code_revision {
                         cache.clear();
+                        memory.clear_executable();
                         call_decoded = 0;
                         code_revision = memory.code_revision;
                     }
@@ -2864,6 +2870,61 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(vm.allocations[&dst][..4].try_into().unwrap()),
             0x22
+        );
+    }
+
+    #[test]
+    fn same_segment_scratch_buffer_adjacent_to_ret_triggers_no_smc() {
+        // Mirrors CHIPPANA's SSE2 blur routine: a scratch buffer starts at the
+        // very next byte after `ret` (same segment and same 4 KiB page) and spans
+        // across multiple pages.
+        #[rustfmt::skip]
+        let mut code: Vec<u8> = vec![
+            0xe8, 0x00, 0x00, 0x00, 0x00, // 00: call +0
+            0x5b,                         // 05: pop ebx            ; ebx = 0x10000005
+            0x83, 0xc3, 0x13,             // 06: add ebx, 0x13      ; ebx = 0x10000018 (byte right after ret!)
+            0xb9, 0x00, 0x08, 0x00, 0x00, // 09: mov ecx, 2048      ; 2048 dwords = 8 KiB
+            // loop @ 0x0e:
+            0x89, 0x0b,                   // 0e: mov [ebx], ecx
+            0x83, 0xc3, 0x04,             // 10: add ebx, 4
+            0x49,                         // 13: dec ecx
+            0x75, 0xf8,                   // 14: jne -8 (-> 0x0e)
+            0xc3,                         // 16: ret                ; 1 byte @ 0x16..0x17
+            0x90,                         // 17: padding unused byte
+        ];
+        // Scratch buffer right at offset 0x18 (and test offset 0x17 directly too):
+        code.pop(); // remove padding so scratch buffer starts at 0x17 immediately after `ret`!
+        code[8] = 0x12; // 0x05 + 0x12 = 0x17 (zero-byte gap after `ret` at 0x16!)
+        let scratch_off = code.len();
+        assert_eq!(scratch_off, 0x17);
+        code.resize(scratch_off + 2048 * 4, 0);
+
+        let mut vm = BinaryVm::new("scratch_in_script.scn", code.clone()).unwrap();
+        let jit_writes = vm.emulate_native(0x1000_0000).unwrap();
+        for w in jit_writes {
+            w.apply(&mut vm);
+        }
+        assert!(
+            !vm.x86_cache.borrow().blocks.is_empty(),
+            "cache must remain populated without false SMC clears"
+        );
+        // Verify exact written buffer matches interpreted run.
+        let mut vm_interp = BinaryVm::new("scratch_in_script.scn", code).unwrap();
+        for w in vm_interp.emulate_native_interpreted(0x1000_0000).unwrap() {
+            w.apply(&mut vm_interp);
+        }
+        assert_eq!(vm.data, vm_interp.data);
+        assert_eq!(
+            u32::from_le_bytes(vm.data[scratch_off..scratch_off + 4].try_into().unwrap()),
+            2048
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                vm.data[scratch_off + 8188..scratch_off + 8192]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
         );
     }
 
