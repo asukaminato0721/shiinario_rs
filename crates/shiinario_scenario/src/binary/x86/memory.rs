@@ -9,9 +9,9 @@ pub(super) const FLAGS_BASE: u32 = STACK_BASE + STACK_SIZE as u32;
 const MAPPED_LIMIT: usize = 256 * 1024 * 1024;
 
 pub(super) const PAGE_SHIFT: u32 = 12;
-const TLB_BITS: u32 = 8;
+const TLB_BITS: u32 = 11;
 pub(super) const TLB_SIZE: usize = 1 << TLB_BITS;
-const INVALID_PAGE: u32 = u32::MAX;
+const INVALID_PAGE_BASE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -158,44 +158,51 @@ impl Segment<'_> {
     }
 }
 
-/// Unified direct-mapped software TLB entry shared by both the interpreter and JIT.
+/// Compact 16-byte direct-mapped software TLB entry shared by interpreter and JIT.
 ///
 /// Layout invariant (verified at compile time on 64-bit JIT targets):
-/// - offset  0: `page` (`u32::MAX` when empty)
-/// - offset  4: `writable` (`1` only when `Owned`, `!executable`, and dirty tracking is covered)
-/// - offset  8: `seg_base`
-/// - offset 12: `seg_len`
-/// - offset 16: `host_ptr` (live pointer to `seg_len` bytes; mutable provenance when `Owned`)
+/// - offset 0: `page_base` (`page << 12`, or `u32::MAX` when empty)
+/// - offset 4: `read_limit` (`0..=65535`: max valid `(addr - page_base) + width` for reads)
+/// - offset 6: `write_limit` (`read_limit` when `jit_writable`, else `0`)
+/// - offset 8: `page_host_ptr` (live pointer to byte 0 of `page_base`, valid for `read_limit` bytes)
 ///
-/// Safety invariant: whenever `page != INVALID_PAGE`, `host_ptr` points to the live storage
-/// of `segments[seg_index]` of length `seg_len` at guest `seg_base`. Any storage promotion
-/// invalidates all entries for that segment before reallocating/replacing storage.
+/// Safety invariant: whenever `read_limit > 0`, `page_base` is a 4096-aligned guest address with
+/// `u64::from(page_base) + u64::from(read_limit) <= 2^32`, and `page_host_ptr` points to byte 0 of
+/// `page_base` inside `segments[meta.seg_index]` with at least `read_limit` live bytes.
+/// Any storage promotion invalidates all entries for that segment before replacing storage.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct TlbEntry {
-    pub page: u32,
-    pub writable: u32,
-    pub seg_base: u32,
-    pub seg_len: u32,
-    pub host_ptr: *mut u8,
-    seg_index: u32,
-    fast_writable: u32,
+    pub page_base: u32,
+    pub read_limit: u16,
+    pub write_limit: u16,
+    pub page_host_ptr: *mut u8,
 }
 impl TlbEntry {
     const EMPTY: Self = Self {
-        page: INVALID_PAGE,
-        writable: 0,
-        seg_base: 0,
-        seg_len: 0,
-        host_ptr: std::ptr::null_mut(),
+        page_base: INVALID_PAGE_BASE,
+        read_limit: 0,
+        write_limit: 0,
+        page_host_ptr: std::ptr::null_mut(),
+    };
+}
+#[derive(Clone, Copy)]
+struct TlbMeta {
+    seg_index: u32,
+    seg_page_offset: u32,
+    fast_writable: bool,
+}
+impl TlbMeta {
+    const EMPTY: Self = Self {
         seg_index: 0,
-        fast_writable: 0,
+        seg_page_offset: 0,
+        fast_writable: false,
     };
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) type JitTlbEntry = TlbEntry;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const _: () = assert!(std::mem::size_of::<TlbEntry>() == 32);
+const _: () = assert!(std::mem::size_of::<TlbEntry>() == 16);
 
 #[derive(Clone, Copy)]
 enum DirtyPolicy {
@@ -206,8 +213,7 @@ enum DirtyPolicy {
 
 #[inline(always)]
 fn tlb_index(page: u32) -> usize {
-    // Golden-ratio multiplicative mix separates 64 KiB / 16 MiB aligned bases.
-    (page.wrapping_mul(0x9e37_79b9) >> (32 - TLB_BITS)) as usize
+    ((page ^ (page >> TLB_BITS)) & ((TLB_SIZE as u32) - 1)) as usize
 }
 
 /// Copy-on-write snapshots preserve aliasing and avoid copying read-only data.
@@ -215,7 +221,8 @@ fn tlb_index(page: u32) -> usize {
 pub(super) struct Memory<'a> {
     vm: &'a BinaryVm,
     segments: Vec<Segment<'a>>,
-    tlb: [TlbEntry; TLB_SIZE],
+    tlb: Box<[TlbEntry; TLB_SIZE]>,
+    tlb_meta: Box<[TlbMeta; TLB_SIZE]>,
     mapped: usize,
     pub code_revision: u64,
 }
@@ -245,7 +252,8 @@ impl<'a> Memory<'a> {
                     dirty_end: 0,
                 },
             ],
-            tlb: [TlbEntry::EMPTY; TLB_SIZE],
+            tlb: Box::new([TlbEntry::EMPTY; TLB_SIZE]),
+            tlb_meta: Box::new([TlbMeta::EMPTY; TLB_SIZE]),
             mapped: STACK_SIZE + CELLS * 4,
             code_revision: 0,
         }
@@ -257,32 +265,58 @@ impl<'a> Memory<'a> {
         self.tlb.as_mut_ptr()
     }
 
+    /// Raw pointer to the private 64 KiB stack buffer (`segments[0]`).
+    /// Invariant: `segments[0]` is always `Owned(STACK_SIZE)`, non-executable, and never reallocates.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    pub fn stack_ptr(&mut self) -> *mut u8 {
+        self.segments[0].storage.as_raw_ptr()
+    }
+
     #[inline(always)]
     fn insert_tlb(&mut self, address: u32, segment_id: SegmentId) {
         let segment = &mut self.segments[segment_id.0];
         let page = address >> PAGE_SHIFT;
+        let page_start = page << PAGE_SHIFT;
+        if page_start < segment.base {
+            return;
+        }
+        let seg_page_offset = (page_start - segment.base) as usize;
+        let len = segment.storage.len();
+        if seg_page_offset >= len {
+            return;
+        }
+        let avail = len - seg_page_offset;
+        let read_limit = avail.min(usize::from(u16::MAX)) as u16;
+        let write_limit = if segment.jit_writable() {
+            read_limit
+        } else {
+            0
+        };
+        let fast_writable = segment.fast_writable();
+        // SAFETY: `seg_page_offset < len`, so `as_raw_ptr().add(seg_page_offset)` stays in-bounds
+        // and has at least `read_limit` live bytes.
+        let page_host_ptr = unsafe { segment.storage.as_raw_ptr().add(seg_page_offset) };
         let idx = tlb_index(page);
-        let seg_len = segment.storage.len() as u32;
-        let writable = u32::from(segment.jit_writable());
-        let fast_writable = u32::from(segment.fast_writable());
-        let seg_base = segment.base;
-        let host_ptr = segment.storage.as_raw_ptr();
         self.tlb[idx] = TlbEntry {
-            page,
-            writable,
-            seg_base,
-            seg_len,
-            host_ptr,
+            page_base: page_start,
+            read_limit,
+            write_limit,
+            page_host_ptr,
+        };
+        self.tlb_meta[idx] = TlbMeta {
             seg_index: segment_id.0 as u32,
+            seg_page_offset: seg_page_offset as u32,
             fast_writable,
         };
     }
 
     fn invalidate_tlb_for(&mut self, segment_id: SegmentId) {
         let target = segment_id.0 as u32;
-        for entry in &mut self.tlb {
-            if entry.page != INVALID_PAGE && entry.seg_index == target {
+        for (entry, meta) in self.tlb.iter_mut().zip(self.tlb_meta.iter_mut()) {
+            if entry.page_base != INVALID_PAGE_BASE && meta.seg_index == target {
                 *entry = TlbEntry::EMPTY;
+                *meta = TlbMeta::EMPTY;
             }
         }
     }
@@ -361,22 +395,18 @@ impl<'a> Memory<'a> {
     fn read_fixed<const N: usize>(&mut self, address: u32, width: Width) -> Result<[u8; N]> {
         let page = address >> PAGE_SHIFT;
         let entry = self.tlb[tlb_index(page)];
-        if entry.page == page {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            let seg_len = entry.seg_len as usize;
-            if offset <= seg_len && N <= seg_len - offset {
-                let mut bytes = [0u8; N];
-                // SAFETY: `TlbEntry` invariant guarantees `host_ptr` points to a live
-                // buffer of `seg_len` bytes and `offset + N <= seg_len`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        entry.host_ptr.add(offset),
-                        bytes.as_mut_ptr(),
-                        N,
-                    );
-                }
-                return Ok(bytes);
+        let page_off = u64::from(address.wrapping_sub(entry.page_base));
+        if page_off + (N as u64) <= u64::from(entry.read_limit) {
+            let mut bytes = [0u8; N];
+            // SAFETY: `TlbEntry` invariant guarantees `page_host_ptr` has `read_limit` live bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    entry.page_host_ptr.add(page_off as usize),
+                    bytes.as_mut_ptr(),
+                    N,
+                );
             }
+            return Ok(bytes);
         }
         let value = self.read_slow(address, width)?;
         let raw = value.to_le_bytes();
@@ -412,22 +442,18 @@ impl<'a> Memory<'a> {
     pub fn read_u128(&mut self, address: u32) -> Result<u128> {
         let page = address >> PAGE_SHIFT;
         let entry = self.tlb[tlb_index(page)];
-        if entry.page == page {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            let seg_len = entry.seg_len as usize;
-            if offset <= seg_len && 16 <= seg_len - offset {
-                let mut bytes = [0u8; 16];
-                // SAFETY: `TlbEntry` invariant guarantees `host_ptr` points to a live
-                // buffer of `seg_len` bytes and `offset + 16 <= seg_len`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        entry.host_ptr.add(offset),
-                        bytes.as_mut_ptr(),
-                        16,
-                    );
-                }
-                return Ok(u128::from_le_bytes(bytes));
+        let page_off = u64::from(address.wrapping_sub(entry.page_base));
+        if page_off + 16 <= u64::from(entry.read_limit) {
+            let mut bytes = [0u8; 16];
+            // SAFETY: `TlbEntry` invariant guarantees `page_host_ptr` has `read_limit` live bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    entry.page_host_ptr.add(page_off as usize),
+                    bytes.as_mut_ptr(),
+                    16,
+                );
             }
+            return Ok(u128::from_le_bytes(bytes));
         }
         let hi_addr = address
             .checked_add(8)
@@ -479,21 +505,22 @@ impl<'a> Memory<'a> {
         raw_value: u64,
     ) -> Result<()> {
         let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page && entry.fast_writable != 0 {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            let seg_len = entry.seg_len as usize;
-            if offset <= seg_len && N <= seg_len - offset {
-                // SAFETY: `fast_writable != 0` guarantees `Owned` non-executable storage
-                // with mutable `host_ptr` valid for `seg_len` bytes and `offset + N <= seg_len`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.host_ptr.add(offset), N);
-                }
-                if entry.writable == 0 {
-                    self.segments[entry.seg_index as usize].mark_dirty(offset, N);
-                }
-                return Ok(());
+        let idx = tlb_index(page);
+        let entry = self.tlb[idx];
+        let meta = self.tlb_meta[idx];
+        let page_off = u64::from(address.wrapping_sub(entry.page_base));
+        if meta.fast_writable && page_off + (N as u64) <= u64::from(entry.read_limit) {
+            let off = page_off as usize;
+            // SAFETY: `meta.fast_writable` guarantees `Owned` non-executable storage
+            // with mutable `page_host_ptr` valid for `read_limit` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.page_host_ptr.add(off), N);
             }
+            if entry.write_limit == 0 {
+                self.segments[meta.seg_index as usize]
+                    .mark_dirty(meta.seg_page_offset as usize + off, N);
+            }
+            return Ok(());
         }
         self.write_slow_inner(address, width, raw_value, DirtyPolicy::ExactRange)
     }
@@ -521,22 +548,23 @@ impl<'a> Memory<'a> {
     #[inline(always)]
     pub fn write_u128(&mut self, address: u32, value: u128) -> Result<()> {
         let page = address >> PAGE_SHIFT;
-        let entry = self.tlb[tlb_index(page)];
-        if entry.page == page && entry.fast_writable != 0 {
-            let offset = address.wrapping_sub(entry.seg_base) as usize;
-            let seg_len = entry.seg_len as usize;
-            if offset <= seg_len && 16 <= seg_len - offset {
-                let bytes = value.to_le_bytes();
-                // SAFETY: `fast_writable != 0` guarantees `Owned` non-executable storage
-                // with mutable `host_ptr` valid for `seg_len` bytes and `offset + 16 <= seg_len`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.host_ptr.add(offset), 16);
-                }
-                if entry.writable == 0 {
-                    self.segments[entry.seg_index as usize].mark_dirty(offset, 16);
-                }
-                return Ok(());
+        let idx = tlb_index(page);
+        let entry = self.tlb[idx];
+        let meta = self.tlb_meta[idx];
+        let page_off = u64::from(address.wrapping_sub(entry.page_base));
+        if meta.fast_writable && page_off + 16 <= u64::from(entry.read_limit) {
+            let off = page_off as usize;
+            let bytes = value.to_le_bytes();
+            // SAFETY: `meta.fast_writable` guarantees `Owned` non-executable storage
+            // with mutable `page_host_ptr` valid for `read_limit` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.page_host_ptr.add(off), 16);
             }
+            if entry.write_limit == 0 {
+                self.segments[meta.seg_index as usize]
+                    .mark_dirty(meta.seg_page_offset as usize + off, 16);
+            }
+            return Ok(());
         }
         let hi_addr = address
             .checked_add(8)

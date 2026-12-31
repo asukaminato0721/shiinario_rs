@@ -11,42 +11,91 @@ pub(super) struct RawFrame {
     synced: Cell<u64>,
 }
 impl RawFrame {
-    pub fn surface(&self) -> Result<Surface> {
-        let bytes = self.memory.read(0, self.pixel_bytes)?;
-        let mut rgba = Vec::with_capacity(self.size[0] as usize * self.size[1] as usize * 4);
-        for row in bytes.chunks_exact(self.stride) {
-            for pixel in row[8..].chunks_exact(self.bpp) {
-                rgba.extend(if self.bpp == 4 {
-                    [pixel[3], pixel[2], pixel[1], pixel[0]]
-                } else {
-                    [pixel[2], pixel[1], pixel[0], 255]
-                });
-            }
-        }
-        Ok(Surface {
-            width: self.size[0],
-            height: self.size[1],
-            rgba,
-        })
+    #[inline(always)]
+    pub(super) fn is_synced(&self) -> bool {
+        self.synced.get() == self.memory.revision()
     }
-    fn store(&self, surface: &Surface) -> Result<()> {
-        let mut bytes = self.memory.read(0, self.pixel_bytes)?;
-        for (row, pixels) in bytes
-            .chunks_exact_mut(self.stride)
-            .zip(surface.rgba.chunks_exact(self.size[0] as usize * 4))
-        {
-            for (target, source) in row[8..]
-                .chunks_exact_mut(self.bpp)
-                .zip(pixels.as_chunks::<4>().0.iter())
-            {
-                if self.bpp == 4 {
-                    target.copy_from_slice(&[source[3], source[2], source[1], source[0]]);
-                } else {
-                    target.copy_from_slice(&[source[2], source[1], source[0]]);
+    pub(super) fn sync_into(&self, target: &mut Surface) {
+        let width = self.size[0] as usize;
+        let height = self.size[1] as usize;
+        let needed = width * height * 4;
+        target.width = self.size[0];
+        target.height = self.size[1];
+        if target.rgba.len() != needed {
+            target.rgba.resize(needed, 0);
+        }
+        let stride = self.stride;
+        let pixel_bytes = self.pixel_bytes;
+        let bpp = self.bpp;
+        self.memory.with_bytes(|bytes| {
+            let src_rows = bytes[..pixel_bytes].chunks_exact(stride);
+            let dst_rows = target.rgba.chunks_exact_mut(width * 4);
+            if bpp == 4 {
+                for (src_row, dst_row) in src_rows.zip(dst_rows) {
+                    for (pixel, out) in src_row[8..8 + width * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        *out = [pixel[3], pixel[2], pixel[1], pixel[0]];
+                    }
+                }
+            } else {
+                for (src_row, dst_row) in src_rows.zip(dst_rows) {
+                    for (pixel, out) in src_row[8..8 + width * 3]
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        *out = [pixel[2], pixel[1], pixel[0], 255];
+                    }
                 }
             }
-        }
-        self.memory.write(0, &bytes)?;
+        });
+    }
+    pub fn surface(&self) -> Result<Surface> {
+        let mut surface = Surface {
+            width: self.size[0],
+            height: self.size[1],
+            rgba: vec![0u8; self.size[0] as usize * self.size[1] as usize * 4],
+        };
+        self.sync_into(&mut surface);
+        Ok(surface)
+    }
+    fn store(&self, surface: &Surface) -> Result<()> {
+        let width = self.size[0] as usize;
+        let stride = self.stride;
+        let pixel_bytes = self.pixel_bytes;
+        let bpp = self.bpp;
+        self.memory.with_bytes_mut(|bytes| {
+            let dst_rows = bytes[..pixel_bytes].chunks_exact_mut(stride);
+            let src_rows = surface.rgba.chunks_exact(width * 4);
+            if bpp == 4 {
+                for (row, pixels) in dst_rows.zip(src_rows) {
+                    for (target, source) in row[8..8 + width * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(pixels.as_chunks::<4>().0.iter())
+                    {
+                        *target = [source[3], source[2], source[1], source[0]];
+                    }
+                }
+            } else {
+                for (row, pixels) in dst_rows.zip(src_rows) {
+                    for (target, source) in row[8..8 + width * 3]
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(pixels.as_chunks::<4>().0.iter())
+                    {
+                        *target = [source[2], source[1], source[0]];
+                    }
+                }
+            }
+        });
         self.synced.set(self.memory.revision());
         Ok(())
     }
@@ -60,16 +109,37 @@ impl Resources {
             dst.width == src.width && dst.height == src.height && dst.stride == src.stride,
             "fade surfaces differ in size"
         );
-        let mut bytes = dst.pixels.read(0, dst.pixels.len())?;
-        let input = src.pixels.read(0, src.pixels.len())?;
-        for row in 0..dst.height as usize {
-            for col in 0..dst.width as usize * 3 {
-                let at = row * dst.stride + col;
-                bytes[at] = (u32::from(input[at]) * level / 255) as u8;
-            }
+        let lut: [u8; 256] = std::array::from_fn(|v| ((v as u32 * level) / 255) as u8);
+        let row_bytes = dst.width as usize * 3;
+        let height = dst.height as usize;
+        let stride = dst.stride;
+        let width_i32 = dst.width as i32;
+        let height_i32 = dst.height as i32;
+        if dst.pixels.same_region(&src.pixels) {
+            dst.pixels.with_bytes_mut(|bytes| {
+                for row in 0..height {
+                    let off = row * stride;
+                    for b in &mut bytes[off..off + row_bytes] {
+                        *b = lut[usize::from(*b)];
+                    }
+                }
+            });
+        } else {
+            src.pixels.with_bytes(|input| {
+                dst.pixels.with_bytes_mut(|bytes| {
+                    for row in 0..height {
+                        let off = row * stride;
+                        for (d, &s) in bytes[off..off + row_bytes]
+                            .iter_mut()
+                            .zip(&input[off..off + row_bytes])
+                        {
+                            *d = lut[usize::from(s)];
+                        }
+                    }
+                });
+            });
         }
-        dst.pixels.write(0, &bytes)?;
-        self.commit_display([0, 0, dst.width as i32, dst.height as i32]);
+        self.commit_display([0, 0, width_i32, height_i32]);
         Ok(())
     }
 
@@ -157,7 +227,7 @@ impl Resources {
     }
     pub(super) fn sync_raw_images(&mut self) -> Result<()> {
         for (&(id, index), raw) in &self.raw_frames {
-            if raw.synced.get() != raw.memory.revision() {
+            if !raw.is_synced() {
                 let Image::Mutable { frames, .. } = self
                     .images
                     .get_mut(&id)
@@ -165,7 +235,7 @@ impl Resources {
                 else {
                     bail!("raw image is no longer mutable");
                 };
-                frames[index as usize] = raw.surface()?;
+                raw.sync_into(&mut frames[index as usize]);
                 raw.synced.set(raw.memory.revision());
             }
         }

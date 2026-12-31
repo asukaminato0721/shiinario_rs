@@ -690,7 +690,7 @@ impl ApplicationHandler for App<'_> {
             return;
         }
         // The shared coroutine bounds interpreter work and yields to the host.
-        let deadline = Instant::now() + Duration::from_millis(4);
+        let deadline = Instant::now() + Duration::from_millis(8);
         let wake = if std::mem::take(&mut host.wake_input) {
             Wake::Input
         } else {
@@ -732,9 +732,9 @@ impl ApplicationHandler for App<'_> {
         let now = Instant::now();
         let elapsed = host.started.elapsed().as_millis() as u32;
         let delay = self.session.next_wake_delay_ms(elapsed).unwrap_or(0);
-        // Input wakes immediately. Otherwise, poll busy scripts every 8 ms.
-        // Preserve explicit script deadlines.
-        let delay = if delay == 0 { 8 } else { delay };
+        // Input wakes immediately. Poll busy scripts every 1 ms so 60 FPS animations
+        // do not miss VSync deadlines, while preserving explicit script deadlines.
+        let delay = if delay == 0 { 1 } else { delay };
         let mut wake = now + Duration::from_millis(u64::from(delay));
         if let Some(limit) = self.options.run_for {
             wake = wake.min(host.started + limit);

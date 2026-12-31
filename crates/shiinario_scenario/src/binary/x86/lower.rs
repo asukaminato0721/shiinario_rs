@@ -464,6 +464,35 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         imm: v as u32,
                     }
                 }
+                (Mov, Operand::Reg(d), Operand::Mem(addr, Width::Byte))
+                    if d.width == IntWidth::Byte && d.shift == 0 =>
+                {
+                    MicroOp::MovR8Mem8 { dst: d.slot, addr }
+                }
+                (Mov, Operand::Mem(addr, Width::Byte), Operand::Reg(s))
+                    if s.width == IntWidth::Byte && s.shift == 0 =>
+                {
+                    MicroOp::MovMem8R8 { addr, src: s.slot }
+                }
+                (Mov, Operand::Reg(d), Operand::Imm(v, _))
+                    if d.width == IntWidth::Byte && d.shift == 0 =>
+                {
+                    MicroOp::MovR8Imm {
+                        dst: d.slot,
+                        imm: v as u8,
+                    }
+                }
+                (Mov, Operand::Reg(d), Operand::Reg(s))
+                    if d.width == IntWidth::Byte
+                        && d.shift == 0
+                        && s.width == IntWidth::Byte
+                        && s.shift == 0 =>
+                {
+                    MicroOp::MovR8R8 {
+                        dst: d.slot,
+                        src: s.slot,
+                    }
+                }
                 (Movzx, Operand::Reg(d), Operand::Mem(addr, Width::Byte))
                     if d.width == IntWidth::Dword =>
                 {
@@ -764,6 +793,49 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 {
                     MicroOp::CmpR32Mem32 { lhs: d.slot, addr }
                 }
+                (AluOp::Adc | AluOp::Sbb, Operand::Reg(d), Operand::Reg(s))
+                    if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
+                {
+                    MicroOp::AdcSbbR32R32 {
+                        sub: alu_op == AluOp::Sbb,
+                        dst: d.slot,
+                        src: s.slot,
+                        flags: true,
+                    }
+                }
+                (AluOp::Adc | AluOp::Sbb, Operand::Reg(d), Operand::Imm(v, _))
+                    if d.width == IntWidth::Dword =>
+                {
+                    MicroOp::AdcSbbR32Imm {
+                        sub: alu_op == AluOp::Sbb,
+                        dst: d.slot,
+                        imm: v as u32,
+                        flags: true,
+                    }
+                }
+                (op, Operand::Reg(d), Operand::Reg(s))
+                    if d.width == IntWidth::Byte
+                        && d.shift == 0
+                        && s.width == IntWidth::Byte
+                        && s.shift == 0 =>
+                {
+                    MicroOp::AluR8R8 {
+                        op,
+                        dst: d.slot,
+                        src: s.slot,
+                        flags: true,
+                    }
+                }
+                (op, Operand::Reg(d), Operand::Imm(v, _))
+                    if d.width == IntWidth::Byte && d.shift == 0 =>
+                {
+                    MicroOp::AluR8Imm {
+                        op,
+                        dst: d.slot,
+                        imm: v as u8,
+                        flags: true,
+                    }
+                }
                 _ => push_cold(
                     cold,
                     ColdOp::Alu {
@@ -911,6 +983,19 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                     MicroOp::TestR32Imm {
                         lhs: d.slot,
                         imm: v as u32,
+                    }
+                }
+                (LogicOp::Test, Operand::Mem(addr, Width::Byte), Operand::Imm(v, _)) => {
+                    MicroOp::TestMem8Imm { addr, imm: v as u8 }
+                }
+                (op, Operand::Reg(d), Operand::Imm(v, _))
+                    if d.width == IntWidth::Byte && d.shift == 0 =>
+                {
+                    MicroOp::LogicR8Imm {
+                        op,
+                        dst: d.slot,
+                        imm: v as u8,
+                        flags: true,
                     }
                 }
                 _ => push_cold(
@@ -1341,6 +1426,11 @@ fn apply_flag_flag(op: &mut MicroOp, cold: &mut [ColdOp], keep_flags: bool) {
         | MicroOp::AddSubMem32R32 { flags, .. }
         | MicroOp::IncDecR32 { flags, .. }
         | MicroOp::IncDecMem32 { flags, .. }
+        | MicroOp::AluR8R8 { flags, .. }
+        | MicroOp::AluR8Imm { flags, .. }
+        | MicroOp::LogicR8Imm { flags, .. }
+        | MicroOp::AdcSbbR32R32 { flags, .. }
+        | MicroOp::AdcSbbR32Imm { flags, .. }
         | MicroOp::ShiftR32Imm { flags, .. } => *flags = false,
         MicroOp::Cold(idx) => match &mut cold[*idx as usize] {
             ColdOp::Alu { flags, .. }

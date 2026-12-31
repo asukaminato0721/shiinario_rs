@@ -10,17 +10,17 @@
 //! - Scratch GPRs      -> X0..X7, X9..X13 (X18 is NEVER touched — reserved on macOS/Windows)
 //! - Scratch SIMD      -> V0, V1, V2, V3
 use super::ir::{
-    AddSubOp, BlockId, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LoopKind, MemAddr,
-    MicroOp, MmxSlot, Operand, REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator, XmmAluOp, XmmOp,
-    XmmShiftImmOp, XmmSlot,
+    AddSubOp, AluOp, BlockId, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
+    LoopKind, MemAddr, MicroOp, MmxSlot, Operand, REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator,
+    XmmAluOp, XmmOp, XmmShiftImmOp, XmmSlot,
 };
 use super::jit::{
-    ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STATUS, OFF_STEPS,
-    OFF_TLB, OFF_XMM, OFF_XMM_SCRATCH, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC,
-    STATUS_STEP_LIMIT, helper_cold, helper_read, helper_read_reg_view, helper_read128,
+    ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STACK_PTR, OFF_STATUS,
+    OFF_STEPS, OFF_TLB, OFF_XMM, OFF_XMM_SCRATCH, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED,
+    STATUS_SMC, STATUS_STEP_LIMIT, helper_cold, helper_read, helper_read_reg_view, helper_read128,
     helper_shift_flags, helper_trap, helper_write, helper_write128,
 };
-use super::memory::AccessWidth;
+use super::memory::{AccessWidth, STACK_BASE, STACK_SIZE};
 use super::{CF, OF, PF, RETURN, SF, ZF};
 use anyhow::{Result, anyhow};
 use dynasm::dynasm;
@@ -126,6 +126,7 @@ enum Rmw32Kind {
 #[derive(Clone, Copy)]
 enum ReadDest {
     Gpr32(A64Reg),
+    Gpr8Low(A64Reg),
     Simd32(A64Vec),
     Simd64(A64Vec),
     Simd128(A64Vec),
@@ -476,44 +477,46 @@ impl RegionCompiler {
         }
     }
 
-    /// Direct-mapped software TLB probe.
+    /// Direct stack or 16-byte software TLB address translation.
     /// Precondition: `self.host_flags == A64Flags::InMemory`, guest addr in `w0` (zero-extended in `x0`).
-    /// Fast path postcondition: `x10 = entry.host_ptr`, `x1 = offset` (zero-extended u32).
+    /// Fast path postcondition: `x10 + x1` points directly to the live `width`-byte target.
     /// Slow path (`slow_label`): guest addr is STILL intact in `w0`.
-    fn emit_tlb_probe_clean(
+    fn emit_addr_probe(
         &mut self,
+        addr: MemAddr,
         width: AccessWidth,
         for_write: bool,
         slow_label: DynamicLabel,
     ) {
         debug_assert!(self.host_flags == A64Flags::InMemory);
         let width_bytes = width.bytes() as u32;
+        if addr.base_raw() == RegSlot::ESP.raw() && addr.index_raw() == REG_NONE {
+            let off_stack = OFF_STACK_PTR as u32;
+            self.emit_mov_w(11, STACK_BASE);
+            self.emit_mov_w(12, (STACK_SIZE - width.bytes()) as u32);
+            asm!(self.ops;
+                sub w1, w0, w11
+                ; cmp w1, w12
+                ; b.hi =>slow_label
+                ; ldr x10, [x27, off_stack]
+            );
+            return;
+        }
         let off_tlb = OFF_TLB as u32;
-        self.emit_mov_w(12, 0x9e37_79b9);
+        let limit_off = if for_write { 6u32 } else { 4u32 };
         asm!(self.ops;
             lsr w11, w0, #12
-            ; mul w12, w11, w12
-            ; lsr w12, w12, #24
+            ; eor w12, w11, w11, lsr #11
+            ; and w12, w12, #0x7ff
             ; ldr x10, [x27, off_tlb]
-            ; add x10, x10, x12, lsl #5
+            ; add x10, x10, x12, lsl #4
             ; ldr w12, [x10]
-            ; cmp w12, w11
-            ; b.ne =>slow_label
-        );
-        if for_write {
-            asm!(self.ops;
-                ldr w12, [x10, #4]
-                ; cbz w12, =>slow_label
-            );
-        }
-        asm!(self.ops;
-            ldr w12, [x10, #8]
             ; sub w1, w0, w12
+            ; ldrh w12, [x10, limit_off]
             ; add x11, x1, width_bytes
-            ; ldr w12, [x10, #12]
             ; cmp x11, x12
             ; b.hi =>slow_label
-            ; ldr x10, [x10, #16]
+            ; ldr x10, [x10, #8]
         );
     }
 
@@ -1200,15 +1203,195 @@ impl RegionCompiler {
         }
     }
 
+    /// Insert low 8 bits of `W(src_low)` into bits `[7:0]` of `W(dst)`, preserving `[31:8]`.
+    fn emit_set_low8(&mut self, dst: u8, src_low: u8) {
+        asm!(self.ops;
+            movz w11, #0xff
+            ; and w12, W(src_low), w11
+            ; bic W(dst), W(dst), w11
+            ; orr W(dst), W(dst), w12
+        );
+    }
+
+    /// Emit 8-bit ALU op with `w10` holding the low-byte RHS (`0..=255`).
+    fn emit_alu_r8_w10(&mut self, op: AluOp, dst: RegSlot, flags: bool) {
+        let d = A64Reg::from_guest(dst).raw();
+        match op {
+            AluOp::Add | AluOp::Sub | AluOp::Cmp => {
+                if flags || op == AluOp::Cmp {
+                    asm!(self.ops;
+                        and w9, W(d), #0xff
+                        ; eor w15, w9, w10
+                        ; lsl w11, w9, #24
+                        ; lsl w12, w10, #24
+                    );
+                    if op == AluOp::Add {
+                        asm!(self.ops; adds w11, w11, w12);
+                        self.host_flags = A64Flags::Add;
+                    } else {
+                        asm!(self.ops; subs w11, w11, w12);
+                        self.host_flags = A64Flags::Sub;
+                    }
+                    asm!(self.ops; lsr w14, w11, #24);
+                    if op != AluOp::Cmp {
+                        self.emit_set_low8(d, 14);
+                    }
+                } else {
+                    if op == AluOp::Add {
+                        asm!(self.ops; add w9, W(d), w10);
+                    } else {
+                        asm!(self.ops; sub w9, W(d), w10);
+                    }
+                    self.emit_set_low8(d, 9);
+                }
+            }
+            AluOp::Adc | AluOp::Sbb => {
+                let off_eflags = OFF_EFLAGS as u32;
+                self.flush_flags();
+                asm!(self.ops;
+                    and w9, W(d), #0xff
+                    ; ldr w11, [x27, off_eflags]
+                    ; and w11, w11, #1
+                );
+                if op == AluOp::Adc {
+                    asm!(self.ops;
+                        add w12, w9, w10
+                        ; add w12, w12, w11
+                    );
+                } else {
+                    asm!(self.ops;
+                        sub w12, w9, w10
+                        ; sub w12, w12, w11
+                    );
+                }
+                asm!(self.ops; and w14, w12, #0xff);
+                self.emit_set_low8(d, 14);
+                if flags {
+                    // CF
+                    if op == AluOp::Adc {
+                        asm!(self.ops; ubfx w13, w12, #8, #1);
+                    } else {
+                        asm!(self.ops; ubfx w13, w12, #31, #1);
+                    }
+                    // ZF (bit 6) and SF (bit 7)
+                    asm!(self.ops;
+                        cmp w14, #0
+                        ; cset w11, eq
+                        ; orr w13, w13, w11, lsl #6
+                        ; and w11, w14, #0x80
+                        ; orr w13, w13, w11
+                    );
+                    // AF (bit 4)
+                    asm!(self.ops;
+                        eor w11, w9, w10
+                        ; eor w11, w11, w14
+                        ; and w11, w11, #0x10
+                        ; orr w13, w13, w11
+                    );
+                    // OF (bit 11): Add => !(a^b)&(a^res), Sub => (a^b)&(a^res), sign bit 7
+                    asm!(self.ops;
+                        eor w11, w9, w10
+                        ; eor w12, w9, w14
+                    );
+                    if op == AluOp::Adc {
+                        asm!(self.ops; bic w11, w12, w11);
+                    } else {
+                        asm!(self.ops; and w11, w11, w12);
+                    }
+                    asm!(self.ops;
+                        ubfx w11, w11, #7, #1
+                        ; orr w13, w13, w11, lsl #11
+                    );
+                    // PF (bit 2)
+                    asm!(self.ops;
+                        eor w11, w14, w14, lsr #4
+                        ; eor w11, w11, w11, lsr #2
+                        ; eor w11, w11, w11, lsr #1
+                        ; mvn w11, w11
+                        ; and w11, w11, #1
+                        ; orr w13, w13, w11, lsl #2
+                        ; str w13, [x27, off_eflags]
+                    );
+                }
+            }
+        }
+    }
+
+    /// Emit 32-bit `ADC`/`SBB` with `w10` (zero-extended in `x10`) holding RHS.
+    fn emit_adc_sbb_r32_w10(&mut self, sub: bool, dst: RegSlot, flags: bool) {
+        let d = A64Reg::from_guest(dst).raw();
+        let off_eflags = OFF_EFLAGS as u32;
+        self.flush_flags();
+        asm!(self.ops;
+            mov w9, W(d)
+            ; ldr w11, [x27, off_eflags]
+            ; and w11, w11, #1
+        );
+        if sub {
+            asm!(self.ops;
+                sub x12, x9, x10
+                ; sub x12, x12, x11
+            );
+        } else {
+            asm!(self.ops;
+                add x12, x9, x10
+                ; add x12, x12, x11
+            );
+        }
+        asm!(self.ops; mov W(d), w12);
+        if flags {
+            asm!(self.ops; mov w14, w12);
+            if sub {
+                asm!(self.ops; lsr x13, x12, #63);
+            } else {
+                asm!(self.ops; ubfx x13, x12, #32, #1);
+            }
+            asm!(self.ops;
+                cmp w14, #0
+                ; cset w11, eq
+                ; orr w13, w13, w11, lsl #6
+                ; ubfx w11, w14, #31, #1
+                ; orr w13, w13, w11, lsl #7
+                ; eor w11, w9, w10
+                ; eor w11, w11, w14
+                ; and w11, w11, #0x10
+                ; orr w13, w13, w11
+                ; eor w11, w9, w10
+                ; eor w12, w9, w14
+            );
+            if sub {
+                asm!(self.ops; and w11, w11, w12);
+            } else {
+                asm!(self.ops; bic w11, w12, w11);
+            }
+            asm!(self.ops;
+                ubfx w11, w11, #31, #1
+                ; orr w13, w13, w11, lsl #11
+                ; and w11, w14, #0xff
+                ; eor w11, w11, w11, lsr #4
+                ; eor w11, w11, w11, lsr #2
+                ; eor w11, w11, w11, lsr #1
+                ; mvn w11, w11
+                ; and w11, w11, #1
+                ; orr w13, w13, w11, lsl #2
+                ; str w13, [x27, off_eflags]
+            );
+        }
+    }
+
     fn emit_mem_read(&mut self, addr: MemAddr, width: AccessWidth, fault_ip: u32, dest: ReadDest) {
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
         self.emit_eval_addr(A64Reg::W0, addr);
-        self.emit_tlb_probe_clean(width, false, slow);
+        self.emit_addr_probe(addr, width, false, slow);
         match (width, dest) {
             (AccessWidth::Byte, ReadDest::Gpr32(dst)) => {
                 asm!(self.ops; ldrb W(dst.raw()), [x10, x1]);
+            }
+            (AccessWidth::Byte, ReadDest::Gpr8Low(dst)) => {
+                asm!(self.ops; ldrb w9, [x10, x1]);
+                self.emit_set_low8(dst.raw(), 9);
             }
             (AccessWidth::Word, ReadDest::Gpr32(dst)) => {
                 asm!(self.ops; ldrh W(dst.raw()), [x10, x1]);
@@ -1260,7 +1443,7 @@ impl RegionCompiler {
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
         self.emit_eval_addr(A64Reg::W0, addr);
-        self.emit_tlb_probe_clean(width, true, slow);
+        self.emit_addr_probe(addr, width, true, slow);
         match (width, src) {
             (AccessWidth::Dword, WriteSrc::Gpr32(reg)) => {
                 asm!(self.ops; str W(reg.raw()), [x10, x1]);
@@ -1311,7 +1494,7 @@ impl RegionCompiler {
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
         self.emit_eval_addr(A64Reg::W0, addr);
-        self.emit_tlb_probe_clean(AccessWidth::Dword, true, slow);
+        self.emit_addr_probe(addr, AccessWidth::Dword, true, slow);
         asm!(self.ops; ldr w9, [x10, x1]);
         match kind {
             Rmw32Kind::Add(src) => {
@@ -1440,6 +1623,33 @@ impl RegionCompiler {
                     fault_ip,
                     ReadDest::Gpr32(A64Reg::from_guest(dst)),
                 );
+            }
+            MicroOp::MovR8Mem8 { dst, addr } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Byte,
+                    fault_ip,
+                    ReadDest::Gpr8Low(A64Reg::from_guest(dst)),
+                );
+            }
+            MicroOp::MovMem8R8 { addr, src } => {
+                self.emit_mem_write(
+                    addr,
+                    AccessWidth::Byte,
+                    fault_ip,
+                    Some(next_ip),
+                    smc_step_refund,
+                    WriteSrc::Gpr32(A64Reg::from_guest(src)),
+                );
+            }
+            MicroOp::MovR8Imm { dst, imm } => {
+                let d = A64Reg::from_guest(dst).raw();
+                self.emit_mov_w(9, u32::from(imm));
+                self.emit_set_low8(d, 9);
+            }
+            MicroOp::MovR8R8 { dst, src } => {
+                let (d, s) = (A64Reg::from_guest(dst).raw(), A64Reg::from_guest(src).raw());
+                self.emit_set_low8(d, s);
             }
             MicroOp::Lea32 { dst, addr } => {
                 self.emit_eval_addr(A64Reg::from_guest(dst), addr);
@@ -1780,6 +1990,85 @@ impl RegionCompiler {
                 asm!(self.ops; ands w14, W(l), w9);
                 self.host_flags = A64Flags::Logic;
             }
+            MicroOp::TestMem8Imm { addr, imm } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Byte,
+                    fault_ip,
+                    ReadDest::Gpr32(A64Reg::W9),
+                );
+                self.emit_mov_w(10, u32::from(imm));
+                asm!(self.ops;
+                    and w14, w9, w10
+                    ; lsl w10, w14, #24
+                    ; ands w10, w10, w10
+                );
+                self.host_flags = A64Flags::Logic;
+            }
+            MicroOp::AluR8R8 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
+                let s = A64Reg::from_guest(src).raw();
+                asm!(self.ops; and w10, W(s), #0xff);
+                self.emit_alu_r8_w10(op, dst, flags);
+            }
+            MicroOp::AluR8Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
+                self.emit_mov_w(10, u32::from(imm));
+                self.emit_alu_r8_w10(op, dst, flags);
+            }
+            MicroOp::LogicR8Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
+                let d = A64Reg::from_guest(dst).raw();
+                self.emit_mov_w(10, u32::from(imm));
+                asm!(self.ops; and w9, W(d), #0xff);
+                match op {
+                    LogicOp::And | LogicOp::Test => asm!(self.ops; and w9, w9, w10),
+                    LogicOp::Or => asm!(self.ops; orr w9, w9, w10),
+                    LogicOp::Xor => asm!(self.ops; eor w9, w9, w10),
+                }
+                if op != LogicOp::Test {
+                    self.emit_set_low8(d, 9);
+                }
+                if flags || op == LogicOp::Test {
+                    asm!(self.ops;
+                        mov w14, w9
+                        ; lsl w10, w9, #24
+                        ; ands w10, w10, w10
+                    );
+                    self.host_flags = A64Flags::Logic;
+                }
+            }
+            MicroOp::AdcSbbR32R32 {
+                sub,
+                dst,
+                src,
+                flags,
+            } => {
+                let s = A64Reg::from_guest(src).raw();
+                asm!(self.ops; mov w10, W(s));
+                self.emit_adc_sbb_r32_w10(sub, dst, flags);
+            }
+            MicroOp::AdcSbbR32Imm {
+                sub,
+                dst,
+                imm,
+                flags,
+            } => {
+                self.emit_mov_w(10, imm);
+                self.emit_adc_sbb_r32_w10(sub, dst, flags);
+            }
             MicroOp::ShiftR32Imm {
                 op,
                 dst,
@@ -1984,6 +2273,9 @@ impl RegionCompiler {
                             if dst != A64Reg::W0 {
                                 asm!(self.ops; mov W(dst.raw()), w0);
                             }
+                        }
+                        ReadDest::Gpr8Low(dst) => {
+                            self.emit_set_low8(dst.raw(), 0);
                         }
                         ReadDest::Simd32(dst) => {
                             asm!(self.ops; fmov S(dst.raw()), w0);
