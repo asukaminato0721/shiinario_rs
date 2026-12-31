@@ -348,6 +348,8 @@ impl Host for TracePlatform {
             }
             PlatformRequest::DisableIme => Ok(0),
             // SM_SWAPBUTTON: replay uses primary/secondary button identities.
+            PlatformRequest::SystemMetric { index: 0 } => Ok(1920),
+            PlatformRequest::SystemMetric { index: 1 } => Ok(1080),
             PlatformRequest::SystemMetric { index: 23 } => Ok(0),
             PlatformRequest::DeviceCaps {
                 device: 0,
@@ -368,7 +370,7 @@ impl Host for TracePlatform {
             }
             PlatformRequest::FindWindow { .. } => Ok(0),
             // No menu exists for the null handle. DestroyMenu returns FALSE.
-            PlatformRequest::DestroyMenu { menu: 0 } => Ok(0),
+            PlatformRequest::DestroyMenu { menu } => Ok(u32::from(*menu != 0)),
             PlatformRequest::SetWindowTitle { window: 0, .. } => Ok(1),
             _ => bail!("unsupported simulated platform request: {request:?}"),
         }

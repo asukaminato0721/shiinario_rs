@@ -95,6 +95,12 @@ impl EngineVersion {
         }
     }
 
+    /// Number of addressable image slots for this engine version.
+    /// v2.36..v2.49 allocate 256 slots; v2.50 expands the table to 1024.
+    pub fn max_image_slots(self) -> u32 {
+        if self.number() >= 250 { 1024 } else { 256 }
+    }
+
     /// Add this diagnostic only after a parser fails. Recognition is not a support check.
     pub fn failure_context(self) -> Option<String> {
         matches!(self, Self::Unverified(_)).then(|| {

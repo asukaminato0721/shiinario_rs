@@ -166,8 +166,18 @@ struct OpenFile {
 #[derive(Default)]
 struct DisplayDamage(Vec<[i32; 4]>);
 
+/// Non-zero upper bound on addressable image slots for the active engine version.
+#[derive(Clone, Copy)]
+struct ImageSlotLimit(u32);
+impl Default for ImageSlotLimit {
+    fn default() -> Self {
+        Self(256)
+    }
+}
+
 #[derive(Default)]
 pub struct Resources {
+    image_slot_limit: ImageSlotLimit,
     decoded_frames: std::cell::RefCell<frame_cache::FrameCache>,
     media: crate::media::Media,
     gdi: gdi::Gdi,
@@ -245,7 +255,10 @@ impl Resources {
         ensure!(count >= -1, "invalid negative Vram configuration");
         let count = if count == -1 { 2 } else { count.max(1) };
         ensure!(count <= 256, "initial surface count exceeds 256");
-        let mut resources = Self::default();
+        let mut resources = Self {
+            image_slot_limit: ImageSlotLimit(project.config.version.max_image_slots()),
+            ..Self::default()
+        };
         resources.register_archive(&project.config.archive);
         for id in 0..count as u32 {
             resources.create_surface(
@@ -1542,7 +1555,10 @@ impl Resources {
         Ok(())
     }
     fn release_image(&mut self, id: u32) -> Result<()> {
-        ensure!(id <= 256, "image release slot out of bounds");
+        ensure!(
+            id <= self.image_slot_limit.0,
+            "image release slot out of bounds"
+        );
         self.decoded_frames.get_mut().remove(id);
         if let Some(image) = self.images.remove(&id) {
             self.resident -= image.size();
@@ -1566,7 +1582,7 @@ impl Resources {
         surface.pixels.write(0, &vec![0; surface.pixels.len()])
     }
     fn load_image(&mut self, id: u32, data: Vec<u8>) -> Result<()> {
-        ensure!(id < 256, "image slot out of bounds");
+        ensure!(id < self.image_slot_limit.0, "image slot out of bounds");
         image::frames(&data)?;
         let old = self.images.get(&id).map_or(0, Image::size);
         let resident = self.resident - old + data.len();
@@ -1583,7 +1599,7 @@ impl Resources {
         address: u32,
         memory: SharedMemory,
     ) -> Result<()> {
-        ensure!(id < 256, "image slot out of bounds");
+        ensure!(id < self.image_slot_limit.0, "image slot out of bounds");
         let resident = self.resident - self.images.get(&id).map_or(0, Image::size) + memory.len();
         ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
         let mut bytes = memory.read(0, memory.len())?;
@@ -1662,7 +1678,11 @@ impl Resources {
         count: u32,
     ) -> Result<()> {
         ensure!(
-            id < 256 && width > 0 && height > 0 && width <= 16384 && height <= 16384,
+            id < self.image_slot_limit.0
+                && width > 0
+                && height > 0
+                && width <= 16384
+                && height <= 16384,
             "invalid image dimensions or slot"
         );
         ensure!(

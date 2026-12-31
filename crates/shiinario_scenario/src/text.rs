@@ -184,7 +184,7 @@ impl TextStyle {
                 b'g' => {
                     result.image[0] = number(bytes, &mut at)?;
                     ensure!(
-                        result.image[0] < 256 || result.image[0] == u32::MAX,
+                        result.image[0] < version.max_image_slots() || result.image[0] == u32::MAX,
                         "image text slot out of bounds"
                     );
                     if at > 0 && bytes[at - 1] == b',' {

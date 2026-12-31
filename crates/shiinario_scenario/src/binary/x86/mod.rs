@@ -1222,10 +1222,17 @@ impl CpuState {
                 Ok(())
             }
             ColdOp::Cpuid => {
-                // Report no host SIMD/vendor flags so embedded snippets select their scalar path.
-                for slot in [RegSlot::EAX, RegSlot::EBX, RegSlot::ECX, RegSlot::EDX] {
-                    self.regs[slot.index()] = 0;
-                }
+                let leaf = self.regs[RegSlot::EAX.index()];
+                let (eax, ebx, ecx, edx) = match leaf {
+                    0 => (1, 0, 0, 0),
+                    // Report MMX and SSE2 so scripts pass baseline CPU checks.
+                    1 => (0, 0, 0, (1 << 23) | (1 << 26)),
+                    _ => (0, 0, 0, 0),
+                };
+                self.regs[RegSlot::EAX.index()] = eax;
+                self.regs[RegSlot::EBX.index()] = ebx;
+                self.regs[RegSlot::ECX.index()] = ecx;
+                self.regs[RegSlot::EDX.index()] = edx;
                 Ok(())
             }
             ColdOp::Cwde => {

@@ -196,6 +196,9 @@ impl Host for BrowserHost {
             PlatformRequest::InitializeGraphics | PlatformRequest::ReleaseGraphics => Ok(1),
             // Select the verified scalar renderer; SIMD CPU flags describe the original x86 host.
             PlatformRequest::CpuFeatures => Ok(0),
+            // SM_CXSCREEN / SM_CYSCREEN
+            PlatformRequest::SystemMetric { index: 0 } => Ok(1920),
+            PlatformRequest::SystemMetric { index: 1 } => Ok(1080),
             // SM_SWAPBUTTON: browser input already uses primary/secondary buttons.
             PlatformRequest::SystemMetric { index: 23 } => Ok(0),
             PlatformRequest::DeviceCaps {
@@ -218,7 +221,7 @@ impl Host for BrowserHost {
             }
             PlatformRequest::FindWindow { .. } => Ok(0),
             // No menu exists for the null handle. DestroyMenu returns FALSE.
-            PlatformRequest::DestroyMenu { menu: 0 } => Ok(0),
+            PlatformRequest::DestroyMenu { menu } => Ok(u32::from(*menu != 0)),
             // The verified startup has an empty INI search prefix; the original
             // command returns its operand default even when RANDL.ini exists.
             PlatformRequest::ReadIniInteger { default, .. } => Ok(*default),

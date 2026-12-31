@@ -596,6 +596,11 @@ pub enum PlatformRequest {
         path: String,
         name: String,
     },
+    RegistryValueExists {
+        root: u32,
+        path: String,
+        name: String,
+    },
     ReadRegistryString {
         root: u32,
         path: String,
@@ -942,6 +947,7 @@ pub struct BinaryVm {
     surface_regions: std::collections::BTreeMap<u32, u32>,
     image_regions: std::collections::BTreeMap<u32, (u32, SharedMemory)>,
     next_shared: u32,
+    next_menu: u32,
     // Entry points are separate from the task's resumable program counter.
     task_entries: std::collections::BTreeMap<u32, (u32, usize)>,
     current_task: u32,
@@ -1087,6 +1093,7 @@ impl BinaryVm {
             surface_regions: Default::default(),
             image_regions: Default::default(),
             next_shared: 0x9000_0000,
+            next_menu: 1,
             task_entries: Default::default(),
             current_task: 0,
             tasks: Default::default(),
@@ -2481,7 +2488,9 @@ impl BinaryVm {
         {
             return Ok(self.named_scopes.len() as u32);
         }
-        if name.starts_with(b"..") && self.find_named_address(name).is_none() {
+        if (name.starts_with(b"..") || self.version.number() >= 250)
+            && self.find_named_address(name).is_none()
+        {
             return Ok(0);
         }
         let address = self.named_address(name)?;
@@ -2876,13 +2885,77 @@ impl BinaryVm {
                 }
                 cursor.byte()?;
                 let destination = self.destination(&mut cursor)?;
-                if convention == 1
-                    && module.eq_ignore_ascii_case("user32.dll")
-                    && symbol == "GetDoubleClickTime"
-                    && (arguments.is_empty() || arguments == [0])
+                if convention == 1 && module.eq_ignore_ascii_case("user32.dll") {
+                    match (symbol.as_str(), arguments.as_slice()) {
+                        ("GetDoubleClickTime", [] | [0]) => {
+                            // Portable host default, in milliseconds.
+                            writes.push((destination, 500));
+                        }
+                        ("AdjustWindowRect", &[rect, _style, _menu]) => {
+                            // Validate the 16-byte RECT buffer; presentation scales the client area.
+                            self.memory_range(rect, 16)?;
+                            writes.push((destination, 1));
+                        }
+                        ("SetMenuItemInfoW", &[_menu, _item, _by_pos, info]) => {
+                            self.memory_range(info, 48)?;
+                            writes.push((destination, 1));
+                        }
+                        ("GetMessageExtraInfo", [] | [0]) => {
+                            writes.push((destination, 0));
+                        }
+                        _ => bail!(
+                            "unsupported DLL call {module}!{symbol} (convention {convention})"
+                        ),
+                    }
+                } else if convention == 1
+                    && module.eq_ignore_ascii_case("kernel32.dll")
+                    && symbol == "GlobalMemoryStatusEx"
+                    && arguments.len() == 1
                 {
-                    // Portable host default, in milliseconds.
-                    writes.push((destination, 500));
+                    let address = arguments[0];
+                    let size = u32::from_le_bytes(
+                        self.memory_read(address, 4)?.try_into().unwrap(),
+                    );
+                    ensure!(size == 64, "unsupported MEMORYSTATUSEX size {size}");
+                    let range = self.memory_range(address, 64)?;
+                    let mut status = [0u8; 64];
+                    status[0..4].copy_from_slice(&64u32.to_le_bytes());
+                    status[4..8].copy_from_slice(&25u32.to_le_bytes()); // dwMemoryLoad
+                    let phys_total: u64 = 4 * 1024 * 1024 * 1024;
+                    let phys_avail: u64 = 2 * 1024 * 1024 * 1024;
+                    let virt_total: u64 = 2 * 1024 * 1024 * 1024;
+                    let virt_avail: u64 = 1024 * 1024 * 1024;
+                    status[8..16].copy_from_slice(&phys_total.to_le_bytes());
+                    status[16..24].copy_from_slice(&phys_avail.to_le_bytes());
+                    status[24..32].copy_from_slice(&phys_total.to_le_bytes());
+                    status[32..40].copy_from_slice(&phys_avail.to_le_bytes());
+                    status[40..48].copy_from_slice(&virt_total.to_le_bytes());
+                    status[48..56].copy_from_slice(&virt_avail.to_le_bytes());
+                    pre_effect = Some(PreEffect::MemoryWrite(range, status.to_vec()));
+                    writes.push((destination, 1));
+                } else if convention == 1
+                    && module.eq_ignore_ascii_case("kernel32.dll")
+                    && symbol == "GetVersionExA"
+                    && arguments.len() == 1
+                {
+                    let address = arguments[0];
+                    let size = u32::from_le_bytes(
+                        self.memory_read(address, 4)?.try_into().unwrap(),
+                    );
+                    ensure!(
+                        matches!(size, 148 | 156),
+                        "unsupported OSVERSIONINFOA size {size}"
+                    );
+                    let range = self.memory_range(address, size as usize)?;
+                    let mut info = vec![0u8; size as usize];
+                    info[0..4].copy_from_slice(&size.to_le_bytes());
+                    // Report Windows 7 SP1 (6.1.7601, VER_PLATFORM_WIN32_NT).
+                    info[4..8].copy_from_slice(&6u32.to_le_bytes());
+                    info[8..12].copy_from_slice(&1u32.to_le_bytes());
+                    info[12..16].copy_from_slice(&7601u32.to_le_bytes());
+                    info[16..20].copy_from_slice(&2u32.to_le_bytes());
+                    pre_effect = Some(PreEffect::MemoryWrite(range, info));
+                    writes.push((destination, 1));
                 } else if convention == 1
                     && module.eq_ignore_ascii_case("kernel32.dll")
                     && symbol == "GetModuleFileNameA"
@@ -3262,7 +3335,10 @@ impl BinaryVm {
                 // width/height, then two independent 8-bit fixed-point weights.
                 let mut point = || -> Result<ImagePoint> {
                     let id = self.read(&mut cursor)?;
-                    ensure!(id < 256, "image blend slot out of bounds");
+                    ensure!(
+                        id < self.version.max_image_slots(),
+                        "image blend slot out of bounds"
+                    );
                     Ok(ImagePoint {
                         id,
                         frame: self.read(&mut cursor)?,
@@ -3298,7 +3374,10 @@ impl BinaryVm {
             0x0560 | 0x0561 => scan::Layout::Operands(4) => {
                 let id = self.read(&mut cursor)?;
                 let frame = self.read(&mut cursor)?;
-                ensure!(id < 256, "image slot out of bounds");
+                ensure!(
+                    id < self.version.max_image_slots(),
+                    "image slot out of bounds"
+                );
                 request = Some(if opcode == 0x0560 {
                     let position = [
                         self.read(&mut cursor)? as i32,
@@ -3347,7 +3426,11 @@ impl BinaryVm {
                 let size = [self.read(&mut cursor)? as i32, self.read(&mut cursor)? as i32];
                 let source = ImagePoint { id: self.read(&mut cursor)?, frame: self.read(&mut cursor)?,
                     x: self.read(&mut cursor)? as i32, y: self.read(&mut cursor)? as i32 };
-                ensure!(destination.id < 256 && source.id < 256, "image copy slot out of bounds");
+                let max_images = self.version.max_image_slots();
+                ensure!(
+                    destination.id < max_images && source.id < max_images,
+                    "image copy slot out of bounds"
+                );
                 request = Some(PlatformRequest::CopyImage(ImageCopy { destination, source, size }));
             },
             0x04fb | 0x04fc | 0x0566 => scan::Layout::Operands(if opcode == 0x0566 { 12 } else { 9 }) => {
@@ -3682,7 +3765,10 @@ impl BinaryVm {
                 // v2.48 41f640 -> 4113d0 copies the complete DIB into one frame.
                 let id = self.read(&mut cursor)?;
                 let surface = self.read(&mut cursor)?;
-                ensure!(id < 256, "image slot {id} out of bounds");
+                ensure!(
+                    id < self.version.max_image_slots(),
+                    "image slot {id} out of bounds"
+                );
                 ensure!(
                     surface < 256,
                     "drawing surface slot {surface} out of bounds"
@@ -3702,7 +3788,10 @@ impl BinaryVm {
             0x04c8 => scan::Layout::Operands(6) => {
                 let id = self.read(&mut cursor)?;
                 let frame = self.read(&mut cursor)?;
-                ensure!(id < 256, "image slot {id} out of bounds");
+                ensure!(
+                    id < self.version.max_image_slots(),
+                    "image slot {id} out of bounds"
+                );
                 pending_target = Some(PendingTarget::Bounds([
                     self.destination(&mut cursor)?,
                     self.destination(&mut cursor)?,
@@ -3715,7 +3804,10 @@ impl BinaryVm {
                 // v2.48 426117 tests both frame count and the frame pointer.
                 let id = self.read(&mut cursor)?;
                 let frame = self.read(&mut cursor)?;
-                ensure!(id < 256, "image slot {id} out of bounds");
+                ensure!(
+                    id < self.version.max_image_slots(),
+                    "image slot {id} out of bounds"
+                );
                 response_destination = Some(self.destination(&mut cursor)?);
                 request = Some(PlatformRequest::ImageFrameExists { id, frame });
             },
@@ -3860,7 +3952,10 @@ impl BinaryVm {
             0x0fd4 | 0x0fd5 => scan::Layout::Operands(if opcode == 0x0fd4 { 3 } else { 5 }) => {
                 let image = self.read(&mut cursor)?;
                 let frame = self.read(&mut cursor)?;
-                ensure!(image < 256, "image slot exceeds 255");
+                ensure!(
+                    image < self.version.max_image_slots(),
+                    "image slot exceeds limit"
+                );
                 request = Some(if opcode == 0x0fd4 {
                     PlatformRequest::ImageStride { image, frame }
                 } else {
@@ -3900,19 +3995,28 @@ impl BinaryVm {
             },
             0x04b1 => scan::Layout::Operands(1) => {
                 let id = self.read(&mut cursor)?;
-                ensure!(id <= 256, "image release slot {id} out of bounds");
+                ensure!(
+                    id <= self.version.max_image_slots(),
+                    "image release slot {id} out of bounds"
+                );
                 request = Some(PlatformRequest::ReleaseImage { id });
             },
             0x04b0 => scan::Layout::Operands(2) => {
                 let id = self.read(&mut cursor)?;
-                ensure!(id < 256, "image slot {id} out of bounds");
+                ensure!(
+                    id < self.version.max_image_slots(),
+                    "image slot {id} out of bounds"
+                );
                 let name = self.string(self.read(&mut cursor)?)?;
                 request = Some(PlatformRequest::LoadImage { id, name });
             },
             0x04b2 => scan::Layout::Operands(2) => {
                 // v2.48 425b60 binds and relocates the supplied S25 allocation.
                 let id = self.read(&mut cursor)?;
-                ensure!(id < 256, "image slot {id} out of bounds");
+                ensure!(
+                    id < self.version.max_image_slots(),
+                    "image slot {id} out of bounds"
+                );
                 let address = self.read(&mut cursor)?;
                 request = Some(PlatformRequest::BindImageMemory { id, address });
             },
@@ -4118,7 +4222,9 @@ impl BinaryVm {
                 })
             },
             0x06a5 => scan::Layout::Operands(0) => request = Some(PlatformRequest::ReleaseAudio),
-            0x06c3 => scan::Layout::Operands(0) => request = Some(PlatformRequest::ReleaseGraphics),
+            0x06c3 | 0x06cd => scan::Layout::Operands(0) => {
+                request = Some(PlatformRequest::ReleaseGraphics)
+            },
             0x0546 => scan::Layout::Operands(1) => {
                 let operand = self.read(&mut cursor)?;
                 let (id, flags) = if operand & 0x8000_0000 != 0 {
@@ -4134,7 +4240,27 @@ impl BinaryVm {
                     flags,
                 });
             },
-            0x06a4 | 0x06c2 => scan::Layout::Operands(1) => {
+            0x0548 => scan::Layout::Operands(5) => {
+                // v2.50 4241b0: CreateSurface(id, width, height, bpp, flags).
+                let id = self.read(&mut cursor)?;
+                let width = self.read(&mut cursor)?;
+                let height = self.read(&mut cursor)?;
+                let bpp = self.read(&mut cursor)?;
+                let flags = self.read(&mut cursor)?;
+                ensure!(id < 256, "surface index {id} out of bounds");
+                ensure!(bpp == 24, "unsupported surface bit depth {bpp}");
+                ensure!(
+                    flags & !0xc000_0001 == 0,
+                    "unsupported 0x0548 surface flags {flags:#x}"
+                );
+                request = Some(PlatformRequest::CreateSurface {
+                    id,
+                    width,
+                    height,
+                    flags: flags & 0xc000_0000,
+                });
+            },
+            0x06a4 | 0x06c2 | 0x06cc => scan::Layout::Operands(1) => {
                 response_destination = Some(self.destination(&mut cursor)?);
                 request = Some(if opcode == 0x06a4 {
                     PlatformRequest::InitializeAudio {
@@ -4143,6 +4269,27 @@ impl BinaryVm {
                 } else {
                     PlatformRequest::InitializeGraphics
                 });
+            },
+            0x077a => scan::Layout::Operands(2) => {
+                let width = self.read(&mut cursor)?;
+                let height = self.read(&mut cursor)?;
+                self.viewport = Viewport::new(width, height)?;
+            },
+            0x0a00 => scan::Layout::Operands(3) => {
+                let width = self.read(&mut cursor)?;
+                let height = self.read(&mut cursor)?;
+                let _flags = self.read(&mut cursor)?;
+                let width = if width == 0 {
+                    self.viewport.width()
+                } else {
+                    width
+                };
+                let height = if height == 0 {
+                    self.viewport.height()
+                } else {
+                    height
+                };
+                self.viewport = Viewport::new(width, height)?;
             },
             0x02db => scan::Layout::VarArgs => {
                 let mut arguments = Vec::new();
@@ -4259,7 +4406,7 @@ impl BinaryVm {
                 let values = [self.read(&mut cursor)?, self.read(&mut cursor)?];
                 if opcode == 0x00b4 {
                     ensure!(
-                        values[0] == u32::MAX || values[0] < 256,
+                        values[0] == u32::MAX || values[0] < self.version.max_image_slots(),
                         "image text slot out of bounds"
                     );
                     self.text_style.image = values;
@@ -4283,6 +4430,25 @@ impl BinaryVm {
                 let id = self.read(&mut cursor)?;
                 ensure!(id < 256, "text context slot out of bounds");
                 pre_effect = Some(PreEffect::SelectTextContext(id));
+            },
+            0x009c => scan::Layout::CustomGlyph => {
+                // v2.50 416e90 registers or clears a custom gaiji bitmap glyph.
+                let slot = self.read(&mut cursor)?;
+                ensure!(slot < 1024, "custom glyph slot out of bounds");
+                let character_ptr = self.read(&mut cursor)?;
+                if character_ptr != 0 {
+                    self.memory_range(character_ptr, 2)?;
+                    let width = self.read(&mut cursor)? as usize;
+                    let height = self.read(&mut cursor)? as usize;
+                    let pixels_ptr = self.read(&mut cursor)?;
+                    ensure!(
+                        width <= 256 && height <= 256,
+                        "custom glyph dimensions {width}x{height} exceed 256"
+                    );
+                    if width > 0 && height > 0 {
+                        self.memory_range(pixels_ptr, width * height)?;
+                    }
+                }
             },
             0x0078 | 0x007a => scan::Layout::TextPosition => {
                 let x = self.read(&mut cursor)?;
@@ -4456,6 +4622,15 @@ impl BinaryVm {
                 self.memory_range(address, 256)?;
                 byte_destination = Some(address);
                 request = Some(PlatformRequest::ReadRegistryString {
+                    root: self.registry_root,
+                    path: self.registry_path.clone(),
+                    name,
+                });
+            },
+            0x00ff => scan::Layout::Operands(2) => {
+                let name = self.string(self.read(&mut cursor)?)?;
+                response_destination = Some(self.destination(&mut cursor)?);
+                request = Some(PlatformRequest::RegistryValueExists {
                     root: self.registry_root,
                     path: self.registry_path.clone(),
                     name,
@@ -4828,6 +5003,12 @@ impl BinaryVm {
             0x0281 | 0x0283 => scan::Layout::CallArguments => {
                 let tag = cursor.byte()?;
                 let destination = self.operand_address(tag, &mut cursor)?;
+                // Native 417803 treats script_base - 1 (tag 0x04 with -1) as a discarded return.
+                let destination = if destination == self.script_base.wrapping_sub(1) {
+                    0
+                } else {
+                    destination
+                };
                 if destination != 0 {
                     self.memory_range(destination, 4)?;
                 }
@@ -5424,6 +5605,37 @@ impl BinaryVm {
                 let window = self.read(&mut cursor)?;
                 let title = self.window_title(self.read(&mut cursor)?)?;
                 request = Some(PlatformRequest::SetWindowTitle { window, title });
+            },
+            0x0898 | 0x08a2 => scan::Layout::Operands(1) => {
+                // CreateMenu / CreatePopupMenu: allocate a synthetic nonzero handle.
+                let handle = self.next_menu;
+                self.next_menu = self.next_menu.checked_add(1).context("menu handle overflow")?;
+                writes.push((self.destination(&mut cursor)?, handle));
+            },
+            0x08ac => scan::Layout::Operands(5) => {
+                // AppendMenuA(menu, flags, item_id, label, callback)
+                for _ in 0..5 {
+                    let _ = self.read(&mut cursor)?;
+                }
+            },
+            0x08b6 => scan::Layout::Operands(4) => {
+                // TrackPopupMenu(menu, flags, x, y)
+                for _ in 0..4 {
+                    let _ = self.read(&mut cursor)?;
+                }
+            },
+            0x08c0 => scan::Layout::Operands(1) => {
+                // SetMenu(menu)
+                let _ = self.read(&mut cursor)?;
+            },
+            0x08ca => scan::Layout::Operands(0) => {
+                // DrawMenuBar()
+            },
+            0x08d4 | 0x08de | 0x08e8 => scan::Layout::Operands(3) => {
+                // EnableMenuItem / RemoveMenu / CheckMenuItem
+                for _ in 0..3 {
+                    let _ = self.read(&mut cursor)?;
+                }
             },
             0x08f2 => scan::Layout::Operands(1) => {
                 // v2.48 41ffa0 reads one handle, calls DestroyMenu, and
