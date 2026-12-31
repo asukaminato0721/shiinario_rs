@@ -46,7 +46,12 @@ pub fn evaluate_real_with_random(
     Ok(value)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExprFn {
+enum NullaryFn {
+    Rand,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnaryFn {
     Abs,
     Fabs,
     Sqrt,
@@ -69,17 +74,50 @@ enum ExprFn {
     Trunc,
     Int,
     Rnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryFn {
     Pow,
     Atan2,
     Min,
     Max,
     Fmod,
     Hypot,
+    Shl,
+    Shr,
+    Sar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TernaryFn {
     Rgb,
     Clamp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuaternaryFn {
     Rgba,
     Argb,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprFn {
+    Nullary(NullaryFn),
+    Unary(UnaryFn),
+    Binary(BinaryFn),
+    Ternary(TernaryFn),
+    Quaternary(QuaternaryFn),
+}
+
+enum ExprCall {
+    Nullary(NullaryFn),
+    Unary(UnaryFn, f64),
+    Binary(BinaryFn, f64, f64),
+    Ternary(TernaryFn, f64, f64, f64),
+    Quaternary(QuaternaryFn, f64, f64, f64, f64),
+}
+
 impl ExprFn {
     fn parse(name: &[u8]) -> Option<Self> {
         if name.is_empty() || name.len() > 8 {
@@ -90,68 +128,43 @@ impl ExprFn {
             *dst = src.to_ascii_lowercase();
         }
         match &lower[..name.len()] {
-            b"abs" => Some(Self::Abs),
-            b"fabs" => Some(Self::Fabs),
-            b"sqrt" => Some(Self::Sqrt),
-            b"sin" => Some(Self::Sin),
-            b"cos" => Some(Self::Cos),
-            b"tan" => Some(Self::Tan),
-            b"asin" => Some(Self::Asin),
-            b"acos" => Some(Self::Acos),
-            b"atan" => Some(Self::Atan),
-            b"sinh" => Some(Self::Sinh),
-            b"cosh" => Some(Self::Cosh),
-            b"tanh" => Some(Self::Tanh),
-            b"exp" => Some(Self::Exp),
-            b"log" => Some(Self::Log),
-            b"log10" => Some(Self::Log10),
-            b"log2" => Some(Self::Log2),
-            b"floor" => Some(Self::Floor),
-            b"ceil" => Some(Self::Ceil),
-            b"round" => Some(Self::Round),
-            b"trunc" => Some(Self::Trunc),
-            b"int" => Some(Self::Int),
-            b"rnd" => Some(Self::Rnd),
-            b"pow" => Some(Self::Pow),
-            b"atan2" => Some(Self::Atan2),
-            b"min" => Some(Self::Min),
-            b"max" => Some(Self::Max),
-            b"fmod" => Some(Self::Fmod),
-            b"hypot" => Some(Self::Hypot),
-            b"rgb" => Some(Self::Rgb),
-            b"clamp" => Some(Self::Clamp),
-            b"rgba" => Some(Self::Rgba),
-            b"argb" => Some(Self::Argb),
+            b"rand" => Some(Self::Nullary(NullaryFn::Rand)),
+            b"abs" => Some(Self::Unary(UnaryFn::Abs)),
+            b"fabs" => Some(Self::Unary(UnaryFn::Fabs)),
+            b"sqrt" => Some(Self::Unary(UnaryFn::Sqrt)),
+            b"sin" => Some(Self::Unary(UnaryFn::Sin)),
+            b"cos" => Some(Self::Unary(UnaryFn::Cos)),
+            b"tan" => Some(Self::Unary(UnaryFn::Tan)),
+            b"asin" => Some(Self::Unary(UnaryFn::Asin)),
+            b"acos" => Some(Self::Unary(UnaryFn::Acos)),
+            b"atan" => Some(Self::Unary(UnaryFn::Atan)),
+            b"sinh" => Some(Self::Unary(UnaryFn::Sinh)),
+            b"cosh" => Some(Self::Unary(UnaryFn::Cosh)),
+            b"tanh" => Some(Self::Unary(UnaryFn::Tanh)),
+            b"exp" => Some(Self::Unary(UnaryFn::Exp)),
+            b"log" => Some(Self::Unary(UnaryFn::Log)),
+            b"log10" => Some(Self::Unary(UnaryFn::Log10)),
+            b"log2" => Some(Self::Unary(UnaryFn::Log2)),
+            b"floor" => Some(Self::Unary(UnaryFn::Floor)),
+            b"ceil" => Some(Self::Unary(UnaryFn::Ceil)),
+            b"round" => Some(Self::Unary(UnaryFn::Round)),
+            b"trunc" => Some(Self::Unary(UnaryFn::Trunc)),
+            b"int" => Some(Self::Unary(UnaryFn::Int)),
+            b"rnd" => Some(Self::Unary(UnaryFn::Rnd)),
+            b"pow" => Some(Self::Binary(BinaryFn::Pow)),
+            b"atan2" => Some(Self::Binary(BinaryFn::Atan2)),
+            b"min" => Some(Self::Binary(BinaryFn::Min)),
+            b"max" => Some(Self::Binary(BinaryFn::Max)),
+            b"fmod" => Some(Self::Binary(BinaryFn::Fmod)),
+            b"hypot" => Some(Self::Binary(BinaryFn::Hypot)),
+            b"shl" => Some(Self::Binary(BinaryFn::Shl)),
+            b"shr" => Some(Self::Binary(BinaryFn::Shr)),
+            b"sar" => Some(Self::Binary(BinaryFn::Sar)),
+            b"rgb" => Some(Self::Ternary(TernaryFn::Rgb)),
+            b"clamp" => Some(Self::Ternary(TernaryFn::Clamp)),
+            b"rgba" => Some(Self::Quaternary(QuaternaryFn::Rgba)),
+            b"argb" => Some(Self::Quaternary(QuaternaryFn::Argb)),
             _ => None,
-        }
-    }
-    const fn arity(self) -> usize {
-        match self {
-            Self::Abs
-            | Self::Fabs
-            | Self::Sqrt
-            | Self::Sin
-            | Self::Cos
-            | Self::Tan
-            | Self::Asin
-            | Self::Acos
-            | Self::Atan
-            | Self::Sinh
-            | Self::Cosh
-            | Self::Tanh
-            | Self::Exp
-            | Self::Log
-            | Self::Log10
-            | Self::Log2
-            | Self::Floor
-            | Self::Ceil
-            | Self::Round
-            | Self::Trunc
-            | Self::Int
-            | Self::Rnd => 1,
-            Self::Pow | Self::Atan2 | Self::Min | Self::Max | Self::Fmod | Self::Hypot => 2,
-            Self::Rgb | Self::Clamp => 3,
-            Self::Rgba | Self::Argb => 4,
         }
     }
 }
@@ -262,6 +275,28 @@ impl<F: Fn(Variable<'_>) -> Result<u32>, R: Fn(u32) -> u32> Parser<'_, F, R> {
         };
         Self::checked(value)
     }
+    fn comma(&mut self) -> Result<()> {
+        self.spaces();
+        ensure!(
+            self.bytes.get(self.at) == Some(&b','),
+            "missing function argument separator"
+        );
+        self.at += 1;
+        Ok(())
+    }
+    fn cast_suffix(&mut self, value: f64) -> Result<f64> {
+        match self.bytes.get(self.at) {
+            Some(b'i') => {
+                self.at += 1;
+                Ok(f64::from(value as i64 as i32))
+            }
+            Some(b'f') => {
+                self.at += 1;
+                Self::checked(f64::from(f32::from_bits(value as i64 as u32)))
+            }
+            _ => Ok(value),
+        }
+    }
     fn atom(&mut self, depth: usize) -> Result<f64> {
         ensure!(depth < 64, "expression nesting exceeds 64");
         self.spaces();
@@ -288,87 +323,118 @@ impl<F: Fn(Variable<'_>) -> Result<u32>, R: Fn(u32) -> u32> Parser<'_, F, R> {
                     "missing function opening parenthesis"
                 );
                 self.at += 1;
-                let arity = func.arity();
-                let mut args = [0.0f64; 4];
-                for index in 0..arity {
-                    if index > 0 {
-                        self.spaces();
-                        ensure!(
-                            self.bytes.get(self.at) == Some(&b','),
-                            "missing function argument separator"
-                        );
-                        self.at += 1;
+                let call = match func {
+                    ExprFn::Nullary(func) => ExprCall::Nullary(func),
+                    ExprFn::Unary(func) => ExprCall::Unary(func, self.sum(depth + 1)?),
+                    ExprFn::Binary(func) => {
+                        let a = self.sum(depth + 1)?;
+                        self.comma()?;
+                        let b = self.sum(depth + 1)?;
+                        ExprCall::Binary(func, a, b)
                     }
-                    args[index] = self.sum(depth + 1)?;
-                }
+                    ExprFn::Ternary(func) => {
+                        let a = self.sum(depth + 1)?;
+                        self.comma()?;
+                        let b = self.sum(depth + 1)?;
+                        self.comma()?;
+                        let c = self.sum(depth + 1)?;
+                        ExprCall::Ternary(func, a, b, c)
+                    }
+                    ExprFn::Quaternary(func) => {
+                        let a = self.sum(depth + 1)?;
+                        self.comma()?;
+                        let b = self.sum(depth + 1)?;
+                        self.comma()?;
+                        let c = self.sum(depth + 1)?;
+                        self.comma()?;
+                        let d = self.sum(depth + 1)?;
+                        ExprCall::Quaternary(func, a, b, c, d)
+                    }
+                };
                 self.spaces();
                 ensure!(
                     self.bytes.get(self.at) == Some(&b')'),
                     "missing function closing parenthesis"
                 );
                 self.at += 1;
-                let [a, b, c, d] = args;
-                let result = match func {
-                    ExprFn::Abs => f64::from((a as i64 as i32).wrapping_abs()),
-                    ExprFn::Fabs => a.abs(),
-                    ExprFn::Sqrt => a.sqrt(),
-                    // Native 401d73/401dc6/401e19/401e45 use x87 radians.
-                    ExprFn::Sin => a.sin(),
-                    ExprFn::Cos => a.cos(),
-                    ExprFn::Tan => a.tan(),
-                    ExprFn::Asin => a.asin(),
-                    ExprFn::Acos => a.acos(),
-                    ExprFn::Atan => a.atan(),
-                    ExprFn::Sinh => a.sinh(),
-                    ExprFn::Cosh => a.cosh(),
-                    ExprFn::Tanh => a.tanh(),
-                    ExprFn::Exp => a.exp(),
-                    ExprFn::Log => a.ln(),
-                    ExprFn::Log10 => a.log10(),
-                    ExprFn::Log2 => a.log2(),
-                    ExprFn::Floor => a.floor(),
-                    ExprFn::Ceil => a.ceil(),
-                    ExprFn::Round => a.round(),
-                    ExprFn::Trunc => a.trunc(),
-                    ExprFn::Int => f64::from(a as i64 as i32),
-                    ExprFn::Rnd => f64::from((self.random)(a as i64 as u32)),
-                    ExprFn::Pow => a.powf(b),
-                    ExprFn::Atan2 => a.atan2(b),
-                    ExprFn::Min => a.min(b),
-                    ExprFn::Max => a.max(b),
-                    ExprFn::Fmod => {
-                        ensure!(b != 0.0, "expression remainder by zero");
-                        a % b
-                    }
-                    ExprFn::Hypot => a.hypot(b),
-                    ExprFn::Rgb => {
-                        let red = (a as i64 as u32) & 0xff;
-                        let green = (b as i64 as u32) & 0xff;
-                        let blue = (c as i64 as u32) & 0xff;
-                        f64::from(red | (green << 8) | (blue << 16))
-                    }
-                    ExprFn::Clamp => {
-                        ensure!(b <= c, "invalid clamp bounds");
-                        a.clamp(b, c)
-                    }
-                    ExprFn::Rgba => {
-                        let red = (a as i64 as u32) & 0xff;
-                        let green = (b as i64 as u32) & 0xff;
-                        let blue = (c as i64 as u32) & 0xff;
-                        let alpha = (d as i64 as u32) & 0xff;
-                        f64::from(red | (green << 8) | (blue << 16) | (alpha << 24))
-                    }
-                    ExprFn::Argb => {
-                        let alpha = (a as i64 as u32) & 0xff;
-                        let red = (b as i64 as u32) & 0xff;
-                        let green = (c as i64 as u32) & 0xff;
-                        let blue = (d as i64 as u32) & 0xff;
-                        f64::from(blue | (green << 8) | (red << 16) | (alpha << 24))
-                    }
+                let result = match call {
+                    ExprCall::Nullary(NullaryFn::Rand) => f64::from((self.random)(0x8000)),
+                    ExprCall::Unary(func, a) => match func {
+                        UnaryFn::Abs => f64::from((a as i64 as i32).wrapping_abs()),
+                        UnaryFn::Fabs => a.abs(),
+                        UnaryFn::Sqrt => a.sqrt(),
+                        // Native 401d73/401dc6/401e19/401e45 use x87 radians.
+                        UnaryFn::Sin => a.sin(),
+                        UnaryFn::Cos => a.cos(),
+                        UnaryFn::Tan => a.tan(),
+                        UnaryFn::Asin => a.asin(),
+                        UnaryFn::Acos => a.acos(),
+                        UnaryFn::Atan => a.atan(),
+                        UnaryFn::Sinh => a.sinh(),
+                        UnaryFn::Cosh => a.cosh(),
+                        UnaryFn::Tanh => a.tanh(),
+                        UnaryFn::Exp => a.exp(),
+                        UnaryFn::Log => a.ln(),
+                        UnaryFn::Log10 => a.log10(),
+                        UnaryFn::Log2 => a.log2(),
+                        UnaryFn::Floor => a.floor(),
+                        UnaryFn::Ceil => a.ceil(),
+                        UnaryFn::Round => a.round(),
+                        UnaryFn::Trunc => a.trunc(),
+                        UnaryFn::Int => f64::from(a as i64 as i32),
+                        UnaryFn::Rnd => f64::from((self.random)(a as i64 as u32)),
+                    },
+                    ExprCall::Binary(func, a, b) => match func {
+                        BinaryFn::Pow => a.powf(b),
+                        BinaryFn::Atan2 => a.atan2(b),
+                        BinaryFn::Min => a.min(b),
+                        BinaryFn::Max => a.max(b),
+                        BinaryFn::Fmod => {
+                            ensure!(b != 0.0, "expression remainder by zero");
+                            a % b
+                        }
+                        BinaryFn::Hypot => a.hypot(b),
+                        // Native v2.50 4020ef/402179/402203: shl/shr zero-extend u32, sar sign-extends i32.
+                        BinaryFn::Shl => f64::from((a as i64 as u32).wrapping_shl(b as i64 as u32)),
+                        BinaryFn::Shr => f64::from((a as i64 as u32).wrapping_shr(b as i64 as u32)),
+                        BinaryFn::Sar => f64::from((a as i64 as i32).wrapping_shr(b as i64 as u32)),
+                    },
+                    ExprCall::Ternary(func, a, b, c) => match func {
+                        TernaryFn::Rgb => {
+                            let red = (a as i64 as u32) & 0xff;
+                            let green = (b as i64 as u32) & 0xff;
+                            let blue = (c as i64 as u32) & 0xff;
+                            f64::from(red | (green << 8) | (blue << 16))
+                        }
+                        TernaryFn::Clamp => {
+                            ensure!(b <= c, "invalid clamp bounds");
+                            a.clamp(b, c)
+                        }
+                    },
+                    ExprCall::Quaternary(func, a, b, c, d) => match func {
+                        QuaternaryFn::Rgba => {
+                            let red = (a as i64 as u32) & 0xff;
+                            let green = (b as i64 as u32) & 0xff;
+                            let blue = (c as i64 as u32) & 0xff;
+                            let alpha = (d as i64 as u32) & 0xff;
+                            f64::from(red | (green << 8) | (blue << 16) | (alpha << 24))
+                        }
+                        QuaternaryFn::Argb => {
+                            let alpha = (a as i64 as u32) & 0xff;
+                            let red = (b as i64 as u32) & 0xff;
+                            let green = (c as i64 as u32) & 0xff;
+                            let blue = (d as i64 as u32) & 0xff;
+                            f64::from(blue | (green << 8) | (red << 16) | (alpha << 24))
+                        }
+                    },
                 };
-                Self::checked(result)
+                let value = Self::checked(result)?;
+                self.cast_suffix(value)
             }
             b'-' => Self::checked(-self.atom(depth + 1)?),
+            b'+' => self.atom(depth + 1),
+            b'!' => Ok(f64::from(u32::from(self.atom(depth + 1)? == 0.0))),
+            b'~' => Ok(f64::from(!(self.atom(depth + 1)? as i64 as i32))),
             b'(' => {
                 let value = self.sum(depth + 1)?;
                 self.spaces();
@@ -377,12 +443,7 @@ impl<F: Fn(Variable<'_>) -> Result<u32>, R: Fn(u32) -> u32> Parser<'_, F, R> {
                     "missing expression closing parenthesis"
                 );
                 self.at += 1;
-                if self.bytes.get(self.at) == Some(&b'i') {
-                    self.at += 1;
-                    Ok(f64::from(value as i64 as i32))
-                } else {
-                    Ok(value)
-                }
+                self.cast_suffix(value)
             }
             b'{' => {
                 let start = self.at;
@@ -477,6 +538,75 @@ impl<F: Fn(Variable<'_>) -> Result<u32>, R: Fn(u32) -> u32> Parser<'_, F, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shift_rand_unary_and_suffix_functions_match_native_v250() {
+        // Real CHIPPANA START.SCN expressions:
+        let aligned = evaluate(b"shl(shr(({ex}-{bx}+7),2),2)", |var| match var {
+            Variable::Named(b"ex") => Ok(100),
+            Variable::Named(b"bx") => Ok(10),
+            _ => bail!("unexpected variable"),
+        })
+        .unwrap();
+        assert_eq!(aligned, 96);
+
+        let padded = evaluate(b"shl((shr(({ss}f),3)+1),3)", |var| match var {
+            Variable::Named(b"ss") => Ok(20.0f32.to_bits()),
+            _ => bail!("unexpected variable"),
+        })
+        .unwrap();
+        assert_eq!(padded, 24);
+
+        assert_eq!(
+            evaluate(b"shl(1,{l})", |var| match var {
+                Variable::Named(b"l") => Ok(5),
+                _ => bail!("unexpected variable"),
+            })
+            .unwrap(),
+            32
+        );
+
+        // Native shl/shr zero-extend u32 while sar sign-extends i32.
+        assert_eq!(
+            evaluate_real(b"shl(1, 31)", |_| Ok(0)).unwrap(),
+            2_147_483_648.0
+        );
+        assert_eq!(
+            evaluate_real(b"shr(-16, 4)", |_| Ok(0)).unwrap(),
+            268_435_455.0
+        );
+        assert_eq!(evaluate_real(b"sar(-16, 4)", |_| Ok(0)).unwrap(), -1.0);
+        assert_eq!(
+            evaluate_real(b"-(shr(-16, 4))", |_| Ok(0)).unwrap(),
+            -268_435_455.0
+        );
+
+        // Zero-arity rand() delegates to 0x8000 bound (MSVC rand range 0..=0x7fff).
+        assert_eq!(
+            evaluate_with_random(
+                b"rand()+1",
+                |_| bail!("unexpected variable"),
+                |bound| {
+                    assert_eq!(bound, 0x8000);
+                    12345
+                }
+            )
+            .unwrap(),
+            12346
+        );
+        assert!(evaluate(b"rand(1)", |_| Ok(0)).is_err());
+
+        // Unary !, ~, + and trailing i/f suffixes on calls and groups.
+        assert_eq!(evaluate(b"!0", |_| Ok(0)).unwrap(), 1);
+        assert_eq!(evaluate(b"!(5)", |_| Ok(0)).unwrap(), 0);
+        assert_eq!(evaluate_real(b"~0", |_| Ok(0)).unwrap(), -1.0);
+        assert_eq!(evaluate_real(b"+42", |_| Ok(0)).unwrap(), 42.0);
+        assert_eq!(evaluate_real(b"(1069547520)f", |_| Ok(0)).unwrap(), 1.5);
+        assert_eq!(
+            evaluate_real(b"shl(1, 31)i", |_| Ok(0)).unwrap(),
+            -2_147_483_648.0
+        );
+    }
+
     #[test]
     fn rnd_delegates_bound_and_returns_generator_value() {
         let value = evaluate_with_random(
