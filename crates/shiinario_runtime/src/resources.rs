@@ -16,7 +16,8 @@ mod graphics;
 mod raw_image;
 mod trig;
 
-const LIMIT: usize = 256 * 1024 * 1024;
+const LIMIT_MIB: usize = 1024;
+const LIMIT: usize = LIMIT_MIB * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Surface {
     pub width: u32,
@@ -827,7 +828,7 @@ impl Resources {
                 .context("audio stream size overflow")?;
             ensure!(
                 bytes <= LIMIT - retained,
-                "drawing and audio resources exceed 256 MiB"
+                "drawing and audio resources exceed {LIMIT_MIB} MiB"
             );
             samples.extend_from_slice(packet);
             Ok(())
@@ -1566,7 +1567,7 @@ impl Resources {
             .get(&id)
             .map_or(0, |surface| surface.pixels.len());
         let resident = self.resident - old + size;
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         let pixels = SharedMemory::zeroed(size)?;
         self.gdi.forget_surface(id);
         self.surfaces.insert(
@@ -1613,7 +1614,7 @@ impl Resources {
         image::frames(&data)?;
         let old = self.images.get(&id).map_or(0, Image::size);
         let resident = self.resident - old + data.len();
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         self.decoded_frames.get_mut().remove(id);
         self.images.insert(id, Image::Encoded(data));
         self.image_origins.retain(|&(slot, _), _| slot != id);
@@ -1628,7 +1629,7 @@ impl Resources {
     ) -> Result<()> {
         ensure!(id < self.image_slot_limit.0, "image slot out of bounds");
         let resident = self.resident - self.images.get(&id).map_or(0, Image::size) + memory.len();
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         let mut bytes = memory.read(0, memory.len())?;
         image::unpack_incremental(&mut bytes)?;
         image::relocate(&mut bytes, address, true)?;
@@ -1661,7 +1662,7 @@ impl Resources {
                 .context("audio buffer size overflow")?;
             ensure!(
                 bytes <= LIMIT - retained,
-                "drawing and audio resources exceed 256 MiB"
+                "drawing and audio resources exceed {LIMIT_MIB} MiB"
             );
             samples.extend_from_slice(packet);
             Ok(())
@@ -1726,7 +1727,7 @@ impl Resources {
             .checked_sub(self.images.get(&id).map_or(0, Image::size))
             .and_then(|value| value.checked_add(size))
             .context("image budget overflow")?;
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         let mut frames = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let mut rgba = vec![0; size / count as usize];
