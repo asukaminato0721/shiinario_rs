@@ -102,7 +102,7 @@ impl Session {
         let mut vm = BinaryVm::with_version(name, project.read(name)?, project.config.version)?;
         // Titles can precede the first story load.
         vm.set_text_encoding(initial_text_encoding(project));
-        vm.set_viewport(project.config.width, project.config.height)?;
+        vm.set_viewport(project.config.viewport);
         if let Some(value) = project.config.values.get("background") {
             let value: i32 = value.parse().context("invalid Background configuration")?;
             if value != -1 {
@@ -954,12 +954,7 @@ impl Session {
                                 destination: 0,
                                 ..
                             }) => {
-                                resources.invalidate_display([
-                                    0,
-                                    0,
-                                    project.config.width as i32,
-                                    project.config.height as i32,
-                                ]);
+                                resources.invalidate_display(project.config.viewport.rect());
                             }
                             PlatformRequest::ArithmeticSurface(
                                 shiinario_scenario::SurfaceArithmetic { copy, .. },

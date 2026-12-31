@@ -1,7 +1,56 @@
 //! Version selection shared by configuration, archive decoding and the VM.
 pub mod coroutine;
 
+use anyhow::{Result, ensure};
 use serde::{Serialize, Serializer};
+
+/// Bounded, non-empty logical canvas dimensions validated at configuration parse time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Viewport {
+    width: u32,
+    height: u32,
+}
+
+impl Viewport {
+    /// Matches the maximum surface dimension accepted by the drawing subsystem.
+    pub const MAX_DIMENSION: u32 = 16384;
+
+    pub fn new(width: u32, height: u32) -> Result<Self> {
+        ensure!(
+            width > 0
+                && height > 0
+                && width <= Self::MAX_DIMENSION
+                && height <= Self::MAX_DIMENSION,
+            "unsupported viewport {width}x{height}"
+        );
+        Ok(Self { width, height })
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+
+    pub const fn size(self) -> [u32; 2] {
+        [self.width, self.height]
+    }
+
+    pub const fn rect(self) -> [i32; 4] {
+        [0, 0, self.width as i32, self.height as i32]
+    }
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            height: 600,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EngineVersion {

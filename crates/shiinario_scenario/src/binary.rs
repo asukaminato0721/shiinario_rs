@@ -1,7 +1,7 @@
 //! Verified subset of the supplied v2.47 engine. See docs/SCN_RESEARCH.md.
 use crate::{Event, Location, SharedMemory};
 use anyhow::{Context, Result, bail, ensure};
-use shiinario_core::EngineVersion;
+use shiinario_core::{EngineVersion, Viewport};
 use std::sync::Arc;
 mod compat;
 mod image_memory;
@@ -934,7 +934,7 @@ pub struct BinaryVm {
     random_seed: u32,
     random_state: std::cell::Cell<u32>,
     media_flags: u32,
-    viewport: [u32; 2],
+    viewport: Viewport,
     pending: Option<(Event, Option<Destination>)>,
     allocations: std::collections::BTreeMap<u32, Vec<u8>>,
     shared_regions: std::collections::BTreeMap<u32, SharedMemory>,
@@ -1079,7 +1079,7 @@ impl BinaryVm {
             random_seed: 0,
             random_state: std::cell::Cell::new(1),
             media_flags: 0,
-            viewport: [800, 600],
+            viewport: Viewport::default(),
             pending: None,
             allocations: Default::default(),
             shared_regions: Default::default(),
@@ -1463,10 +1463,8 @@ impl BinaryVm {
     pub fn set_background_mode(&mut self, value: u32) {
         self.background_mode = value;
     }
-    pub fn set_viewport(&mut self, width: u32, height: u32) -> Result<()> {
-        ensure!(width > 0 && height > 0, "empty viewport");
-        self.viewport = [width, height];
-        Ok(())
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
     }
     /// Complete the outstanding platform request. Repeated step calls before a
     /// response return the same request, without executing the next instruction.
@@ -3837,7 +3835,7 @@ impl BinaryVm {
                 }
             },
             0x04ee => scan::Layout::Operands(4) => {
-                for value in [0, 0, self.viewport[0], self.viewport[1]] {
+                for value in [0, 0, self.viewport.width(), self.viewport.height()] {
                     writes.push((self.destination(&mut cursor)?, value));
                 }
             },
@@ -3871,7 +3869,7 @@ impl BinaryVm {
                 self.frame_blend_level = level;
                 if level != 256 && self.last_frame_blend != Some(level) {
                     let point = |id| SurfacePoint { id, x: 0, y: 0 };
-                    let size = self.viewport.map(|n| n as i32);
+                    let size = self.viewport.size().map(|n| n as i32);
                     request = Some(match level {
                         0 => PlatformRequest::FillSurface {
                             id: 0,
@@ -4124,8 +4122,8 @@ impl BinaryVm {
                 ensure!(id < 256, "surface index {id} out of bounds");
                 request = Some(PlatformRequest::CreateSurface {
                     id,
-                    width: self.viewport[0],
-                    height: self.viewport[1],
+                    width: self.viewport.width(),
+                    height: self.viewport.height(),
                     flags,
                 });
             },
@@ -5336,7 +5334,7 @@ impl BinaryVm {
                 let values = if opcode == 0x03c0 {
                     self.version.program_info()
                 } else {
-                    self.viewport
+                    self.viewport.size()
                 };
                 for value in values {
                     writes.push((self.destination(&mut cursor)?, value));
