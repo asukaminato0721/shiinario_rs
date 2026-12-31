@@ -39,6 +39,16 @@ impl SharedMemory {
     pub(crate) fn borrow(&self) -> std::cell::Ref<'_, [u8]> {
         std::cell::Ref::map(self.0.0.borrow(), Vec::as_slice)
     }
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let bytes = self.0.0.borrow();
+        f(&bytes)
+    }
+    pub fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut bytes = self.0.0.borrow_mut();
+        let out = f(&mut bytes);
+        self.0.1.set(self.0.1.get().wrapping_add(1));
+        out
+    }
     pub fn is_empty(&self) -> bool {
         false
     }

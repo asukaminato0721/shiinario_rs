@@ -232,6 +232,7 @@ fn main() -> Result<()> {
                             })
                         },
                     ),
+                    surface_digests: !summary,
                 },
                 |event| {
                     use shiinario_scenario::{Event, PlatformRequest};

@@ -72,6 +72,7 @@ pub struct Session {
     scan_repeats: std::collections::BTreeMap<u32, crate::input::ControlRepeat>,
     input_settings: crate::input::InputSettings,
     frame_fade: Option<(u32, u32)>,
+    emit_surface_digests: bool,
 }
 
 /// Precondition: `project` contains the resolved game archives.
@@ -127,7 +128,11 @@ impl Session {
             scan_repeats: Default::default(),
             input_settings,
             frame_fade: None,
+            emit_surface_digests: false,
         })
+    }
+    pub fn set_emit_surface_digests(&mut self, enabled: bool) {
+        self.emit_surface_digests = enabled;
     }
     pub fn surface(&self, id: u32) -> Option<Surface> {
         self.resources.surface(id)
@@ -1030,13 +1035,13 @@ impl Session {
                                     )
                                 })?;
                             }
-                            PlatformRequest::DrawImages { id, .. } => {
+                            PlatformRequest::DrawImages { id, .. } if self.emit_surface_digests => {
                                 let memory = resources
                                     .surface_memory(*id)
                                     .context("draw surface missing")?;
-                                let bgr_sha256 = base16ct::lower::encode_string(&Sha256::digest(
-                                    memory.read(0, memory.len())?,
-                                ));
+                                let bgr_sha256 = memory.with_bytes(|bytes| {
+                                    base16ct::lower::encode_string(&Sha256::digest(bytes))
+                                });
                                 emit(&Event::SurfaceDigest {
                                     id: *id,
                                     bgr_sha256,

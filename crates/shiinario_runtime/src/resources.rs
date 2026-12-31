@@ -732,21 +732,21 @@ impl Resources {
         }
         let display = self.display.as_mut().unwrap();
         let stride = surface.width as usize * 4;
-        let bytes = surface
-            .pixels
-            .read(top * surface.stride, (bottom - top) * surface.stride)
-            .expect("clipped display rows are inside the drawing surface");
-        for (y, row) in (top..bottom).zip(bytes.chunks_exact(surface.stride)) {
-            let target = &mut display.rgba[y * stride + left * 4..y * stride + right * 4];
-            for (rgba, bgr) in target
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(row[left * 3..right * 3].as_chunks::<3>().0)
-            {
-                rgba.copy_from_slice(&[bgr[2], bgr[1], bgr[0], 255]);
+        let src_stride = surface.stride;
+        surface.pixels.with_bytes(|bytes| {
+            let slice = &bytes[top * src_stride..bottom * src_stride];
+            for (y, row) in (top..bottom).zip(slice.chunks_exact(src_stride)) {
+                let target = &mut display.rgba[y * stride + left * 4..y * stride + right * 4];
+                for (rgba, bgr) in target
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row[left * 3..right * 3].as_chunks::<3>().0)
+                {
+                    *rgba = [bgr[2], bgr[1], bgr[0], 255];
+                }
             }
-        }
+        });
     }
     pub fn display(&self) -> Option<&Surface> {
         self.display.as_ref()
@@ -1113,16 +1113,20 @@ impl Resources {
             .surfaces
             .get(&id)
             .context("drawing surface is not allocated")?;
+        let dst_width = destination.width;
+        let dst_height = destination.height;
+        let dst_stride = destination.stride;
+        let dst_pixels = destination.pixels.clone();
         let [clip_left, clip_top, clip_right, clip_bottom] = clip
-            .unwrap_or([0, 0, destination.width as i32, destination.height as i32])
+            .unwrap_or([0, 0, dst_width as i32, dst_height as i32])
             .map(i64::from);
         let mut ordered: Vec<_> = items
             .iter()
             .filter(|item| item.flags & 0x8000_0000 != 0 && item.layer != u32::MAX)
             .collect();
         ordered.sort_by_key(|item| item.layer);
-        // Work in a private copy so a malformed later item cannot partially draw.
-        let mut pixels = destination.pixels.read(0, destination.pixels.len())?;
+        // Validate and decode all items up front so a malformed later item cannot partially draw.
+        let mut resolved = Vec::with_capacity(ordered.len());
         for item in ordered {
             if let Some(mode) = parse_mode(item.flags, item.extra[1])?
                 && self.image_frame_exists(item.image, item.frame)?
@@ -1135,77 +1139,206 @@ impl Resources {
                     .unwrap_or([frame.x, frame.y]);
                 let left = i64::from(item.x) + i64::from(origin_x);
                 let top = i64::from(item.y) + i64::from(origin_y);
-                let right =
-                    (left + i64::from(frame.surface.width)).min(i64::from(destination.width));
-                let bottom =
-                    (top + i64::from(frame.surface.height)).min(i64::from(destination.height));
-                for y in top.max(0).max(clip_top)..bottom.min(clip_bottom) {
-                    for x in left.max(0).max(clip_left)..right.min(clip_right) {
-                        let src = ((y - top) as usize * frame.surface.width as usize
-                            + (x - left) as usize)
-                            * 4;
-                        let method = frame.methods[src / 4];
-                        if matches!(method, 2..=5) {
-                            let rgba = &frame.surface.rgba[src..src + 4];
-                            let dst = y as usize * destination.stride + x as usize * 3;
-                            let src_alpha = i32::from(rgba[3]);
-                            for channel in 0..3 {
-                                let source = i32::from(rgba[2 - channel]);
-                                let old = i32::from(pixels[dst + channel]);
-                                pixels[dst + channel] = match mode {
-                                    ImageDrawMode::Normal => {
-                                        if method <= 3 || (src_alpha == 255 && method != 5) {
-                                            source as u8
+                resolved.push((frame, mode, left, top));
+            }
+        }
+        dst_pixels.with_bytes_mut(|pixels| {
+            for (frame, mode, left, top) in resolved {
+                let frame_width = frame.surface.width as usize;
+                let right = (left + i64::from(frame.surface.width)).min(i64::from(dst_width));
+                let bottom = (top + i64::from(frame.surface.height)).min(i64::from(dst_height));
+                let y0 = top.max(0).max(clip_top);
+                let y1 = bottom.min(clip_bottom);
+                let x0 = left.max(0).max(clip_left);
+                let x1 = right.min(clip_right);
+                if y0 < y1 && x0 < x1 {
+                    let span = (x1 - x0) as usize;
+                    let src_x0 = (x0 - left) as usize;
+                    let dst_x0 = x0 as usize * 3;
+                    match mode {
+                        ImageDrawMode::Normal => {
+                            for y in y0..y1 {
+                                let src_row = (y - top) as usize * frame_width + src_x0;
+                                let dst_row = y as usize * dst_stride + dst_x0;
+                                let methods = &frame.methods[src_row..src_row + span];
+                                let src_rgba =
+                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                for ((&method, rgba), dst) in methods
+                                    .iter()
+                                    .zip(src_rgba.as_chunks::<4>().0)
+                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                {
+                                    if matches!(method, 2..=5) {
+                                        let a = i32::from(rgba[3]);
+                                        if method <= 3 || (a == 255 && method != 5) {
+                                            *dst = [rgba[2], rgba[1], rgba[0]];
                                         } else {
-                                            (old + (((source - old) * src_alpha) >> 8)) as u8
+                                            let b = i32::from(dst[0]);
+                                            let g = i32::from(dst[1]);
+                                            let r = i32::from(dst[2]);
+                                            dst[0] =
+                                                (b + (((i32::from(rgba[2]) - b) * a) >> 8)) as u8;
+                                            dst[1] =
+                                                (g + (((i32::from(rgba[1]) - g) * a) >> 8)) as u8;
+                                            dst[2] =
+                                                (r + (((i32::from(rgba[0]) - r) * a) >> 8)) as u8;
                                         }
                                     }
-                                    ImageDrawMode::Alpha { weight } => {
+                                }
+                            }
+                        }
+                        ImageDrawMode::Alpha { weight } => {
+                            let inv = 256 - weight;
+                            for y in y0..y1 {
+                                let src_row = (y - top) as usize * frame_width + src_x0;
+                                let dst_row = y as usize * dst_stride + dst_x0;
+                                let methods = &frame.methods[src_row..src_row + span];
+                                let src_rgba =
+                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                for ((&method, rgba), dst) in methods
+                                    .iter()
+                                    .zip(src_rgba.as_chunks::<4>().0)
+                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                {
+                                    if matches!(method, 2..=5) {
+                                        let b = i32::from(dst[0]);
+                                        let g = i32::from(dst[1]);
+                                        let r = i32::from(dst[2]);
                                         if method <= 3 {
-                                            (scale_lut(source, weight)
-                                                + scale_lut(old, 256 - weight))
-                                                as u8
+                                            dst[0] = (scale_lut(i32::from(rgba[2]), weight)
+                                                + scale_lut(b, inv))
+                                                as u8;
+                                            dst[1] = (scale_lut(i32::from(rgba[1]), weight)
+                                                + scale_lut(g, inv))
+                                                as u8;
+                                            dst[2] = (scale_lut(i32::from(rgba[0]), weight)
+                                                + scale_lut(r, inv))
+                                                as u8;
                                         } else {
-                                            let alpha = scale_lut(src_alpha, weight);
-                                            (old + (((source - old) * alpha) >> 8)) as u8
+                                            let a = scale_lut(i32::from(rgba[3]), weight);
+                                            dst[0] =
+                                                (b + (((i32::from(rgba[2]) - b) * a) >> 8)) as u8;
+                                            dst[1] =
+                                                (g + (((i32::from(rgba[1]) - g) * a) >> 8)) as u8;
+                                            dst[2] =
+                                                (r + (((i32::from(rgba[0]) - r) * a) >> 8)) as u8;
                                         }
                                     }
-                                    ImageDrawMode::Tint { weight, bgr } => {
-                                        let tinted = scale_lut(source, 256 - weight)
-                                            + scale_lut(bgr[channel], weight);
-                                        if method <= 3 || (src_alpha == 255 && method != 5) {
-                                            tinted as u8
+                                }
+                            }
+                        }
+                        ImageDrawMode::Tint { weight, bgr } => {
+                            let inv = 256 - weight;
+                            let tint_b = scale_lut(bgr[0], weight);
+                            let tint_g = scale_lut(bgr[1], weight);
+                            let tint_r = scale_lut(bgr[2], weight);
+                            for y in y0..y1 {
+                                let src_row = (y - top) as usize * frame_width + src_x0;
+                                let dst_row = y as usize * dst_stride + dst_x0;
+                                let methods = &frame.methods[src_row..src_row + span];
+                                let src_rgba =
+                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                for ((&method, rgba), dst) in methods
+                                    .iter()
+                                    .zip(src_rgba.as_chunks::<4>().0)
+                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                {
+                                    if matches!(method, 2..=5) {
+                                        let tb = scale_lut(i32::from(rgba[2]), inv) + tint_b;
+                                        let tg = scale_lut(i32::from(rgba[1]), inv) + tint_g;
+                                        let tr = scale_lut(i32::from(rgba[0]), inv) + tint_r;
+                                        let a = i32::from(rgba[3]);
+                                        if method <= 3 || (a == 255 && method != 5) {
+                                            *dst = [tb as u8, tg as u8, tr as u8];
                                         } else {
-                                            (old + (((tinted - old) * src_alpha) >> 8)) as u8
+                                            let b = i32::from(dst[0]);
+                                            let g = i32::from(dst[1]);
+                                            let r = i32::from(dst[2]);
+                                            dst[0] = (b + (((tb - b) * a) >> 8)) as u8;
+                                            dst[1] = (g + (((tg - g) * a) >> 8)) as u8;
+                                            dst[2] = (r + (((tr - r) * a) >> 8)) as u8;
                                         }
                                     }
-                                    ImageDrawMode::Silhouette { weight, bgr } => {
+                                }
+                            }
+                        }
+                        ImageDrawMode::Silhouette { weight, bgr } => {
+                            let inv = 256 - weight;
+                            let sil_b = scale_lut(bgr[0], weight);
+                            let sil_g = scale_lut(bgr[1], weight);
+                            let sil_r = scale_lut(bgr[2], weight);
+                            for y in y0..y1 {
+                                let src_row = (y - top) as usize * frame_width + src_x0;
+                                let dst_row = y as usize * dst_stride + dst_x0;
+                                let methods = &frame.methods[src_row..src_row + span];
+                                let src_rgba =
+                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                for ((&method, rgba), dst) in methods
+                                    .iter()
+                                    .zip(src_rgba.as_chunks::<4>().0)
+                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                {
+                                    if matches!(method, 2..=5) {
+                                        let b = i32::from(dst[0]);
+                                        let g = i32::from(dst[1]);
+                                        let r = i32::from(dst[2]);
                                         if method <= 3 {
-                                            (scale_lut(old, 256 - weight)
-                                                + scale_lut(bgr[channel], weight))
-                                                as u8
+                                            dst[0] = (scale_lut(b, inv) + sil_b) as u8;
+                                            dst[1] = (scale_lut(g, inv) + sil_g) as u8;
+                                            dst[2] = (scale_lut(r, inv) + sil_r) as u8;
                                         } else {
-                                            let alpha = scale_lut(src_alpha, weight);
-                                            (old + (((bgr[channel] - old) * alpha) >> 8)) as u8
+                                            let a = scale_lut(i32::from(rgba[3]), weight);
+                                            dst[0] = (b + (((bgr[0] - b) * a) >> 8)) as u8;
+                                            dst[1] = (g + (((bgr[1] - g) * a) >> 8)) as u8;
+                                            dst[2] = (r + (((bgr[2] - r) * a) >> 8)) as u8;
                                         }
                                     }
-                                    ImageDrawMode::Additive { weight } => {
-                                        let scaled = scale_lut(source, weight);
-                                        let addend = if method <= 3 {
-                                            scaled
+                                }
+                            }
+                        }
+                        ImageDrawMode::Additive { weight } => {
+                            for y in y0..y1 {
+                                let src_row = (y - top) as usize * frame_width + src_x0;
+                                let dst_row = y as usize * dst_stride + dst_x0;
+                                let methods = &frame.methods[src_row..src_row + span];
+                                let src_rgba =
+                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                for ((&method, rgba), dst) in methods
+                                    .iter()
+                                    .zip(src_rgba.as_chunks::<4>().0)
+                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                {
+                                    if matches!(method, 2..=5) {
+                                        let sb = scale_lut(i32::from(rgba[2]), weight);
+                                        let sg = scale_lut(i32::from(rgba[1]), weight);
+                                        let sr = scale_lut(i32::from(rgba[0]), weight);
+                                        if method <= 3 {
+                                            dst[0] = (i32::from(dst[0]) + sb).min(255) as u8;
+                                            dst[1] = (i32::from(dst[1]) + sg).min(255) as u8;
+                                            dst[2] = (i32::from(dst[2]) + sr).min(255) as u8;
                                         } else {
-                                            (scaled * src_alpha) >> 8
-                                        };
-                                        (old + addend).min(255) as u8
+                                            let a = i32::from(rgba[3]);
+                                            dst[0] = (i32::from(dst[0]) + ((sb * a) >> 8)).min(255)
+                                                as u8;
+                                            dst[1] = (i32::from(dst[1]) + ((sg * a) >> 8)).min(255)
+                                                as u8;
+                                            dst[2] = (i32::from(dst[2]) + ((sr * a) >> 8)).min(255)
+                                                as u8;
+                                        }
                                     }
-                                };
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        destination.pixels.write(0, &pixels)
+        });
+        Ok(())
     }
     fn mask_transition(&mut self, transition: &MaskTransition) -> Result<()> {
         let flags = transition.flags;
@@ -1302,15 +1435,33 @@ impl Resources {
         );
         // Native 417900 calls memmove separately for each row, top to bottom.
         // A downward overlapping copy therefore reads rows written earlier.
-        for row in 0..height {
-            let bytes = source.pixels.read(
-                (sy as usize + row) * source.stride + sx as usize * 3,
-                width * 3,
-            )?;
-            destination.pixels.write(
-                (top as usize + row) * destination.stride + left as usize * 3,
-                &bytes,
-            )?;
+        let row_bytes = width * 3;
+        let sx = sx as usize;
+        let sy = sy as usize;
+        let left = left as usize;
+        let top = top as usize;
+        if source.pixels.same_region(&destination.pixels) {
+            let stride = destination.stride;
+            destination.pixels.with_bytes_mut(|buf| {
+                for row in 0..height {
+                    let src_off = (sy + row) * stride + sx * 3;
+                    let dst_off = (top + row) * stride + left * 3;
+                    buf.copy_within(src_off..src_off + row_bytes, dst_off);
+                }
+            });
+        } else {
+            let src_stride = source.stride;
+            let dst_stride = destination.stride;
+            source.pixels.with_bytes(|src_buf| {
+                destination.pixels.with_bytes_mut(|dst_buf| {
+                    for row in 0..height {
+                        let src_off = (sy + row) * src_stride + sx * 3;
+                        let dst_off = (top + row) * dst_stride + left * 3;
+                        dst_buf[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&src_buf[src_off..src_off + row_bytes]);
+                    }
+                });
+            });
         }
         Ok(())
     }
@@ -1373,26 +1524,98 @@ impl Resources {
             return Ok(());
         }
         let bias = (total - 1) / 2;
-        for row in 0..height {
-            let read = |(surface, x, y): &(&DrawingSurface, usize, usize)| {
-                surface
-                    .pixels
-                    .read((y + row) * surface.stride + x * 3, width * 3)
-            };
-            let first = read(&sources[0])?;
-            let second = read(&sources[1])?;
-            let pixels: Vec<_> = first
-                .iter()
-                .zip(second)
-                .map(|(&x, y)| {
-                    (((u32::from(x) * a + bias) / total) + ((u32::from(y) * b + bias) / total))
-                        as u8
-                })
-                .collect();
-            destination.pixels.write(
-                (top as usize + row) * destination.stride + left as usize * 3,
-                &pixels,
-            )?;
+        let lut_a: [u8; 256] = std::array::from_fn(|x| ((x as u32 * a + bias) / total) as u8);
+        let lut_b: [u8; 256] = std::array::from_fn(|y| ((y as u32 * b + bias) / total) as u8);
+        let (s0, s0_x, s0_y) = sources[0];
+        let (s1, s1_x, s1_y) = sources[1];
+        let stride = destination.stride;
+        let row_bytes = width * 3;
+        let dst_x = left as usize;
+        let dst_y = top as usize;
+        let alias0 = s0.pixels.same_region(&destination.pixels);
+        let alias1 = s1.pixels.same_region(&destination.pixels);
+        match (alias0, alias1) {
+            (true, true) => {
+                let lut_both: [u8; 256] = std::array::from_fn(|v| lut_a[v].wrapping_add(lut_b[v]));
+                destination.pixels.with_bytes_mut(|dst| {
+                    for row in 0..height {
+                        let off = (dst_y + row) * stride + dst_x * 3;
+                        for byte in &mut dst[off..off + row_bytes] {
+                            *byte = lut_both[usize::from(*byte)];
+                        }
+                    }
+                });
+            }
+            (true, false) => {
+                s1.pixels.with_bytes(|second| {
+                    destination.pixels.with_bytes_mut(|dst| {
+                        for row in 0..height {
+                            let d_off = (dst_y + row) * stride + dst_x * 3;
+                            let s1_off = (s1_y + row) * stride + s1_x * 3;
+                            for (d, &y) in dst[d_off..d_off + row_bytes]
+                                .iter_mut()
+                                .zip(&second[s1_off..s1_off + row_bytes])
+                            {
+                                *d = lut_a[usize::from(*d)].wrapping_add(lut_b[usize::from(y)]);
+                            }
+                        }
+                    });
+                });
+            }
+            (false, true) => {
+                s0.pixels.with_bytes(|first| {
+                    destination.pixels.with_bytes_mut(|dst| {
+                        for row in 0..height {
+                            let d_off = (dst_y + row) * stride + dst_x * 3;
+                            let s0_off = (s0_y + row) * stride + s0_x * 3;
+                            for (d, &x) in dst[d_off..d_off + row_bytes]
+                                .iter_mut()
+                                .zip(&first[s0_off..s0_off + row_bytes])
+                            {
+                                *d = lut_a[usize::from(x)].wrapping_add(lut_b[usize::from(*d)]);
+                            }
+                        }
+                    });
+                });
+            }
+            (false, false) if s0.pixels.same_region(&s1.pixels) => {
+                s0.pixels.with_bytes(|src| {
+                    destination.pixels.with_bytes_mut(|dst| {
+                        for row in 0..height {
+                            let d_off = (dst_y + row) * stride + dst_x * 3;
+                            let s0_off = (s0_y + row) * stride + s0_x * 3;
+                            let s1_off = (s1_y + row) * stride + s1_x * 3;
+                            for ((d, &x), &y) in dst[d_off..d_off + row_bytes]
+                                .iter_mut()
+                                .zip(&src[s0_off..s0_off + row_bytes])
+                                .zip(&src[s1_off..s1_off + row_bytes])
+                            {
+                                *d = lut_a[usize::from(x)].wrapping_add(lut_b[usize::from(y)]);
+                            }
+                        }
+                    });
+                });
+            }
+            (false, false) => {
+                s0.pixels.with_bytes(|first| {
+                    s1.pixels.with_bytes(|second| {
+                        destination.pixels.with_bytes_mut(|dst| {
+                            for row in 0..height {
+                                let d_off = (dst_y + row) * stride + dst_x * 3;
+                                let s0_off = (s0_y + row) * stride + s0_x * 3;
+                                let s1_off = (s1_y + row) * stride + s1_x * 3;
+                                for ((d, &x), &y) in dst[d_off..d_off + row_bytes]
+                                    .iter_mut()
+                                    .zip(&first[s0_off..s0_off + row_bytes])
+                                    .zip(&second[s1_off..s1_off + row_bytes])
+                                {
+                                    *d = lut_a[usize::from(x)].wrapping_add(lut_b[usize::from(y)]);
+                                }
+                            }
+                        });
+                    });
+                });
+            }
         }
         Ok(())
     }
@@ -1610,7 +1833,8 @@ impl Resources {
             .surfaces
             .get(&id)
             .context("clear surface is not allocated")?;
-        surface.pixels.write(0, &vec![0; surface.pixels.len()])
+        surface.pixels.with_bytes_mut(|bytes| bytes.fill(0));
+        Ok(())
     }
     fn load_image(&mut self, id: u32, data: Vec<u8>) -> Result<()> {
         ensure!(id < self.image_slot_limit.0, "image slot out of bounds");
@@ -2100,6 +2324,72 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blend_surfaces_lut_matches_exact_division_across_aliasing_modes() {
+        use shiinario_scenario::{SurfaceBlend, SurfacePoint};
+        let mut resources = Resources::default();
+        for id in 0..=2u32 {
+            resources.create_surface(id, 4, 3, 0).unwrap();
+        }
+        let s0_init: Vec<u8> = (0..36u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(1))
+            .collect();
+        let s1_init: Vec<u8> = (0..36u8)
+            .map(|i| i.wrapping_mul(19).wrapping_add(13))
+            .collect();
+        let expected_blend = |first: &[u8], second: &[u8], a: u32, b: u32| -> Vec<u8> {
+            let total = a + b;
+            let bias = (total - 1) / 2;
+            first
+                .iter()
+                .zip(second)
+                .map(|(&x, &y)| {
+                    (((u32::from(x) * a + bias) / total) + ((u32::from(y) * b + bias) / total))
+                        as u8
+                })
+                .collect()
+        };
+        for (dst, s0, s1) in [(0, 1, 2), (0, 0, 1), (0, 1, 0), (0, 1, 1), (0, 0, 0)] {
+            resources.surfaces[&0].pixels.write(0, &s0_init).unwrap();
+            resources.surfaces[&1].pixels.write(0, &s1_init).unwrap();
+            resources.surfaces[&2].pixels.write(0, &s0_init).unwrap();
+            let first = resources.surfaces[&s0].pixels.read(0, 36).unwrap();
+            let second = resources.surfaces[&s1].pixels.read(0, 36).unwrap();
+            for [a, b] in [[35, 965], [1, 2], [128, 128], [65535, 1], [400, 0]] {
+                resources.surfaces[&dst]
+                    .pixels
+                    .write(
+                        0,
+                        if dst == s0 {
+                            &first
+                        } else if dst == s1 {
+                            &second
+                        } else {
+                            &[0xaa; 36]
+                        },
+                    )
+                    .unwrap();
+                resources
+                    .blend_surfaces(&SurfaceBlend {
+                        destination: SurfacePoint {
+                            id: dst,
+                            x: 0,
+                            y: 0,
+                        },
+                        sources: [
+                            SurfacePoint { id: s0, x: 0, y: 0 },
+                            SurfacePoint { id: s1, x: 0, y: 0 },
+                        ],
+                        size: [4, 3],
+                        weights: [a, b],
+                    })
+                    .unwrap();
+                let got = resources.surfaces[&dst].pixels.read(0, 36).unwrap();
+                assert_eq!(got, expected_blend(&first, &second, a, b));
+            }
+        }
+    }
+
     #[test]
     fn validated_pixels_stay_unpainted_inside_a_damage_rectangle() {
         let mut resources = Resources::default();

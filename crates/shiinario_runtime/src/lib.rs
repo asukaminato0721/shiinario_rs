@@ -87,6 +87,8 @@ pub struct TraceOptions {
     pub input_reload: Option<std::path::PathBuf>,
     /// Receive the last presented frame when binary replay stops.
     pub final_frame: Option<Box<dyn FnOnce(resources::Surface) -> Result<()>>>,
+    /// Emit SHA-256 `Event::SurfaceDigest` after each `DrawImages` call.
+    pub surface_digests: bool,
 }
 
 pub fn trace_with_options(
@@ -102,6 +104,7 @@ pub fn trace_with_options(
         input,
         input_reload,
         final_frame,
+        surface_digests,
     } = options;
     anyhow::ensure!(
         input.is_empty() || (simulate_platform && tick_ms > 0),
@@ -117,6 +120,7 @@ pub fn trace_with_options(
     );
     if name.to_ascii_lowercase().ends_with(".scn") {
         let mut session = session::Session::new(project, name)?;
+        session.set_emit_surface_digests(surface_digests);
         let mut platform = TracePlatform {
             replay: replay::Replay::new(input)?,
             tick_ms,
