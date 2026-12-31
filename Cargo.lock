@@ -2245,6 +2245,7 @@ dependencies = [
  "dynasm",
  "dynasmrt",
  "encoding_rs",
+ "flate2",
  "iced-x86",
  "serde",
  "serde_json",

@@ -1,8 +1,8 @@
 //! Decode x86 basic blocks into compact Micro-IR with dead-flag elimination.
 use super::ir::{
     AddSubOp, AluOp, ColdOp, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
-    LoopKind, MemAddr, MicroOp, MmxSlot, Operand, RegSlot, RegView, ShiftOp, SimdOp, StringOp,
-    Terminator,
+    LoopKind, MemAddr, MicroOp, MmxExtraOp, MmxSlot, Operand, RegSlot, RegView, ShiftOp, SimdOp,
+    StringOp, Terminator, XmmOp, XmmOperand, XmmSlot,
 };
 use super::memory::Width;
 use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
@@ -154,6 +154,124 @@ fn decode_cond(m: Mnemonic) -> Option<Cond> {
     })
 }
 
+fn decode_setcc(m: Mnemonic) -> Option<Cond> {
+    use Mnemonic::*;
+    Some(match m {
+        Sete => Cond::E,
+        Setne => Cond::Ne,
+        Seta => Cond::A,
+        Setae => Cond::Ae,
+        Setb => Cond::B,
+        Setbe => Cond::Be,
+        Setg => Cond::G,
+        Setge => Cond::Ge,
+        Setl => Cond::L,
+        Setle => Cond::Le,
+        Seto => Cond::O,
+        Setno => Cond::No,
+        Sets => Cond::S,
+        Setns => Cond::Ns,
+        Setp => Cond::P,
+        Setnp => Cond::Np,
+        _ => return Option::None,
+    })
+}
+
+fn xmm_slot(register: Register) -> Option<XmmSlot> {
+    if (Register::XMM0..=Register::XMM7).contains(&register) {
+        XmmSlot::new((register as usize - Register::XMM0 as usize) as u8)
+    } else {
+        None
+    }
+}
+
+fn is_xmm_instruction(i: &Instruction) -> bool {
+    (0..i.op_count())
+        .any(|op| i.op_kind(op) == OpKind::Register && xmm_slot(i.op_register(op)).is_some())
+}
+
+fn decode_xmm_operand(i: &Instruction, op: u32) -> Result<XmmOperand, String> {
+    match i.op_kind(op) {
+        OpKind::Register => {
+            let register = i.op_register(op);
+            if let Some(slot) = xmm_slot(register) {
+                Ok(XmmOperand::Xmm(slot))
+            } else if let Some(view) = register_view(register)
+                && view.width == IntWidth::Dword
+            {
+                Ok(XmmOperand::Reg32(view.slot))
+            } else {
+                Err(format!("unsupported native x86 XMM register {register:?}"))
+            }
+        }
+        OpKind::Memory => {
+            let addr = decode_mem_addr(i)
+                .ok_or_else(|| "unsupported native x86 memory address".to_string())?;
+            match i.memory_size().size() {
+                16 => Ok(XmmOperand::Mem128(addr)),
+                8 => Ok(XmmOperand::Mem64(addr)),
+                4 => Ok(XmmOperand::Mem32(addr)),
+                size => Err(format!("unsupported native x86 XMM memory size {size}")),
+            }
+        }
+        OpKind::Immediate8 => Ok(XmmOperand::Imm(i.immediate8())),
+        kind => Err(format!("unsupported native x86 XMM operand kind {kind:?}")),
+    }
+}
+
+fn decode_xmm_op(m: Mnemonic) -> Option<XmmOp> {
+    use Mnemonic::*;
+    Some(match m {
+        Movaps | Movups | Movdqa | Movdqu => XmmOp::Mov128,
+        Movd => XmmOp::Movd,
+        Movq => XmmOp::Movq,
+        Addps => XmmOp::Addps,
+        Subps => XmmOp::Subps,
+        Mulps => XmmOp::Mulps,
+        Divps => XmmOp::Divps,
+        Rcpps => XmmOp::Rcpps,
+        Cvtdq2ps => XmmOp::Cvtdq2ps,
+        Cvtps2dq => XmmOp::Cvtps2dq,
+        Cvttps2dq => XmmOp::Cvttps2dq,
+        Pxor => XmmOp::Pxor,
+        Por => XmmOp::Por,
+        Pand => XmmOp::Pand,
+        Pandn => XmmOp::Pandn,
+        Paddb => XmmOp::Paddb,
+        Paddw => XmmOp::Paddw,
+        Paddd => XmmOp::Paddd,
+        Psubb => XmmOp::Psubb,
+        Psubw => XmmOp::Psubw,
+        Psubd => XmmOp::Psubd,
+        Pmullw => XmmOp::Pmullw,
+        Pmulhw => XmmOp::Pmulhw,
+        Pmulhuw => XmmOp::Pmulhuw,
+        Pmaddwd => XmmOp::Pmaddwd,
+        Pcmpeqb => XmmOp::Pcmpeqb,
+        Pcmpgtw => XmmOp::Pcmpgtw,
+        Punpcklbw => XmmOp::Punpcklbw,
+        Punpcklwd => XmmOp::Punpcklwd,
+        Punpckldq => XmmOp::Punpckldq,
+        Punpckhbw => XmmOp::Punpckhbw,
+        Punpckhwd => XmmOp::Punpckhwd,
+        Punpckhdq => XmmOp::Punpckhdq,
+        Packuswb => XmmOp::Packuswb,
+        Packsswb => XmmOp::Packsswb,
+        Packssdw => XmmOp::Packssdw,
+        Psrlw => XmmOp::Psrlw,
+        Psrld => XmmOp::Psrld,
+        Psrlq => XmmOp::Psrlq,
+        Psllw => XmmOp::Psllw,
+        Pslld => XmmOp::Pslld,
+        Psllq => XmmOp::Psllq,
+        Psraw => XmmOp::Psraw,
+        Psrad => XmmOp::Psrad,
+        Pslldq => XmmOp::Pslldq,
+        Psrldq => XmmOp::Psrldq,
+        _ => return Option::None,
+    })
+}
+
 fn decode_simd(m: Mnemonic) -> Option<SimdOp> {
     use Mnemonic::*;
     Some(match m {
@@ -216,6 +334,28 @@ fn trap_step(cold: &mut Vec<ColdOp>, msg: String) -> LoweredStep {
 fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
     use Mnemonic::*;
     let m = i.mnemonic();
+    if is_xmm_instruction(i) {
+        let res: Result<LoweredStep, String> = (|| {
+            let op = decode_xmm_op(m)
+                .ok_or_else(|| format!("unsupported native x86 XMM instruction {m:?}"))?;
+            let dst = decode_xmm_operand(i, 0)?;
+            let src = decode_xmm_operand(i, 1)?;
+            let may_write_mem = matches!(
+                dst,
+                XmmOperand::Mem128(_) | XmmOperand::Mem64(_) | XmmOperand::Mem32(_)
+            );
+            Ok(LoweredStep {
+                op: push_cold(cold, ColdOp::Xmm { op, dst, src }),
+                reads_flags: 0,
+                writes_flags: 0,
+                may_write_mem,
+            })
+        })();
+        return match res {
+            Ok(step) => step,
+            Err(msg) => trap_step(cold, msg),
+        };
+    }
     let res: Result<LoweredStep, String> = (|| match m {
         Nop | Emms => Ok(LoweredStep {
             op: MicroOp::Nop,
@@ -223,7 +363,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
             writes_flags: 0,
             may_write_mem: false,
         }),
-        Mov | Movzx | Movd | Movq => {
+        Mov | Movnti | Movzx | Movd | Movq => {
+            let m = if m == Movnti { Mov } else { m };
             let dst = decode_dest(i, 0)?;
             let src = decode_operand(i, 1)?;
             let may_write_mem = dst.is_mem();
@@ -898,7 +1039,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 may_write_mem: false,
             })
         }
-        Movsb | Movsw | Movsd | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd => {
+        Movsb | Movsw | Movsd | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd | Cmpsb | Cmpsw
+        | Cmpsd | Scasb | Scasw | Scasd => {
             let valid_kinds = i
                 .op_kinds()
                 .any(|kind| matches!(kind, OpKind::MemorySegESI | OpKind::MemoryESEDI))
@@ -915,16 +1057,24 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 return Err("native x86 string segment is unsupported".to_string());
             }
             let width = match m {
-                Movsb | Stosb | Lodsb => IntWidth::Byte,
-                Movsw | Stosw | Lodsw => IntWidth::Word,
+                Movsb | Stosb | Lodsb | Cmpsb | Scasb => IntWidth::Byte,
+                Movsw | Stosw | Lodsw | Cmpsw | Scasw => IntWidth::Word,
                 _ => IntWidth::Dword,
             };
+            let repne = i.has_repne_prefix();
             let op = match m {
                 Movsb | Movsw | Movsd => StringOp::Movs,
                 Stosb | Stosw | Stosd => StringOp::Stos,
-                _ => StringOp::Lods,
+                Lodsb | Lodsw | Lodsd => StringOp::Lods,
+                Cmpsb | Cmpsw | Cmpsd => StringOp::Cmps { repne },
+                _ => StringOp::Scas { repne },
             };
-            let repeated = i.has_rep_prefix() || i.has_repne_prefix();
+            let repeated = i.has_rep_prefix() || repne;
+            let writes_flags = if matches!(op, StringOp::Cmps { .. } | StringOp::Scas { .. }) {
+                F_ALL
+            } else {
+                0
+            };
             Ok(LoweredStep {
                 op: push_cold(
                     cold,
@@ -935,8 +1085,55 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                     },
                 ),
                 reads_flags: 0,
+                writes_flags,
+                may_write_mem: matches!(op, StringOp::Movs | StringOp::Stos),
+            })
+        }
+        Bsr => {
+            let dst = decode_dest(i, 0)?;
+            let src = decode_operand(i, 1)?;
+            let width = IntWidth::from_width(dst.width())
+                .ok_or_else(|| "unsupported native x86 BSR width".to_string())?;
+            Ok(LoweredStep {
+                op: push_cold(cold, ColdOp::Bsr { dst, src, width }),
+                reads_flags: 0,
+                writes_flags: F_ALL,
+                may_write_mem: dst.is_mem(),
+            })
+        }
+        Pcmpeqb | Pcmpgtw | Pmaddwd => {
+            let dst = decode_dest(i, 0)?;
+            let src = decode_operand(i, 1)?;
+            let Operand::Mmx(dst_slot) = dst else {
+                return Err(format!("unsupported native x86 MMX destination {m:?}"));
+            };
+            let op = match m {
+                Pcmpeqb => MmxExtraOp::Pcmpeqb,
+                Pcmpgtw => MmxExtraOp::Pcmpgtw,
+                _ => MmxExtraOp::Pmaddwd,
+            };
+            Ok(LoweredStep {
+                op: push_cold(
+                    cold,
+                    ColdOp::MmxExtra {
+                        op,
+                        dst: dst_slot,
+                        src,
+                    },
+                ),
+                reads_flags: 0,
                 writes_flags: 0,
-                may_write_mem: !matches!(op, StringOp::Lods),
+                may_write_mem: false,
+            })
+        }
+        _ if decode_setcc(m).is_some() => {
+            let cond = decode_setcc(m).unwrap();
+            let dst = decode_dest(i, 0)?;
+            Ok(LoweredStep {
+                op: push_cold(cold, ColdOp::Setcc { cond, dst }),
+                reads_flags: F_ALL,
+                writes_flags: 0,
+                may_write_mem: dst.is_mem(),
             })
         }
         _ => {

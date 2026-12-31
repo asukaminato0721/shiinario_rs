@@ -641,8 +641,9 @@ impl Session {
                             simulated: host.simulated(),
                         })?;
                     }
-                    PlatformRequest::EnumerateFonts { .. } => {
-                        let value = vm.respond_font_names(&crate::text_render::font_names()?)?;
+                    PlatformRequest::EnumerateFonts { charset } => {
+                        let value =
+                            vm.respond_font_names(&crate::text_render::font_names(*charset)?)?;
                         emit(&Event::PlatformReply {
                             value,
                             simulated: host.simulated(),
@@ -912,6 +913,14 @@ impl Session {
                         })?;
                         vm.respond_bytes(bytes)?;
                     }
+                    PlatformRequest::RegistryValueExists { path, .. } => {
+                        let value = u32::from(!path.is_empty());
+                        vm.respond(value)?;
+                        emit(&Event::PlatformReply {
+                            value,
+                            simulated: host.simulated(),
+                        })?;
+                    }
                     PlatformRequest::ReadRegistryValue { .. } => {
                         vm.respond(0)?;
                         emit(&Event::PlatformReply {
@@ -1054,6 +1063,9 @@ impl Session {
                             (None, PlatformRequest::DeleteFile { path }) => {
                                 u32::from(resources.delete_file(project, path, host.simulated())?)
                             }
+                            (None, PlatformRequest::RenameFile { from, to }) => u32::from(
+                                resources.rename_file(project, from, to, host.simulated())?,
+                            ),
                             (None, _) => host.respond(&request)?,
                         };
                         // A task can remain in a timer retry without reaching another

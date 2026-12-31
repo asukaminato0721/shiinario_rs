@@ -389,7 +389,7 @@ impl<F: Fn(Variable<'_>) -> Result<u32>, R: Fn(u32) -> u32> Parser<'_, F, R> {
                 while self
                     .bytes
                     .get(self.at)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'$' | b'.'))
                 {
                     self.at += 1;
                 }

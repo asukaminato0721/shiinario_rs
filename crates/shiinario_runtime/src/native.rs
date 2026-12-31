@@ -366,6 +366,17 @@ impl Host for NativeHost {
             PlatformRequest::InitializeGraphics | PlatformRequest::ReleaseGraphics => Ok(1),
             // Select the verified scalar renderer; SIMD CPU flags describe the original x86 host.
             PlatformRequest::CpuFeatures => Ok(0),
+            // SM_CXSCREEN / SM_CYSCREEN: report current monitor size (or 1920x1080 fallback).
+            PlatformRequest::SystemMetric { index: 0 } => Ok(self
+                .window
+                .current_monitor()
+                .and_then(|monitor| monitor.current_video_mode())
+                .map_or(1920, |mode| mode.size().width)),
+            PlatformRequest::SystemMetric { index: 1 } => Ok(self
+                .window
+                .current_monitor()
+                .and_then(|monitor| monitor.current_video_mode())
+                .map_or(1080, |mode| mode.size().height)),
             // SM_SWAPBUTTON: input events already identify primary/secondary
             // buttons. No additional system-level swap is needed.
             PlatformRequest::SystemMetric { index: 23 } => Ok(0),
@@ -392,7 +403,7 @@ impl Host for NativeHost {
             }
             PlatformRequest::FindWindow { .. } => Ok(0),
             // No menu exists for the null handle. DestroyMenu returns FALSE.
-            PlatformRequest::DestroyMenu { menu: 0 } => Ok(0),
+            PlatformRequest::DestroyMenu { menu } => Ok(u32::from(*menu != 0)),
             // The verified startup has an empty INI search prefix; the original
             // command returns its operand default even when RANDL.ini exists.
             PlatformRequest::ReadIniInteger { default, .. } => Ok(*default),

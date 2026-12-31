@@ -40,6 +40,20 @@ impl MmxSlot {
     }
 }
 
+/// Validated XMM register index (0..8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct XmmSlot(u8);
+impl XmmSlot {
+    #[inline(always)]
+    pub const fn new(index: u8) -> Option<Self> {
+        if index < 8 { Some(Self(index)) } else { None }
+    }
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Identifier of a compiled basic block in `CodeCache::blocks`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct BlockId(pub u32);
@@ -278,11 +292,79 @@ pub(super) enum ShiftOp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
+pub(super) enum MmxExtraOp {
+    Pcmpeqb,
+    Pcmpgtw,
+    Pmaddwd,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum XmmOperand {
+    Xmm(XmmSlot),
+    Mem128(MemAddr),
+    Mem64(MemAddr),
+    Mem32(MemAddr),
+    Reg32(RegSlot),
+    Imm(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum XmmOp {
+    Mov128,
+    Movd,
+    Movq,
+    Addps,
+    Subps,
+    Mulps,
+    Divps,
+    Rcpps,
+    Cvtdq2ps,
+    Cvtps2dq,
+    Cvttps2dq,
+    Pxor,
+    Por,
+    Pand,
+    Pandn,
+    Paddb,
+    Paddw,
+    Paddd,
+    Psubb,
+    Psubw,
+    Psubd,
+    Pmullw,
+    Pmulhw,
+    Pmulhuw,
+    Pmaddwd,
+    Pcmpeqb,
+    Pcmpgtw,
+    Punpcklbw,
+    Punpcklwd,
+    Punpckldq,
+    Punpckhbw,
+    Punpckhwd,
+    Punpckhdq,
+    Packuswb,
+    Packsswb,
+    Packssdw,
+    Psrlw,
+    Psrld,
+    Psrlq,
+    Psllw,
+    Pslld,
+    Psllq,
+    Psraw,
+    Psrad,
+    Pslldq,
+    Psrldq,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum StringOp {
     Movs,
     Stos,
     Lods,
+    Cmps { repne: bool },
+    Scas { repne: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -572,6 +654,25 @@ pub(super) enum ColdOp {
     Cwd,
     Cbw,
     Cpuid,
+    Setcc {
+        cond: Cond,
+        dst: Operand,
+    },
+    Bsr {
+        dst: Operand,
+        src: Operand,
+        width: IntWidth,
+    },
+    MmxExtra {
+        op: MmxExtraOp,
+        dst: MmxSlot,
+        src: Operand,
+    },
+    Xmm {
+        op: XmmOp,
+        dst: XmmOperand,
+        src: XmmOperand,
+    },
     Mul {
         signed: bool,
         dst: Option<Operand>,

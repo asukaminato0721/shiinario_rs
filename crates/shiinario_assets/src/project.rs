@@ -306,6 +306,22 @@ impl Project {
         }
         Ok(simulated || crate::fs::remove_file(path).is_ok())
     }
+    /// Rename one loose file with Windows-style case lookup.
+    pub fn rename_file(&self, from: &str, to: &str, simulated: bool) -> Result<bool> {
+        let Some(source) = self.loose_path(from, false)? else {
+            return Ok(false);
+        };
+        if !crate::fs::metadata(&source)?.is_file() {
+            return Ok(false);
+        }
+        let Some(target) = self.loose_path(to, true)? else {
+            return Ok(false);
+        };
+        if crate::fs::is_dir(&target) {
+            return Ok(false);
+        }
+        Ok(simulated || crate::fs::rename(source, target).is_ok())
+    }
     /// Create one game-relative directory with Windows-style case lookup.
     pub fn create_directory(&self, name: &str) -> Result<bool> {
         let Some(path) = self.loose_path(name, true)? else {

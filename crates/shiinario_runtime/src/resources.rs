@@ -16,7 +16,8 @@ mod graphics;
 mod raw_image;
 mod trig;
 
-const LIMIT: usize = 256 * 1024 * 1024;
+const LIMIT_MIB: usize = 1024;
+const LIMIT: usize = LIMIT_MIB * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Surface {
     pub width: u32,
@@ -166,8 +167,18 @@ struct OpenFile {
 #[derive(Default)]
 struct DisplayDamage(Vec<[i32; 4]>);
 
+/// Non-zero upper bound on addressable image slots for the active engine version.
+#[derive(Clone, Copy)]
+struct ImageSlotLimit(u32);
+impl Default for ImageSlotLimit {
+    fn default() -> Self {
+        Self(256)
+    }
+}
+
 #[derive(Default)]
 pub struct Resources {
+    image_slot_limit: ImageSlotLimit,
     decoded_frames: std::cell::RefCell<frame_cache::FrameCache>,
     media: crate::media::Media,
     gdi: gdi::Gdi,
@@ -245,7 +256,10 @@ impl Resources {
         ensure!(count >= -1, "invalid negative Vram configuration");
         let count = if count == -1 { 2 } else { count.max(1) };
         ensure!(count <= 256, "initial surface count exceeds 256");
-        let mut resources = Self::default();
+        let mut resources = Self {
+            image_slot_limit: ImageSlotLimit(project.config.version.max_image_slots()),
+            ..Self::default()
+        };
         resources.register_archive(&project.config.archive);
         for id in 0..count as u32 {
             resources.create_surface(
@@ -528,6 +542,33 @@ impl Resources {
         self.deleted_files.insert(key);
         Ok(true)
     }
+    pub fn rename_file(
+        &mut self,
+        project: &Project,
+        from: &str,
+        to: &str,
+        simulated: bool,
+    ) -> Result<bool> {
+        if !simulated {
+            return project.rename_file(from, to, false);
+        }
+        let from_key = shiinario_assets::project::normalize(from)?;
+        let to_key = shiinario_assets::project::normalize(to)?;
+        let data = if let Some(bytes) = self.transient_files.remove(&from_key) {
+            bytes
+        } else if !self.deleted_files.contains(&from_key) {
+            let Some(bytes) = project.read_loose(from)? else {
+                return Ok(false);
+            };
+            bytes
+        } else {
+            return Ok(false);
+        };
+        self.deleted_files.insert(from_key);
+        self.deleted_files.remove(&to_key);
+        self.transient_files.insert(to_key, data);
+        Ok(true)
+    }
     pub fn write_file(
         &mut self,
         project: &Project,
@@ -776,7 +817,7 @@ impl Resources {
         let retained = self.resident;
         let mut samples = Vec::new();
         let mut first_block_samples = 0;
-        let info = audio::decode(data, |packet| {
+        let info = audio::decode(&ogg[..length], |packet| {
             if samples.is_empty() {
                 first_block_samples = packet.len().min(2048);
             }
@@ -787,7 +828,7 @@ impl Resources {
                 .context("audio stream size overflow")?;
             ensure!(
                 bytes <= LIMIT - retained,
-                "drawing and audio resources exceed 256 MiB"
+                "drawing and audio resources exceed {LIMIT_MIB} MiB"
             );
             samples.extend_from_slice(packet);
             Ok(())
@@ -1526,7 +1567,7 @@ impl Resources {
             .get(&id)
             .map_or(0, |surface| surface.pixels.len());
         let resident = self.resident - old + size;
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         let pixels = SharedMemory::zeroed(size)?;
         self.gdi.forget_surface(id);
         self.surfaces.insert(
@@ -1542,7 +1583,10 @@ impl Resources {
         Ok(())
     }
     fn release_image(&mut self, id: u32) -> Result<()> {
-        ensure!(id <= 256, "image release slot out of bounds");
+        ensure!(
+            id <= self.image_slot_limit.0,
+            "image release slot out of bounds"
+        );
         self.decoded_frames.get_mut().remove(id);
         if let Some(image) = self.images.remove(&id) {
             self.resident -= image.size();
@@ -1566,11 +1610,11 @@ impl Resources {
         surface.pixels.write(0, &vec![0; surface.pixels.len()])
     }
     fn load_image(&mut self, id: u32, data: Vec<u8>) -> Result<()> {
-        ensure!(id < 256, "image slot out of bounds");
+        ensure!(id < self.image_slot_limit.0, "image slot out of bounds");
         image::frames(&data)?;
         let old = self.images.get(&id).map_or(0, Image::size);
         let resident = self.resident - old + data.len();
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         self.decoded_frames.get_mut().remove(id);
         self.images.insert(id, Image::Encoded(data));
         self.image_origins.retain(|&(slot, _), _| slot != id);
@@ -1583,9 +1627,9 @@ impl Resources {
         address: u32,
         memory: SharedMemory,
     ) -> Result<()> {
-        ensure!(id < 256, "image slot out of bounds");
+        ensure!(id < self.image_slot_limit.0, "image slot out of bounds");
         let resident = self.resident - self.images.get(&id).map_or(0, Image::size) + memory.len();
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         let mut bytes = memory.read(0, memory.len())?;
         image::unpack_incremental(&mut bytes)?;
         image::relocate(&mut bytes, address, true)?;
@@ -1618,7 +1662,7 @@ impl Resources {
                 .context("audio buffer size overflow")?;
             ensure!(
                 bytes <= LIMIT - retained,
-                "drawing and audio resources exceed 256 MiB"
+                "drawing and audio resources exceed {LIMIT_MIB} MiB"
             );
             samples.extend_from_slice(packet);
             Ok(())
@@ -1662,7 +1706,11 @@ impl Resources {
         count: u32,
     ) -> Result<()> {
         ensure!(
-            id < 256 && width > 0 && height > 0 && width <= 16384 && height <= 16384,
+            id < self.image_slot_limit.0
+                && width > 0
+                && height > 0
+                && width <= 16384
+                && height <= 16384,
             "invalid image dimensions or slot"
         );
         ensure!(
@@ -1679,7 +1727,7 @@ impl Resources {
             .checked_sub(self.images.get(&id).map_or(0, Image::size))
             .and_then(|value| value.checked_add(size))
             .context("image budget overflow")?;
-        ensure!(resident <= LIMIT, "drawing resources exceed 256 MiB");
+        ensure!(resident <= LIMIT, "drawing resources exceed {LIMIT_MIB} MiB");
         let mut frames = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let mut rgba = vec![0; size / count as usize];

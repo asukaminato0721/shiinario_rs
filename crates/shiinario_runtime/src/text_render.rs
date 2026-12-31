@@ -11,9 +11,10 @@ use shiinario_scenario::{SharedMemory, TextStyle};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(crate) fn font_names() -> Result<Vec<String>> {
+pub(crate) fn font_names(charset: u32) -> Result<Vec<String>> {
     #[cfg(target_os = "windows")]
     {
+        let _ = charset;
         Ok(windows_fonts::installed()
             .faces()
             .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
@@ -21,22 +22,29 @@ pub(crate) fn font_names() -> Result<Vec<String>> {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = charset;
         Ok(vec!["sans-serif".into()])
     }
     #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
     {
+        let _ = charset;
+        // Enumerate only outline fonts with Japanese coverage so ab_glyph can
+        // parse every candidate and scripts probing fonts don't trip on bitmap fonts.
         let output = std::process::Command::new("fc-list")
-            .args(["--format", "%{family[0]}\n"])
+            .args([":outline=true:lang=ja", "--format", "%{family[0]}\n"])
             .output()
             .context("enumerate installed font families")?;
         ensure!(
             output.status.success(),
             "Fontconfig family enumeration failed"
         );
-        Ok(String::from_utf8(output.stdout)?
+        let mut families: Vec<String> = String::from_utf8(output.stdout)?
             .lines()
             .map(str::to_owned)
-            .collect())
+            .collect();
+        families.sort();
+        families.dedup();
+        Ok(families)
     }
 }
 
@@ -336,11 +344,9 @@ fn draw_mask(
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "windows")))]
-fn load_font(name: &str, font_weight: u32) -> Result<FontArc> {
-    let weight = if font_weight >= 600 { 200 } else { 80 };
-    let pattern = format!("{name}:lang=ja:weight={weight}");
+fn load_font_pattern(label: &str, pattern: &str) -> Result<FontArc> {
     let output = std::process::Command::new("fc-match")
-        .args(["--format=%{file}\n%{index}\n", &pattern])
+        .args(["--format=%{file}\n%{index}\n", pattern])
         .output()
         .context("Japanese font lookup requires Fontconfig (fc-match)")?;
     ensure!(output.status.success(), "Fontconfig font lookup failed");
@@ -359,8 +365,15 @@ fn load_font(name: &str, font_weight: u32) -> Result<FontArc> {
     let font: FontArc = FontVec::try_from_vec_and_index(std::fs::read(path)?, index)
         .context("invalid font face")?
         .into();
-    eprintln!("Text font: {name:?} -> {path} (face {index})");
+    eprintln!("Text font: {label:?} -> {path} (face {index})");
     Ok(font)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "windows")))]
+fn load_font(name: &str, font_weight: u32) -> Result<FontArc> {
+    let weight = if font_weight >= 600 { 200 } else { 80 };
+    let pattern = format!("{name}:outline=true:lang=ja:weight={weight}");
+    load_font_pattern(name, &pattern)
 }
 
 #[cfg(target_os = "windows")]
@@ -375,7 +388,17 @@ fn load_fallback_font(name: &[u8], weight: u32, character: char) -> Result<FontA
         ensure!(!bad, "invalid CP932 font name");
         windows_fonts::load(windows_fonts::installed(), &name, weight, Some(character))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "windows")))]
+    {
+        let _ = name;
+        let fc_weight = if weight >= 600 { 200 } else { 80 };
+        let pattern = format!(
+            ":outline=true:charset={:x}:lang=ja:weight={fc_weight}",
+            character as u32
+        );
+        load_font_pattern(&format!("fallback {character:?}"), &pattern)
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     {
         let _ = (name, weight);
         anyhow::bail!("selected font has no glyph for {character:?}")

@@ -15,6 +15,7 @@ pub enum Layout {
     VarArgs,
     Timer,
     TextPosition,
+    CustomGlyph,
     RealExpression,
     Case,
     JumpTable,
