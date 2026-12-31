@@ -905,25 +905,28 @@ impl Resources {
             Image::Mutable {
                 frames,
                 bytes_per_pixel,
-            } => Frame {
-                x: 0,
-                y: 0,
-                methods: vec![
-                    if *bytes_per_pixel == 3 { 2 } else { 4 };
-                    frames
+            } => {
+                let surface = match self.raw_frames.get(&(id, index as u32)) {
+                    Some(raw) if !raw.is_synced() => raw.surface()?,
+                    _ => frames
                         .get(index)
                         .context("image frame out of bounds")?
-                        .rgba
-                        .len()
-                        / 4
-                ],
-                surface: frames
-                    .get(index)
-                    .context("image frame out of bounds")?
-                    .clone(),
-            },
+                        .clone(),
+                };
+                Frame {
+                    x: 0,
+                    y: 0,
+                    methods: vec![
+                        if *bytes_per_pixel == 3 { 2 } else { 4 };
+                        surface.rgba.len() / 4
+                    ],
+                    surface,
+                }
+            }
         };
-        if let Some(raw) = self.raw_frames.get(&(id, index as u32)) {
+        if !matches!(self.images.get(&id), Some(Image::Mutable { .. }))
+            && let Some(raw) = self.raw_frames.get(&(id, index as u32))
+        {
             frame.surface = raw.surface()?;
         }
         let frame = Arc::new(frame);
@@ -1125,28 +1128,66 @@ impl Resources {
             .filter(|item| item.flags & 0x8000_0000 != 0 && item.layer != u32::MAX)
             .collect();
         ordered.sort_by_key(|item| item.layer);
-        // Validate and decode all items up front so a malformed later item cannot partially draw.
+        enum DrawSource<'a> {
+            Decoded(Arc<Frame>),
+            Mutable { surface: &'a Surface, opaque: bool },
+        }
+        impl DrawSource<'_> {
+            fn surface(&self) -> &Surface {
+                match self {
+                    Self::Decoded(frame) => &frame.surface,
+                    Self::Mutable { surface, .. } => surface,
+                }
+            }
+            fn default_origin(&self) -> [i32; 2] {
+                match self {
+                    Self::Decoded(frame) => [frame.x, frame.y],
+                    Self::Mutable { .. } => [0, 0],
+                }
+            }
+        }
+
+        // Validate and resolve all items up front so a malformed later item cannot partially draw.
         let mut resolved = Vec::with_capacity(ordered.len());
         for item in ordered {
             if let Some(mode) = parse_mode(item.flags, item.extra[1])?
                 && self.image_frame_exists(item.image, item.frame)?
             {
-                let frame = self.decoded_frame(item.image, item.frame as usize)?;
+                let source = match self.images.get(&item.image) {
+                    Some(Image::Mutable {
+                        frames,
+                        bytes_per_pixel,
+                    }) if self
+                        .raw_frames
+                        .get(&(item.image, item.frame))
+                        .is_none_or(raw_image::RawFrame::is_synced) =>
+                    {
+                        let surface = frames
+                            .get(item.frame as usize)
+                            .context("image frame out of bounds")?;
+                        DrawSource::Mutable {
+                            surface,
+                            opaque: *bytes_per_pixel == 3,
+                        }
+                    }
+                    _ => DrawSource::Decoded(self.decoded_frame(item.image, item.frame as usize)?),
+                };
                 let [origin_x, origin_y] = self
                     .image_origins
                     .get(&(item.image, item.frame))
                     .copied()
-                    .unwrap_or([frame.x, frame.y]);
+                    .unwrap_or_else(|| source.default_origin());
                 let left = i64::from(item.x) + i64::from(origin_x);
                 let top = i64::from(item.y) + i64::from(origin_y);
-                resolved.push((frame, mode, left, top));
+                resolved.push((source, mode, left, top));
             }
         }
         dst_pixels.with_bytes_mut(|pixels| {
-            for (frame, mode, left, top) in resolved {
-                let frame_width = frame.surface.width as usize;
-                let right = (left + i64::from(frame.surface.width)).min(i64::from(dst_width));
-                let bottom = (top + i64::from(frame.surface.height)).min(i64::from(dst_height));
+            for (source, mode, left, top) in resolved {
+                let surface = source.surface();
+                let frame_width = surface.width as usize;
+                let right = (left + i64::from(surface.width)).min(i64::from(dst_width));
+                let bottom = (top + i64::from(surface.height)).min(i64::from(dst_height));
                 let y0 = top.max(0).max(clip_top);
                 let y1 = bottom.min(clip_bottom);
                 let x0 = left.max(0).max(clip_left);
@@ -1155,25 +1196,139 @@ impl Resources {
                     let span = (x1 - x0) as usize;
                     let src_x0 = (x0 - left) as usize;
                     let dst_x0 = x0 as usize * 3;
-                    match mode {
-                        ImageDrawMode::Normal => {
-                            for y in y0..y1 {
-                                let src_row = (y - top) as usize * frame_width + src_x0;
-                                let dst_row = y as usize * dst_stride + dst_x0;
-                                let methods = &frame.methods[src_row..src_row + span];
-                                let src_rgba =
-                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
-                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
-                                for ((&method, rgba), dst) in methods
-                                    .iter()
-                                    .zip(src_rgba.as_chunks::<4>().0)
-                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
-                                {
-                                    if matches!(method, 2..=5) {
+                    match source {
+                        DrawSource::Mutable {
+                            surface,
+                            opaque: true,
+                        } => match mode {
+                            ImageDrawMode::Normal => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        *dst = [rgba[2], rgba[1], rgba[0]];
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Alpha { weight } => {
+                                let inv = 256 - weight;
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        dst[0] = (scale_lut(i32::from(rgba[2]), weight)
+                                            + scale_lut(i32::from(dst[0]), inv))
+                                            as u8;
+                                        dst[1] = (scale_lut(i32::from(rgba[1]), weight)
+                                            + scale_lut(i32::from(dst[1]), inv))
+                                            as u8;
+                                        dst[2] = (scale_lut(i32::from(rgba[0]), weight)
+                                            + scale_lut(i32::from(dst[2]), inv))
+                                            as u8;
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Tint { weight, bgr } => {
+                                let inv = 256 - weight;
+                                let tint_b = scale_lut(bgr[0], weight);
+                                let tint_g = scale_lut(bgr[1], weight);
+                                let tint_r = scale_lut(bgr[2], weight);
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        *dst = [
+                                            (scale_lut(i32::from(rgba[2]), inv) + tint_b) as u8,
+                                            (scale_lut(i32::from(rgba[1]), inv) + tint_g) as u8,
+                                            (scale_lut(i32::from(rgba[0]), inv) + tint_r) as u8,
+                                        ];
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Silhouette { weight, bgr } => {
+                                let inv = 256 - weight;
+                                let sil_b = scale_lut(bgr[0], weight);
+                                let sil_g = scale_lut(bgr[1], weight);
+                                let sil_r = scale_lut(bgr[2], weight);
+                                for y in y0..y1 {
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for dst in dst_bgr.as_chunks_mut::<3>().0 {
+                                        dst[0] = (scale_lut(i32::from(dst[0]), inv) + sil_b) as u8;
+                                        dst[1] = (scale_lut(i32::from(dst[1]), inv) + sil_g) as u8;
+                                        dst[2] = (scale_lut(i32::from(dst[2]), inv) + sil_r) as u8;
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Additive { weight } => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        dst[0] = (i32::from(dst[0])
+                                            + scale_lut(i32::from(rgba[2]), weight))
+                                        .min(255)
+                                            as u8;
+                                        dst[1] = (i32::from(dst[1])
+                                            + scale_lut(i32::from(rgba[1]), weight))
+                                        .min(255)
+                                            as u8;
+                                        dst[2] = (i32::from(dst[2])
+                                            + scale_lut(i32::from(rgba[0]), weight))
+                                        .min(255)
+                                            as u8;
+                                    }
+                                }
+                            }
+                        },
+                        DrawSource::Mutable {
+                            surface,
+                            opaque: false,
+                        } => match mode {
+                            ImageDrawMode::Normal => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
                                         let a = i32::from(rgba[3]);
-                                        if method <= 3 || (a == 255 && method != 5) {
+                                        if a == 255 {
                                             *dst = [rgba[2], rgba[1], rgba[0]];
-                                        } else {
+                                        } else if a != 0 {
                                             let b = i32::from(dst[0]);
                                             let g = i32::from(dst[1]);
                                             let r = i32::from(dst[2]);
@@ -1187,142 +1342,115 @@ impl Resources {
                                     }
                                 }
                             }
-                        }
-                        ImageDrawMode::Alpha { weight } => {
-                            let inv = 256 - weight;
-                            for y in y0..y1 {
-                                let src_row = (y - top) as usize * frame_width + src_x0;
-                                let dst_row = y as usize * dst_stride + dst_x0;
-                                let methods = &frame.methods[src_row..src_row + span];
-                                let src_rgba =
-                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
-                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
-                                for ((&method, rgba), dst) in methods
-                                    .iter()
-                                    .zip(src_rgba.as_chunks::<4>().0)
-                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
-                                {
-                                    if matches!(method, 2..=5) {
-                                        let b = i32::from(dst[0]);
-                                        let g = i32::from(dst[1]);
-                                        let r = i32::from(dst[2]);
-                                        if method <= 3 {
-                                            dst[0] = (scale_lut(i32::from(rgba[2]), weight)
-                                                + scale_lut(b, inv))
-                                                as u8;
-                                            dst[1] = (scale_lut(i32::from(rgba[1]), weight)
-                                                + scale_lut(g, inv))
-                                                as u8;
-                                            dst[2] = (scale_lut(i32::from(rgba[0]), weight)
-                                                + scale_lut(r, inv))
-                                                as u8;
-                                        } else {
-                                            let a = scale_lut(i32::from(rgba[3]), weight);
-                                            dst[0] =
-                                                (b + (((i32::from(rgba[2]) - b) * a) >> 8)) as u8;
-                                            dst[1] =
-                                                (g + (((i32::from(rgba[1]) - g) * a) >> 8)) as u8;
-                                            dst[2] =
-                                                (r + (((i32::from(rgba[0]) - r) * a) >> 8)) as u8;
+                            ImageDrawMode::Alpha { weight } => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        let raw_a = i32::from(rgba[3]);
+                                        if raw_a != 0 {
+                                            let a = scale_lut(raw_a, weight);
+                                            if a != 0 {
+                                                let b = i32::from(dst[0]);
+                                                let g = i32::from(dst[1]);
+                                                let r = i32::from(dst[2]);
+                                                dst[0] = (b + (((i32::from(rgba[2]) - b) * a) >> 8))
+                                                    as u8;
+                                                dst[1] = (g + (((i32::from(rgba[1]) - g) * a) >> 8))
+                                                    as u8;
+                                                dst[2] = (r + (((i32::from(rgba[0]) - r) * a) >> 8))
+                                                    as u8;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        ImageDrawMode::Tint { weight, bgr } => {
-                            let inv = 256 - weight;
-                            let tint_b = scale_lut(bgr[0], weight);
-                            let tint_g = scale_lut(bgr[1], weight);
-                            let tint_r = scale_lut(bgr[2], weight);
-                            for y in y0..y1 {
-                                let src_row = (y - top) as usize * frame_width + src_x0;
-                                let dst_row = y as usize * dst_stride + dst_x0;
-                                let methods = &frame.methods[src_row..src_row + span];
-                                let src_rgba =
-                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
-                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
-                                for ((&method, rgba), dst) in methods
-                                    .iter()
-                                    .zip(src_rgba.as_chunks::<4>().0)
-                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
-                                {
-                                    if matches!(method, 2..=5) {
-                                        let tb = scale_lut(i32::from(rgba[2]), inv) + tint_b;
-                                        let tg = scale_lut(i32::from(rgba[1]), inv) + tint_g;
-                                        let tr = scale_lut(i32::from(rgba[0]), inv) + tint_r;
+                            ImageDrawMode::Tint { weight, bgr } => {
+                                let inv = 256 - weight;
+                                let tint_b = scale_lut(bgr[0], weight);
+                                let tint_g = scale_lut(bgr[1], weight);
+                                let tint_r = scale_lut(bgr[2], weight);
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
                                         let a = i32::from(rgba[3]);
-                                        if method <= 3 || (a == 255 && method != 5) {
-                                            *dst = [tb as u8, tg as u8, tr as u8];
-                                        } else {
-                                            let b = i32::from(dst[0]);
-                                            let g = i32::from(dst[1]);
-                                            let r = i32::from(dst[2]);
-                                            dst[0] = (b + (((tb - b) * a) >> 8)) as u8;
-                                            dst[1] = (g + (((tg - g) * a) >> 8)) as u8;
-                                            dst[2] = (r + (((tr - r) * a) >> 8)) as u8;
+                                        if a != 0 {
+                                            let tb = scale_lut(i32::from(rgba[2]), inv) + tint_b;
+                                            let tg = scale_lut(i32::from(rgba[1]), inv) + tint_g;
+                                            let tr = scale_lut(i32::from(rgba[0]), inv) + tint_r;
+                                            if a == 255 {
+                                                *dst = [tb as u8, tg as u8, tr as u8];
+                                            } else {
+                                                let b = i32::from(dst[0]);
+                                                let g = i32::from(dst[1]);
+                                                let r = i32::from(dst[2]);
+                                                dst[0] = (b + (((tb - b) * a) >> 8)) as u8;
+                                                dst[1] = (g + (((tg - g) * a) >> 8)) as u8;
+                                                dst[2] = (r + (((tr - r) * a) >> 8)) as u8;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        ImageDrawMode::Silhouette { weight, bgr } => {
-                            let inv = 256 - weight;
-                            let sil_b = scale_lut(bgr[0], weight);
-                            let sil_g = scale_lut(bgr[1], weight);
-                            let sil_r = scale_lut(bgr[2], weight);
-                            for y in y0..y1 {
-                                let src_row = (y - top) as usize * frame_width + src_x0;
-                                let dst_row = y as usize * dst_stride + dst_x0;
-                                let methods = &frame.methods[src_row..src_row + span];
-                                let src_rgba =
-                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
-                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
-                                for ((&method, rgba), dst) in methods
-                                    .iter()
-                                    .zip(src_rgba.as_chunks::<4>().0)
-                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
-                                {
-                                    if matches!(method, 2..=5) {
-                                        let b = i32::from(dst[0]);
-                                        let g = i32::from(dst[1]);
-                                        let r = i32::from(dst[2]);
-                                        if method <= 3 {
-                                            dst[0] = (scale_lut(b, inv) + sil_b) as u8;
-                                            dst[1] = (scale_lut(g, inv) + sil_g) as u8;
-                                            dst[2] = (scale_lut(r, inv) + sil_r) as u8;
-                                        } else {
-                                            let a = scale_lut(i32::from(rgba[3]), weight);
-                                            dst[0] = (b + (((bgr[0] - b) * a) >> 8)) as u8;
-                                            dst[1] = (g + (((bgr[1] - g) * a) >> 8)) as u8;
-                                            dst[2] = (r + (((bgr[2] - r) * a) >> 8)) as u8;
+                            ImageDrawMode::Silhouette { weight, bgr } => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        let raw_a = i32::from(rgba[3]);
+                                        if raw_a != 0 {
+                                            let a = scale_lut(raw_a, weight);
+                                            if a != 0 {
+                                                let b = i32::from(dst[0]);
+                                                let g = i32::from(dst[1]);
+                                                let r = i32::from(dst[2]);
+                                                dst[0] = (b + (((bgr[0] - b) * a) >> 8)) as u8;
+                                                dst[1] = (g + (((bgr[1] - g) * a) >> 8)) as u8;
+                                                dst[2] = (r + (((bgr[2] - r) * a) >> 8)) as u8;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        ImageDrawMode::Additive { weight } => {
-                            for y in y0..y1 {
-                                let src_row = (y - top) as usize * frame_width + src_x0;
-                                let dst_row = y as usize * dst_stride + dst_x0;
-                                let methods = &frame.methods[src_row..src_row + span];
-                                let src_rgba =
-                                    &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
-                                let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
-                                for ((&method, rgba), dst) in methods
-                                    .iter()
-                                    .zip(src_rgba.as_chunks::<4>().0)
-                                    .zip(dst_bgr.as_chunks_mut::<3>().0)
-                                {
-                                    if matches!(method, 2..=5) {
-                                        let sb = scale_lut(i32::from(rgba[2]), weight);
-                                        let sg = scale_lut(i32::from(rgba[1]), weight);
-                                        let sr = scale_lut(i32::from(rgba[0]), weight);
-                                        if method <= 3 {
-                                            dst[0] = (i32::from(dst[0]) + sb).min(255) as u8;
-                                            dst[1] = (i32::from(dst[1]) + sg).min(255) as u8;
-                                            dst[2] = (i32::from(dst[2]) + sr).min(255) as u8;
-                                        } else {
-                                            let a = i32::from(rgba[3]);
+                            ImageDrawMode::Additive { weight } => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for (rgba, dst) in src_rgba
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        let a = i32::from(rgba[3]);
+                                        if a != 0 {
+                                            let sb = scale_lut(i32::from(rgba[2]), weight);
+                                            let sg = scale_lut(i32::from(rgba[1]), weight);
+                                            let sr = scale_lut(i32::from(rgba[0]), weight);
                                             dst[0] = (i32::from(dst[0]) + ((sb * a) >> 8)).min(255)
                                                 as u8;
                                             dst[1] = (i32::from(dst[1]) + ((sg * a) >> 8)).min(255)
@@ -1333,7 +1461,230 @@ impl Resources {
                                     }
                                 }
                             }
-                        }
+                        },
+                        DrawSource::Decoded(frame) => match mode {
+                            ImageDrawMode::Normal => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let methods = &frame.methods[src_row..src_row + span];
+                                    let src_rgba =
+                                        &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for ((&method, rgba), dst) in methods
+                                        .iter()
+                                        .zip(src_rgba.as_chunks::<4>().0)
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        if matches!(method, 2..=5) {
+                                            let a = i32::from(rgba[3]);
+                                            if method <= 3 || (a == 255 && method != 5) {
+                                                *dst = [rgba[2], rgba[1], rgba[0]];
+                                            } else if a != 0 {
+                                                let b = i32::from(dst[0]);
+                                                let g = i32::from(dst[1]);
+                                                let r = i32::from(dst[2]);
+                                                dst[0] = (b + (((i32::from(rgba[2]) - b) * a) >> 8))
+                                                    as u8;
+                                                dst[1] = (g + (((i32::from(rgba[1]) - g) * a) >> 8))
+                                                    as u8;
+                                                dst[2] = (r + (((i32::from(rgba[0]) - r) * a) >> 8))
+                                                    as u8;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Alpha { weight } => {
+                                let inv = 256 - weight;
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let methods = &frame.methods[src_row..src_row + span];
+                                    let src_rgba =
+                                        &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for ((&method, rgba), dst) in methods
+                                        .iter()
+                                        .zip(src_rgba.as_chunks::<4>().0)
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        if matches!(method, 2..=5) {
+                                            if method <= 3 {
+                                                dst[0] = (scale_lut(i32::from(rgba[2]), weight)
+                                                    + scale_lut(i32::from(dst[0]), inv))
+                                                    as u8;
+                                                dst[1] = (scale_lut(i32::from(rgba[1]), weight)
+                                                    + scale_lut(i32::from(dst[1]), inv))
+                                                    as u8;
+                                                dst[2] = (scale_lut(i32::from(rgba[0]), weight)
+                                                    + scale_lut(i32::from(dst[2]), inv))
+                                                    as u8;
+                                            } else {
+                                                let raw_a = i32::from(rgba[3]);
+                                                if raw_a != 0 {
+                                                    let a = scale_lut(raw_a, weight);
+                                                    if a != 0 {
+                                                        let b = i32::from(dst[0]);
+                                                        let g = i32::from(dst[1]);
+                                                        let r = i32::from(dst[2]);
+                                                        dst[0] = (b
+                                                            + (((i32::from(rgba[2]) - b) * a) >> 8))
+                                                            as u8;
+                                                        dst[1] = (g
+                                                            + (((i32::from(rgba[1]) - g) * a) >> 8))
+                                                            as u8;
+                                                        dst[2] = (r
+                                                            + (((i32::from(rgba[0]) - r) * a) >> 8))
+                                                            as u8;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Tint { weight, bgr } => {
+                                let inv = 256 - weight;
+                                let tint_b = scale_lut(bgr[0], weight);
+                                let tint_g = scale_lut(bgr[1], weight);
+                                let tint_r = scale_lut(bgr[2], weight);
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let methods = &frame.methods[src_row..src_row + span];
+                                    let src_rgba =
+                                        &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for ((&method, rgba), dst) in methods
+                                        .iter()
+                                        .zip(src_rgba.as_chunks::<4>().0)
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        if matches!(method, 2..=5) {
+                                            let a = i32::from(rgba[3]);
+                                            if method <= 3 || (a == 255 && method != 5) {
+                                                *dst = [
+                                                    (scale_lut(i32::from(rgba[2]), inv) + tint_b)
+                                                        as u8,
+                                                    (scale_lut(i32::from(rgba[1]), inv) + tint_g)
+                                                        as u8,
+                                                    (scale_lut(i32::from(rgba[0]), inv) + tint_r)
+                                                        as u8,
+                                                ];
+                                            } else if a != 0 {
+                                                let tb =
+                                                    scale_lut(i32::from(rgba[2]), inv) + tint_b;
+                                                let tg =
+                                                    scale_lut(i32::from(rgba[1]), inv) + tint_g;
+                                                let tr =
+                                                    scale_lut(i32::from(rgba[0]), inv) + tint_r;
+                                                let b = i32::from(dst[0]);
+                                                let g = i32::from(dst[1]);
+                                                let r = i32::from(dst[2]);
+                                                dst[0] = (b + (((tb - b) * a) >> 8)) as u8;
+                                                dst[1] = (g + (((tg - g) * a) >> 8)) as u8;
+                                                dst[2] = (r + (((tr - r) * a) >> 8)) as u8;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Silhouette { weight, bgr } => {
+                                let inv = 256 - weight;
+                                let sil_b = scale_lut(bgr[0], weight);
+                                let sil_g = scale_lut(bgr[1], weight);
+                                let sil_r = scale_lut(bgr[2], weight);
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let methods = &frame.methods[src_row..src_row + span];
+                                    let src_rgba =
+                                        &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for ((&method, rgba), dst) in methods
+                                        .iter()
+                                        .zip(src_rgba.as_chunks::<4>().0)
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        if matches!(method, 2..=5) {
+                                            if method <= 3 {
+                                                dst[0] = (scale_lut(i32::from(dst[0]), inv) + sil_b)
+                                                    as u8;
+                                                dst[1] = (scale_lut(i32::from(dst[1]), inv) + sil_g)
+                                                    as u8;
+                                                dst[2] = (scale_lut(i32::from(dst[2]), inv) + sil_r)
+                                                    as u8;
+                                            } else {
+                                                let raw_a = i32::from(rgba[3]);
+                                                if raw_a != 0 {
+                                                    let a = scale_lut(raw_a, weight);
+                                                    if a != 0 {
+                                                        let b = i32::from(dst[0]);
+                                                        let g = i32::from(dst[1]);
+                                                        let r = i32::from(dst[2]);
+                                                        dst[0] =
+                                                            (b + (((bgr[0] - b) * a) >> 8)) as u8;
+                                                        dst[1] =
+                                                            (g + (((bgr[1] - g) * a) >> 8)) as u8;
+                                                        dst[2] =
+                                                            (r + (((bgr[2] - r) * a) >> 8)) as u8;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ImageDrawMode::Additive { weight } => {
+                                for y in y0..y1 {
+                                    let src_row = (y - top) as usize * frame_width + src_x0;
+                                    let dst_row = y as usize * dst_stride + dst_x0;
+                                    let methods = &frame.methods[src_row..src_row + span];
+                                    let src_rgba =
+                                        &frame.surface.rgba[src_row * 4..(src_row + span) * 4];
+                                    let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    for ((&method, rgba), dst) in methods
+                                        .iter()
+                                        .zip(src_rgba.as_chunks::<4>().0)
+                                        .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                    {
+                                        if matches!(method, 2..=5) {
+                                            if method <= 3 {
+                                                dst[0] = (i32::from(dst[0])
+                                                    + scale_lut(i32::from(rgba[2]), weight))
+                                                .min(255)
+                                                    as u8;
+                                                dst[1] = (i32::from(dst[1])
+                                                    + scale_lut(i32::from(rgba[1]), weight))
+                                                .min(255)
+                                                    as u8;
+                                                dst[2] = (i32::from(dst[2])
+                                                    + scale_lut(i32::from(rgba[0]), weight))
+                                                .min(255)
+                                                    as u8;
+                                            } else {
+                                                let a = i32::from(rgba[3]);
+                                                if a != 0 {
+                                                    let sb = scale_lut(i32::from(rgba[2]), weight);
+                                                    let sg = scale_lut(i32::from(rgba[1]), weight);
+                                                    let sr = scale_lut(i32::from(rgba[0]), weight);
+                                                    dst[0] = (i32::from(dst[0]) + ((sb * a) >> 8))
+                                                        .min(255)
+                                                        as u8;
+                                                    dst[1] = (i32::from(dst[1]) + ((sg * a) >> 8))
+                                                        .min(255)
+                                                        as u8;
+                                                    dst[2] = (i32::from(dst[2]) + ((sr * a) >> 8))
+                                                        .min(255)
+                                                        as u8;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
                     }
                 }
             }
@@ -2181,20 +2532,19 @@ impl Resources {
                 let target = frames
                     .get_mut(*frame as usize)
                     .context("image text frame is missing")?;
-                let pixels = SharedMemory::zeroed(target.rgba.len())?;
-                pixels.write(0, &target.rgba)?;
+                let size = [target.width, target.height];
+                let stride = target.width as usize * 4;
                 self.text_renderer.draw(
                     crate::text_render::Canvas {
-                        pixels: &pixels,
-                        size: [target.width, target.height],
-                        stride: target.width as usize * 4,
+                        pixels: &mut target.rgba,
+                        size,
+                        stride,
                         rgba: true,
                     },
                     *position,
                     *character,
                     style,
                 )?;
-                target.rgba = pixels.read(0, pixels.len())?;
             }
             PlatformRequest::DrawGlyph {
                 surface,
@@ -2206,17 +2556,21 @@ impl Resources {
                     .surfaces
                     .get(surface)
                     .context("text surface is not allocated")?;
-                let damage = self.text_renderer.draw(
-                    crate::text_render::Canvas {
-                        rgba: false,
-                        pixels: &target.pixels,
-                        size: [target.width, target.height],
-                        stride: target.stride,
-                    },
-                    *position,
-                    *character,
-                    style,
-                )?;
+                let size = [target.width, target.height];
+                let stride = target.stride;
+                let damage = target.pixels.with_bytes_mut(|pixels| {
+                    self.text_renderer.draw(
+                        crate::text_render::Canvas {
+                            rgba: false,
+                            pixels,
+                            size,
+                            stride,
+                        },
+                        *position,
+                        *character,
+                        style,
+                    )
+                })?;
                 if *surface == 0
                     && let Some(rect) = damage
                 {

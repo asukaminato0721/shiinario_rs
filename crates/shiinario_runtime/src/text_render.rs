@@ -7,7 +7,7 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 #[cfg(not(target_os = "windows"))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
-use shiinario_scenario::{SharedMemory, TextStyle};
+use shiinario_scenario::TextStyle;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -52,7 +52,7 @@ pub(crate) fn font_names(charset: u32) -> Result<Vec<String>> {
 mod windows_fonts;
 
 pub(crate) struct Canvas<'a> {
-    pub pixels: &'a SharedMemory,
+    pub pixels: &'a mut [u8],
     pub size: [u32; 2],
     pub stride: usize,
     pub rgba: bool,
@@ -214,7 +214,7 @@ fn draw_mask(
     } else {
         style.opacity
     };
-    let mut pixels = target.pixels.read(0, target.pixels.len())?;
+    let pixels = target.pixels;
     let origin = [
         i64::from(position[0]) + i64::from(mask.offset[0]),
         i64::from(position[1]) + i64::from(mask.offset[1]),
@@ -339,7 +339,6 @@ fn draw_mask(
             );
         }
     }
-    target.pixels.write(0, &pixels)?;
     Ok(damage)
 }
 
@@ -446,7 +445,7 @@ mod tests {
     use super::*;
     #[test]
     fn glyph_damage_includes_effects_clips_and_ignores_empty_masks() {
-        let pixels = SharedMemory::zeroed(8 * 8 * 3).unwrap();
+        let mut pixels = vec![0u8; 8 * 8 * 3];
         let mask = Mask {
             offset: [1, -1],
             size: [1, 1],
@@ -457,19 +456,37 @@ mod tests {
             shadow_offset: [4, 3],
             ..Default::default()
         };
-        let target = || Canvas {
-            pixels: &pixels,
-            size: [8, 8],
-            stride: 24,
-            rgba: false,
-        };
         // Foreground at (3, 1), a 2-pixel outline, shadow at (7, 4).
         assert_eq!(
-            draw_mask(target(), [2, 2], &style, &mask, [2, 2]).unwrap(),
+            draw_mask(
+                Canvas {
+                    pixels: &mut pixels,
+                    size: [8, 8],
+                    stride: 24,
+                    rgba: false,
+                },
+                [2, 2],
+                &style,
+                &mask,
+                [2, 2]
+            )
+            .unwrap(),
             Some([1, 0, 8, 5])
         );
         assert_eq!(
-            draw_mask(target(), [i32::MAX, 2], &style, &mask, [2, 2]).unwrap(),
+            draw_mask(
+                Canvas {
+                    pixels: &mut pixels,
+                    size: [8, 8],
+                    stride: 24,
+                    rgba: false,
+                },
+                [i32::MAX, 2],
+                &style,
+                &mask,
+                [2, 2]
+            )
+            .unwrap(),
             None
         );
         let empty = Mask {
@@ -477,13 +494,25 @@ mod tests {
             ..mask
         };
         assert_eq!(
-            draw_mask(target(), [2, 2], &style, &empty, [2, 2]).unwrap(),
+            draw_mask(
+                Canvas {
+                    pixels: &mut pixels,
+                    size: [8, 8],
+                    stride: 24,
+                    rgba: false,
+                },
+                [2, 2],
+                &style,
+                &empty,
+                [2, 2]
+            )
+            .unwrap(),
             None
         );
     }
     #[test]
     fn image_glyph_preserves_native_color_rounding_and_transparency() {
-        let pixels = SharedMemory::zeroed(8).unwrap();
+        let mut pixels = vec![0u8; 8];
         let mask = Mask {
             offset: [0, 0],
             size: [2, 1],
@@ -495,25 +524,42 @@ mod tests {
             opacity: 256,
             ..Default::default()
         };
-        let target = || Canvas {
-            pixels: &pixels,
-            size: [2, 1],
-            stride: 8,
-            rgba: true,
-        };
-        draw_mask(target(), [0, 0], &style, &mask, [1, 1]).unwrap();
-        assert_eq!(pixels.read(0, 8).unwrap(), [219, 79, 29, 127, 0, 0, 0, 0]);
+        draw_mask(
+            Canvas {
+                pixels: &mut pixels,
+                size: [2, 1],
+                stride: 8,
+                rgba: true,
+            },
+            [0, 0],
+            &style,
+            &mask,
+            [1, 1],
+        )
+        .unwrap();
+        assert_eq!(pixels, [219, 79, 29, 127, 0, 0, 0, 0]);
         style.color = [0, 0, 255];
-        draw_mask(target(), [0, 0], &style, &mask, [1, 1]).unwrap();
-        let result = pixels.read(0, 8).unwrap();
-        assert_eq!(result[3], 191);
-        assert!(result[0] < 220 && result[2] > 30);
-        assert_eq!(&result[4..], &[0; 4]);
+        draw_mask(
+            Canvas {
+                pixels: &mut pixels,
+                size: [2, 1],
+                stride: 8,
+                rgba: true,
+            },
+            [0, 0],
+            &style,
+            &mask,
+            [1, 1],
+        )
+        .unwrap();
+        assert_eq!(pixels[3], 191);
+        assert!(pixels[0] < 220 && pixels[2] > 30);
+        assert_eq!(&pixels[4..], &[0; 4]);
     }
 
     #[test]
     fn image_glyph_blends_partial_full_and_zero_opacity() {
-        let pixels = SharedMemory::zeroed(4).unwrap();
+        let mut pixels = vec![0u8; 4];
         let mask = Mask {
             offset: [0, 0],
             size: [1, 1],
@@ -526,7 +572,7 @@ mod tests {
             // The native zero/zero entry is 255: RGB changes but stays invisible.
             ([30, 40, 50, 0], 0, [219, 79, 30, 0]),
         ] {
-            pixels.write(0, &initial).unwrap();
+            pixels.copy_from_slice(&initial);
             let style = TextStyle {
                 color: [220, 80, 30],
                 effects: 0,
@@ -535,7 +581,7 @@ mod tests {
             };
             draw_mask(
                 Canvas {
-                    pixels: &pixels,
+                    pixels: &mut pixels,
                     size: [1, 1],
                     stride: 4,
                     rgba: true,
@@ -546,7 +592,7 @@ mod tests {
                 [1, 1],
             )
             .unwrap();
-            assert_eq!(pixels.read(0, 4).unwrap(), expected);
+            assert_eq!(pixels, expected);
         }
     }
 }

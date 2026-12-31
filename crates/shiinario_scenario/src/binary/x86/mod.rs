@@ -714,6 +714,26 @@ impl CpuState {
                 self.regs[dst.index()] = u32::from(memory.read_u16(addr.evaluate(&self.regs))?);
                 Ok(())
             }
+            MicroOp::MovR8Mem8 { dst, addr } => {
+                let byte = u32::from(memory.read_u8(addr.evaluate(&self.regs))?);
+                let slot = &mut self.regs[dst.index()];
+                *slot = (*slot & !0xff) | byte;
+                Ok(())
+            }
+            MicroOp::MovMem8R8 { addr, src } => {
+                memory.write_u8(addr.evaluate(&self.regs), self.regs[src.index()] as u8)
+            }
+            MicroOp::MovR8Imm { dst, imm } => {
+                let slot = &mut self.regs[dst.index()];
+                *slot = (*slot & !0xff) | u32::from(imm);
+                Ok(())
+            }
+            MicroOp::MovR8R8 { dst, src } => {
+                let byte = self.regs[src.index()] & 0xff;
+                let slot = &mut self.regs[dst.index()];
+                *slot = (*slot & !0xff) | byte;
+                Ok(())
+            }
             MicroOp::Lea32 { dst, addr } => {
                 self.regs[dst.index()] = addr.evaluate(&self.regs);
                 Ok(())
@@ -898,6 +918,112 @@ impl CpuState {
                     res,
                     width: IntWidth::Dword,
                 };
+                Ok(())
+            }
+            MicroOp::TestMem8Imm { addr, imm } => {
+                let byte = u32::from(memory.read_u8(addr.evaluate(&self.regs))?);
+                self.flags = FlagState::Logic {
+                    res: byte & u32::from(imm),
+                    width: IntWidth::Byte,
+                };
+                Ok(())
+            }
+            MicroOp::AluR8R8 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
+                let a = self.regs[dst.index()] & 0xff;
+                let b = self.regs[src.index()] & 0xff;
+                let carry = matches!(op, AluOp::Adc | AluOp::Sbb) && self.flags.cf();
+                let subtract = matches!(op, AluOp::Sub | AluOp::Sbb | AluOp::Cmp);
+                let res = self.arithmetic_with_carry(
+                    a,
+                    b,
+                    carry,
+                    IntWidth::Byte,
+                    subtract,
+                    flags || op == AluOp::Cmp,
+                );
+                if op != AluOp::Cmp {
+                    let slot = &mut self.regs[dst.index()];
+                    *slot = (*slot & !0xff) | res;
+                }
+                Ok(())
+            }
+            MicroOp::AluR8Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
+                let a = self.regs[dst.index()] & 0xff;
+                let b = u32::from(imm);
+                let carry = matches!(op, AluOp::Adc | AluOp::Sbb) && self.flags.cf();
+                let subtract = matches!(op, AluOp::Sub | AluOp::Sbb | AluOp::Cmp);
+                let res = self.arithmetic_with_carry(
+                    a,
+                    b,
+                    carry,
+                    IntWidth::Byte,
+                    subtract,
+                    flags || op == AluOp::Cmp,
+                );
+                if op != AluOp::Cmp {
+                    let slot = &mut self.regs[dst.index()];
+                    *slot = (*slot & !0xff) | res;
+                }
+                Ok(())
+            }
+            MicroOp::LogicR8Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
+                let a = self.regs[dst.index()] & 0xff;
+                let b = u32::from(imm);
+                let res = match op {
+                    LogicOp::Or => a | b,
+                    LogicOp::Xor => a ^ b,
+                    LogicOp::And | LogicOp::Test => a & b,
+                } & 0xff;
+                if flags || op == LogicOp::Test {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Byte,
+                    };
+                }
+                if op != LogicOp::Test {
+                    let slot = &mut self.regs[dst.index()];
+                    *slot = (*slot & !0xff) | res;
+                }
+                Ok(())
+            }
+            MicroOp::AdcSbbR32R32 {
+                sub,
+                dst,
+                src,
+                flags,
+            } => {
+                let a = self.regs[dst.index()];
+                let b = self.regs[src.index()];
+                let carry = self.flags.cf();
+                let res = self.arithmetic_with_carry(a, b, carry, IntWidth::Dword, sub, flags);
+                self.regs[dst.index()] = res;
+                Ok(())
+            }
+            MicroOp::AdcSbbR32Imm {
+                sub,
+                dst,
+                imm,
+                flags,
+            } => {
+                let a = self.regs[dst.index()];
+                let carry = self.flags.cf();
+                let res = self.arithmetic_with_carry(a, imm, carry, IntWidth::Dword, sub, flags);
+                self.regs[dst.index()] = res;
                 Ok(())
             }
             MicroOp::ShiftR32Imm {
@@ -3144,5 +3270,86 @@ mod tests {
             .unwrap();
         let region = jit_aarch64::compile_region(&[(0x1000_0000, b0)], &cache.blocks).unwrap();
         assert!(region.cold_ops.is_empty());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_byte_bitstream_and_adc_loop() {
+        // Exercises the exact LZSS/bitstream hot instructions (`add dl, dl`, `adc dl, dl`,
+        // `mov dl, [ebx]`, `test byte ptr [ebp], 0x80`, `adc eax, 0`, `or dl, 0x40`, `mov [edi], al`)
+        // plus AArch64 assembly smoke check.
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x55,                         // push ebp
+            0x89, 0xe5,                   // mov ebp, esp
+            0x53,                         // push ebx
+            0x56,                         // push esi
+            0x57,                         // push edi
+            0x8b, 0x45, 0x08,             // mov eax, [ebp+8]    ; context
+            0x8b, 0x40, 0x10,             // mov eax, [eax+16]   ; args
+            0x8b, 0x38,                   // mov edi, [eax]      ; dst
+            0x8b, 0x58, 0x04,             // mov ebx, [eax+4]    ; src
+            0x8b, 0x48, 0x08,             // mov ecx, [eax+8]    ; count
+            0x31, 0xc0,                   // xor eax, eax
+            0xba, 0x00, 0xaa, 0xbb, 0xcc, // mov edx, 0xccbb_aa00 (upper 24 bits must stay intact)
+            // loop_top (offset 27):
+            0x8a, 0x13,                   // mov dl, [ebx]
+            0xf6, 0x03, 0x80,             // test byte ptr [ebx], 0x80
+            0x74, 0x03,                   // jz +3
+            0x80, 0xca, 0x40,             // or dl, 0x40
+            0x00, 0xd2,                   // add dl, dl
+            0x83, 0xd0, 0x00,             // adc eax, 0
+            0x10, 0xd2,                   // adc dl, dl
+            0x83, 0xd8, 0x00,             // sbb eax, 0
+            0x88, 0x17,                   // mov [edi], dl
+            0x43,                         // inc ebx
+            0x47,                         // inc edi
+            0x49,                         // dec ecx
+            0x75, 0xe5,                   // jnz loop_top (-27)
+            0x89, 0x07,                   // mov [edi], eax
+            0x89, 0x57, 0x04,             // mov [edi+4], edx
+            0x5f, 0x5e, 0x5b, 0x5d, 0xc3, // pop edi; pop esi; pop ebx; pop ebp; ret
+        ];
+
+        let mut vm = BinaryVm::new("bitstream-byte.scn", code).unwrap();
+        let (src, dst) = (0x2000_0000u32, 0x2100_0000u32);
+        let src_bytes: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(53).wrapping_add(11))
+            .collect();
+        vm.allocations.insert(src, src_bytes);
+        vm.allocations.insert(dst, vec![0; 72]);
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[..3].copy_from_slice(&[dst, src, 64]);
+
+        let interp = vm.emulate_native_interpreted(0x1000_0000).unwrap();
+        let jit = vm.emulate_native(0x1000_0000).unwrap();
+        for w in interp {
+            w.apply(&mut vm);
+        }
+        let dst_interp = vm.allocations[&dst].clone();
+        vm.allocations.get_mut(&dst).unwrap().fill(0);
+        for w in jit {
+            w.apply(&mut vm);
+        }
+        let dst_jit = vm.allocations[&dst].clone();
+        assert_eq!(dst_jit, dst_interp);
+        assert!(
+            vm.x86_cache
+                .borrow()
+                .blocks
+                .iter()
+                .all(|b| b.cold.is_empty())
+        );
+        // Verify upper 24 bits of EDX survived all 8-bit operations.
+        let final_edx = u32::from_le_bytes(dst_jit[68..72].try_into().unwrap());
+        assert_eq!(final_edx & 0xffff_ff00, 0xccbb_aa00);
+
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            let cache = vm.x86_cache.borrow();
+            let region_blocks: Vec<(u32, BlockId)> =
+                cache.index.iter().map(|(&ip, &id)| (ip, id)).collect();
+            let a64 = jit_aarch64::compile_region(&region_blocks, &cache.blocks).unwrap();
+            assert!(a64.cold_ops.is_empty());
+        }
     }
 }

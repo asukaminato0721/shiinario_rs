@@ -231,25 +231,10 @@ impl Edits {
             let scroll = (text_width - (width - 8)).max(0);
             let mut at = 2 - scroll;
             for ch in field.text.chars() {
-                self.renderer.draw(
-                    Canvas {
-                        pixels: &memory,
-                        size: [width as u32, height as u32],
-                        stride: width as usize * 4,
-                        rgba: true,
-                    },
-                    [at, 2],
-                    ch,
-                    &style,
-                )?;
-                at += advance(ch);
-            }
-            if self.focused == Some(handle) {
-                let mut at = text_width + 2 - scroll;
-                for ch in self.preedit.chars() {
+                memory.with_bytes_mut(|pixels| {
                     self.renderer.draw(
                         Canvas {
-                            pixels: &memory,
+                            pixels,
                             size: [width as u32, height as u32],
                             stride: width as usize * 4,
                             rgba: true,
@@ -257,7 +242,26 @@ impl Edits {
                         [at, 2],
                         ch,
                         &style,
-                    )?;
+                    )
+                })?;
+                at += advance(ch);
+            }
+            if self.focused == Some(handle) {
+                let mut at = text_width + 2 - scroll;
+                for ch in self.preedit.chars() {
+                    memory.with_bytes_mut(|pixels| {
+                        self.renderer.draw(
+                            Canvas {
+                                pixels,
+                                size: [width as u32, height as u32],
+                                stride: width as usize * 4,
+                                rgba: true,
+                            },
+                            [at, 2],
+                            ch,
+                            &style,
+                        )
+                    })?;
                     at += advance(ch);
                 }
                 for row in 2..height - 2 {

@@ -522,6 +522,22 @@ pub(super) enum MicroOp {
         dst: RegSlot,
         addr: MemAddr,
     },
+    MovR8Mem8 {
+        dst: RegSlot,
+        addr: MemAddr,
+    },
+    MovMem8R8 {
+        addr: MemAddr,
+        src: RegSlot,
+    },
+    MovR8Imm {
+        dst: RegSlot,
+        imm: u8,
+    },
+    MovR8R8 {
+        dst: RegSlot,
+        src: RegSlot,
+    },
     Lea32 {
         dst: RegSlot,
         addr: MemAddr,
@@ -628,6 +644,40 @@ pub(super) enum MicroOp {
     TestR32Imm {
         lhs: RegSlot,
         imm: u32,
+    },
+    TestMem8Imm {
+        addr: MemAddr,
+        imm: u8,
+    },
+    AluR8R8 {
+        op: AluOp,
+        dst: RegSlot,
+        src: RegSlot,
+        flags: bool,
+    },
+    AluR8Imm {
+        op: AluOp,
+        dst: RegSlot,
+        imm: u8,
+        flags: bool,
+    },
+    LogicR8Imm {
+        op: LogicOp,
+        dst: RegSlot,
+        imm: u8,
+        flags: bool,
+    },
+    AdcSbbR32R32 {
+        sub: bool,
+        dst: RegSlot,
+        src: RegSlot,
+        flags: bool,
+    },
+    AdcSbbR32Imm {
+        sub: bool,
+        dst: RegSlot,
+        imm: u32,
+        flags: bool,
     },
     ShiftR32Imm {
         op: HotShiftOp,

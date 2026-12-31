@@ -8,21 +8,21 @@
 //!   - Both XMM and MMX: Guest XMM0..XMM7 -> XMM0..XMM7 (XMM8..XMM9 scratch;
 //!     MM0..MM7 stay in `[rbx + OFF_MMX]`, temps XMM10..XMM11)
 //! - `&mut JitContext` -> RBX (callee-saved)
-//! - `steps_remaining` -> RBP (callee-saved)
+//! - `tlb_ptr`         -> RBP (callee-saved; `steps_remaining` lives at `[rbx + OFF_STEPS]`)
 //! - Scratch GPRs    -> RAX, RCX, RDX, RSI, RDI
 use super::ir::{
-    AddSubOp, BlockId, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LoopKind, MemAddr,
-    MicroOp, MmxSlot, Operand, REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator, XmmAluOp, XmmOp,
-    XmmShiftImmOp, XmmSlot,
+    AddSubOp, AluOp, BlockId, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
+    LoopKind, MemAddr, MicroOp, MmxSlot, Operand, REG_NONE, RegSlot, ShiftOp, SimdOp, Terminator,
+    XmmAluOp, XmmOp, XmmShiftImmOp, XmmSlot,
 };
 use super::jit::{
-    ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STATUS, OFF_STEPS,
-    OFF_TLB, OFF_XMM, OFF_XMM_SCRATCH, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED, STATUS_SMC,
-    STATUS_STEP_LIMIT, helper_cold, helper_read, helper_read_reg_view, helper_read128,
+    ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STACK_PTR, OFF_STATUS,
+    OFF_STEPS, OFF_TLB, OFF_XMM, OFF_XMM_SCRATCH, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED,
+    STATUS_SMC, STATUS_STEP_LIMIT, helper_cold, helper_read, helper_read_reg_view, helper_read128,
     helper_shift_flags, helper_trap, helper_write, helper_write128,
 };
-use super::memory::AccessWidth;
-use super::{AF, ALU_FLAG_MASK, RETURN};
+use super::memory::{AccessWidth, STACK_BASE, STACK_SIZE};
+use super::{AF, ALU_FLAG_MASK, CF, OF, PF, RETURN, SF, ZF};
 use anyhow::{Result, anyhow};
 use dynasm::dynasm;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, x64::Assembler};
@@ -99,6 +99,7 @@ enum SlowStub {
         width: AccessWidth,
         fault_ip: u32,
         dest: ReadDest,
+        cache_miss_addr: Option<MemAddr>,
     },
     Write {
         slow_label: DynamicLabel,
@@ -136,6 +137,7 @@ enum Rmw32Kind {
 #[derive(Clone, Copy)]
 enum ReadDest {
     Gpr32(HostReg),
+    Gpr8Low(HostReg),
     Xmm32(HostXmm),
     Xmm64(HostXmm),
     Xmm128(HostXmm),
@@ -157,6 +159,26 @@ enum WriteSrc {
     MmxMem64(MmxSlot),
 }
 
+fn host_supports_lahf() -> bool {
+    let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+    max_ext >= 0x8000_0001 && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & 1) != 0
+}
+
+/// Intra-block cache of the last non-stack, non-SIB TLB read probe.
+///
+/// Invariant when `Some(cache)`:
+/// - Either the establishing read took its fast path, so `RDI` holds `page_host_ptr`,
+///   `RSI` holds `guest(base_raw).wrapping_add(disp) - page_base` (`0..=65535`),
+///   `RCX` holds `read_limit` (`<= 65535`), and `RSI + checked_end <= RCX`;
+/// - Or a slow read ran since then, which zeroed `RSI = 0` and `RCX = 0`, guaranteeing
+///   every cached read check (`rsi + end_delta <= rcx` or `rsi >= -delta`) misses cleanly.
+#[derive(Clone, Copy)]
+struct ReadBaseCache {
+    base_raw: u8,
+    disp: i32,
+    checked_end: u32,
+}
+
 struct RegionCompiler {
     ops: Assembler,
     epilogue: DynamicLabel,
@@ -164,7 +186,9 @@ struct RegionCompiler {
     trampoline_cold: DynamicLabel,
     stubs: Vec<SlowStub>,
     host_flags: HostFlags,
+    read_cache: Option<ReadBaseCache>,
     vec_map: VectorMap,
+    has_lahf: bool,
 }
 impl RegionCompiler {
     fn new(vec_map: VectorMap) -> Result<Self> {
@@ -179,8 +203,17 @@ impl RegionCompiler {
             trampoline_cold,
             stubs: Vec::new(),
             host_flags: HostFlags::InMemory,
+            read_cache: None,
             vec_map,
+            has_lahf: host_supports_lahf(),
         })
+    }
+
+    #[inline(always)]
+    fn invalidate_read_cache_reg(&mut self, reg: RegSlot) {
+        if self.read_cache.is_some_and(|c| c.base_raw == reg.raw()) {
+            self.read_cache = None;
+        }
     }
 
     fn emit_load_active_vectors(&mut self) {
@@ -256,13 +289,13 @@ impl RegionCompiler {
             asm!(self.ops; mov rbx, rcx);
         }
 
-        // Load all 8 guest GPRs (32-bit zero-extended), active vector regs, and steps_remaining.
+        // Load all 8 guest GPRs (32-bit zero-extended), active vector regs, and TLB base pointer.
         for i in 0..8u8 {
             let off = OFF_REGS + i32::from(i) * 4;
             asm!(self.ops; mov Rd(8 + i), DWORD [rbx + off]);
         }
         self.emit_load_active_vectors();
-        asm!(self.ops; mov rbp, QWORD [rbx + OFF_STEPS]);
+        asm!(self.ops; mov rbp, QWORD [rbx + OFF_TLB]);
     }
 
     fn emit_epilogue_and_trampolines(&mut self) {
@@ -273,7 +306,6 @@ impl RegionCompiler {
             asm!(self.ops; mov DWORD [rbx + off], Rd(8 + i));
         }
         self.emit_store_active_vectors();
-        asm!(self.ops; mov QWORD [rbx + OFF_STEPS], rbp);
         #[cfg(not(windows))]
         asm!(self.ops;
             add rsp, 8
@@ -351,14 +383,14 @@ impl RegionCompiler {
         asm!(self.ops; ret);
 
         // --- Shared Cold Trampoline ---
-        // Same calling convention, but syncs ALL 8 guest GPRs, active vector regs, and STEPS.
+        // Same calling convention, but syncs ALL 8 guest GPRs and active vector regs.
+        // `OFF_STEPS` is already live in `[rbx + OFF_STEPS]`, and `rbp` (`tlb_ptr`) is callee-saved.
         asm!(self.ops; =>self.trampoline_cold);
         for i in 0..8u8 {
             let off = OFF_REGS + i32::from(i) * 4;
             asm!(self.ops; mov DWORD [rbx + off], Rd(8 + i));
         }
         self.emit_store_active_vectors();
-        asm!(self.ops; mov QWORD [rbx + OFF_STEPS], rbp);
         #[cfg(not(windows))]
         asm!(self.ops;
             sub rsp, 8
@@ -381,36 +413,86 @@ impl RegionCompiler {
             asm!(self.ops; mov Rd(8 + i), DWORD [rbx + off]);
         }
         self.emit_load_active_vectors();
-        asm!(self.ops;
-            mov rbp, QWORD [rbx + OFF_STEPS]
-            ; ret
-        );
+        asm!(self.ops; ret);
     }
 
     fn flush_flags(&mut self) {
         match self.host_flags {
             HostFlags::InMemory => {}
             HostFlags::InHostExact => {
-                let mask = ALU_FLAG_MASK as i32;
-                asm!(self.ops;
-                    pushfq
-                    ; pop rax
-                    ; and eax, mask
-                    ; mov DWORD [rbx + OFF_EFLAGS], eax
-                );
+                if self.has_lahf {
+                    // Uses only RAX and RDX so RDI/RSI/RCX (ReadBaseCache) remain intact.
+                    let low_mask = (ALU_FLAG_MASK & !OF) as i32;
+                    asm!(self.ops;
+                        seto dl
+                        ; lahf
+                        ; movzx eax, ah
+                        ; and eax, low_mask
+                        ; movzx edx, dl
+                        ; shl edx, 11
+                        ; or eax, edx
+                        ; mov DWORD [rbx + OFF_EFLAGS], eax
+                    );
+                } else {
+                    let mask = ALU_FLAG_MASK as i32;
+                    asm!(self.ops;
+                        pushfq
+                        ; pop rax
+                        ; and eax, mask
+                        ; mov DWORD [rbx + OFF_EFLAGS], eax
+                    );
+                }
                 self.host_flags = HostFlags::InMemory;
             }
             HostFlags::InHostLogic => {
-                let mask = (ALU_FLAG_MASK & !AF) as i32;
-                asm!(self.ops;
-                    pushfq
-                    ; pop rax
-                    ; and eax, mask
-                    ; mov DWORD [rbx + OFF_EFLAGS], eax
-                );
+                if self.has_lahf {
+                    // Logic clears CF, OF, and AF.
+                    let low_mask = (ALU_FLAG_MASK & !(AF | OF)) as i32;
+                    asm!(self.ops;
+                        lahf
+                        ; movzx eax, ah
+                        ; and eax, low_mask
+                        ; mov DWORD [rbx + OFF_EFLAGS], eax
+                    );
+                } else {
+                    let mask = (ALU_FLAG_MASK & !AF) as i32;
+                    asm!(self.ops;
+                        pushfq
+                        ; pop rax
+                        ; and eax, mask
+                        ; mov DWORD [rbx + OFF_EFLAGS], eax
+                    );
+                }
                 self.host_flags = HostFlags::InMemory;
             }
         }
+    }
+
+    /// Emit direct branch testing `[rbx + OFF_EFLAGS]` without `popfq` for single-mask conditions.
+    fn try_emit_mem_flags_jcc(&mut self, cond: Cond, target: DynamicLabel) -> bool {
+        debug_assert!(self.host_flags == HostFlags::InMemory);
+        let (mask, jump_if_nonzero) = match cond {
+            Cond::E => (ZF as i32, true),
+            Cond::Ne => (ZF as i32, false),
+            Cond::B => (CF as i32, true),
+            Cond::Ae => (CF as i32, false),
+            Cond::Be => ((CF | ZF) as i32, true),
+            Cond::A => ((CF | ZF) as i32, false),
+            Cond::S => (SF as i32, true),
+            Cond::Ns => (SF as i32, false),
+            Cond::O => (OF as i32, true),
+            Cond::No => (OF as i32, false),
+            Cond::P => (PF as i32, true),
+            Cond::Np => (PF as i32, false),
+            Cond::L | Cond::Ge | Cond::Le | Cond::G | Cond::Ecxz | Cond::Cxz => return false,
+        };
+        asm!(self.ops; test DWORD [rbx + OFF_EFLAGS], mask);
+        if jump_if_nonzero {
+            asm!(self.ops; jnz =>target);
+        } else {
+            asm!(self.ops; jz =>target);
+        }
+        true
     }
 
     fn load_host_flags_from_mem(&mut self) {
@@ -472,44 +554,46 @@ impl RegionCompiler {
         }
     }
 
-    /// Clean TLB probe with `RDI = &tlb[idx]`, freeing `RDX` for zero-extended `seg_len` check.
-    /// Precondition: `self.host_flags == HostFlags::InMemory` and guest address is in `EAX`.
-    /// Postcondition on fast path: `RDI = entry.host_ptr`, `RSI = (EAX - entry.seg_base)` (64-bit).
+    /// Direct stack or 16-byte software TLB address translation.
+    /// Precondition: `self.host_flags == HostFlags::InMemory`, `RBP == tlb_ptr`, and guest address is in `EAX`.
+    /// Postcondition on fast path: `RDI + RSI` points directly to the live `width`-byte target;
+    /// for non-stack TLB probes, `RCX` holds `read_limit` / `write_limit` (`0..=65535`).
     /// Postcondition on slow path (`slow_label`): guest address is STILL intact in `EAX`.
-    fn emit_tlb_probe_clean(
+    fn emit_addr_probe(
         &mut self,
+        addr: MemAddr,
         width: AccessWidth,
         for_write: bool,
         slow_label: DynamicLabel,
     ) {
         debug_assert!(self.host_flags == HostFlags::InMemory);
         let width_bytes = width.bytes() as i32;
-        let hash_mul = 0x9e37_79b9u32 as i32;
-        asm!(self.ops;
-            mov ecx, eax
-            ; shr ecx, 12
-            ; imul edx, ecx, hash_mul
-            ; shr edx, 24
-            ; shl edx, 5
-            ; mov rdi, QWORD [rbx + OFF_TLB]
-            ; lea rdi, [rdi + rdx]
-            ; cmp DWORD [rdi], ecx
-            ; jne =>slow_label
-        );
-        if for_write {
+        if addr.base_raw() == RegSlot::ESP.raw() && addr.index_raw() == REG_NONE {
+            let neg_stack_base = (0u32.wrapping_sub(STACK_BASE)) as i32;
+            let max_off = (STACK_SIZE - width.bytes()) as i32;
             asm!(self.ops;
-                cmp DWORD [rdi + 4], 0
-                ; je =>slow_label
+                lea esi, [rax + neg_stack_base]
+                ; cmp esi, max_off
+                ; ja =>slow_label
+                ; mov rdi, QWORD [rbx + OFF_STACK_PTR]
             );
+            return;
         }
+        let limit_off = if for_write { 6i32 } else { 4i32 };
         asm!(self.ops;
-            mov esi, eax
-            ; sub esi, DWORD [rdi + 8]
-            ; lea rcx, [rsi + width_bytes]
-            ; mov edx, DWORD [rdi + 12]
-            ; cmp rcx, rdx
+            mov edx, eax
+            ; mov ecx, eax
+            ; shr edx, 8
+            ; shr ecx, 19
+            ; xor edx, ecx
+            ; and edx, 0x7ff0
+            ; mov esi, eax
+            ; sub esi, DWORD [rbp + rdx]
+            ; movzx ecx, WORD [rbp + rdx + limit_off]
+            ; lea rdi, [rsi + width_bytes]
+            ; cmp rdi, rcx
             ; ja =>slow_label
-            ; mov rdi, QWORD [rdi + 16]
+            ; mov rdi, QWORD [rbp + rdx + 8]
         );
     }
 
@@ -535,24 +619,24 @@ impl RegionCompiler {
         }
     }
 
-    fn emit_setcc_dl(&mut self, cond: Cond) {
+    fn emit_setcc_sil(&mut self, cond: Cond) {
         match cond {
-            Cond::O => asm!(self.ops; seto dl),
-            Cond::No => asm!(self.ops; setno dl),
-            Cond::B => asm!(self.ops; setb dl),
-            Cond::Ae => asm!(self.ops; setae dl),
-            Cond::E => asm!(self.ops; sete dl),
-            Cond::Ne => asm!(self.ops; setne dl),
-            Cond::Be => asm!(self.ops; setbe dl),
-            Cond::A => asm!(self.ops; seta dl),
-            Cond::S => asm!(self.ops; sets dl),
-            Cond::Ns => asm!(self.ops; setns dl),
-            Cond::P => asm!(self.ops; setp dl),
-            Cond::Np => asm!(self.ops; setnp dl),
-            Cond::L => asm!(self.ops; setl dl),
-            Cond::Ge => asm!(self.ops; setge dl),
-            Cond::Le => asm!(self.ops; setle dl),
-            Cond::G => asm!(self.ops; setg dl),
+            Cond::O => asm!(self.ops; seto sil),
+            Cond::No => asm!(self.ops; setno sil),
+            Cond::B => asm!(self.ops; setb sil),
+            Cond::Ae => asm!(self.ops; setae sil),
+            Cond::E => asm!(self.ops; sete sil),
+            Cond::Ne => asm!(self.ops; setne sil),
+            Cond::Be => asm!(self.ops; setbe sil),
+            Cond::A => asm!(self.ops; seta sil),
+            Cond::S => asm!(self.ops; sets sil),
+            Cond::Ns => asm!(self.ops; setns sil),
+            Cond::P => asm!(self.ops; setp sil),
+            Cond::Np => asm!(self.ops; setnp sil),
+            Cond::L => asm!(self.ops; setl sil),
+            Cond::Ge => asm!(self.ops; setge sil),
+            Cond::Le => asm!(self.ops; setle sil),
+            Cond::G => asm!(self.ops; setg sil),
             Cond::Ecxz | Cond::Cxz => unreachable!("non-flag branch condition"),
         }
     }
@@ -818,50 +902,48 @@ impl RegionCompiler {
         }
     }
 
-    fn emit_mem_read(&mut self, addr: MemAddr, width: AccessWidth, fault_ip: u32, dest: ReadDest) {
-        let slow = self.ops.new_dynamic_label();
-        let done = self.ops.new_dynamic_label();
-        self.flush_flags();
-        self.emit_eval_addr(HostReg::RAX, addr);
-        self.emit_tlb_probe_clean(width, false, slow);
+    fn emit_load_from_rdi_rsi(&mut self, disp: i32, width: AccessWidth, dest: ReadDest) {
         match (width, dest) {
             (AccessWidth::Byte, ReadDest::Gpr32(dst)) => {
-                asm!(self.ops; movzx Rd(dst.raw()), BYTE [rdi + rsi]);
+                asm!(self.ops; movzx Rd(dst.raw()), BYTE [rdi + rsi + disp]);
+            }
+            (AccessWidth::Byte, ReadDest::Gpr8Low(dst)) => {
+                asm!(self.ops; mov Rb(dst.raw()), BYTE [rdi + rsi + disp]);
             }
             (AccessWidth::Word, ReadDest::Gpr32(dst)) => {
-                asm!(self.ops; movzx Rd(dst.raw()), WORD [rdi + rsi]);
+                asm!(self.ops; movzx Rd(dst.raw()), WORD [rdi + rsi + disp]);
             }
             (AccessWidth::Dword, ReadDest::Gpr32(dst)) => {
-                asm!(self.ops; mov Rd(dst.raw()), DWORD [rdi + rsi]);
+                asm!(self.ops; mov Rd(dst.raw()), DWORD [rdi + rsi + disp]);
             }
             (AccessWidth::Dword, ReadDest::Xmm32(dst)) => {
-                asm!(self.ops; movd Rx(dst.raw()), DWORD [rdi + rsi]);
+                asm!(self.ops; movd Rx(dst.raw()), DWORD [rdi + rsi + disp]);
             }
             (AccessWidth::Qword, ReadDest::Xmm64(dst)) => {
-                asm!(self.ops; movq Rx(dst.raw()), QWORD [rdi + rsi]);
+                asm!(self.ops; movq Rx(dst.raw()), QWORD [rdi + rsi + disp]);
             }
             (AccessWidth::Oword, ReadDest::Xmm128(dst)) => {
-                asm!(self.ops; movdqu Rx(dst.raw()), OWORD [rdi + rsi]);
+                asm!(self.ops; movdqu Rx(dst.raw()), OWORD [rdi + rsi + disp]);
             }
             (AccessWidth::Qword, ReadDest::Simd64(op, dst)) => {
-                asm!(self.ops; movq xmm9, QWORD [rdi + rsi]);
+                asm!(self.ops; movq xmm9, QWORD [rdi + rsi + disp]);
                 self.emit_simd_rr(op, dst, HostXmm(9));
             }
             (AccessWidth::Oword, ReadDest::XmmAlu128(op, dst)) => {
-                asm!(self.ops; movdqu xmm9, OWORD [rdi + rsi]);
+                asm!(self.ops; movdqu xmm9, OWORD [rdi + rsi + disp]);
                 self.emit_xmm_alu_rr(op, dst, HostXmm(9));
             }
             (AccessWidth::Dword, ReadDest::MmxMem32(dst)) => {
                 let off = OFF_MMX + (dst.index() as i32) * 8;
                 asm!(self.ops;
-                    mov eax, DWORD [rdi + rsi]
+                    mov eax, DWORD [rdi + rsi + disp]
                     ; mov QWORD [rbx + off], rax
                 );
             }
             (AccessWidth::Qword, ReadDest::MmxMem64(dst)) => {
                 let off = OFF_MMX + (dst.index() as i32) * 8;
                 asm!(self.ops;
-                    mov rax, QWORD [rdi + rsi]
+                    mov rax, QWORD [rdi + rsi + disp]
                     ; mov QWORD [rbx + off], rax
                 );
             }
@@ -869,13 +951,83 @@ impl RegionCompiler {
                 let off = OFF_MMX + (dst.index() as i32) * 8;
                 asm!(self.ops;
                     movq xmm10, QWORD [rbx + off]
-                    ; movq xmm11, QWORD [rdi + rsi]
+                    ; movq xmm11, QWORD [rdi + rsi + disp]
                 );
                 self.emit_simd_rr(op, HostXmm(10), HostXmm(11));
                 asm!(self.ops; movq QWORD [rbx + off], xmm10);
             }
             _ => unreachable!("matched width/dest"),
         }
+    }
+
+    fn emit_mem_read(&mut self, addr: MemAddr, width: AccessWidth, fault_ip: u32, dest: ReadDest) {
+        let slow = self.ops.new_dynamic_label();
+        let done = self.ops.new_dynamic_label();
+        self.flush_flags();
+        let dest_writes_guest_raw = match dest {
+            ReadDest::Gpr32(r) | ReadDest::Gpr8Low(r) if r.raw() >= 8 => Some(r.raw() - 8),
+            _ => None,
+        };
+        let is_cacheable_base = addr.index_raw() == REG_NONE
+            && addr.base_raw() != REG_NONE
+            && addr.base_raw() != RegSlot::ESP.raw();
+        let cached_delta = if is_cacheable_base {
+            self.read_cache.and_then(|cache| {
+                if cache.base_raw != addr.base_raw() {
+                    return None;
+                }
+                let delta = i64::from(addr.displacement_raw() as i32) - i64::from(cache.disp);
+                let end_delta = delta + width.bytes() as i64;
+                if (0..=4096).contains(&delta) {
+                    Some((delta as i32, Some(end_delta as i32)))
+                } else if (-4096..0).contains(&delta) && end_delta <= i64::from(cache.checked_end) {
+                    Some((delta as i32, None))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let cache_miss_addr = if let Some((delta, forward_end)) = cached_delta {
+            if let Some(end_delta) = forward_end {
+                asm!(self.ops;
+                    lea rax, [rsi + end_delta]
+                    ; cmp rax, rcx
+                    ; ja =>slow
+                );
+                if let Some(cache) = &mut self.read_cache {
+                    cache.checked_end = cache.checked_end.max(end_delta as u32);
+                }
+            } else {
+                let neg_delta = -delta;
+                asm!(self.ops;
+                    cmp rsi, neg_delta
+                    ; jb =>slow
+                );
+            }
+            self.emit_load_from_rdi_rsi(delta, width, dest);
+            if dest_writes_guest_raw.is_some_and(|r| r == addr.base_raw()) {
+                self.read_cache = None;
+            }
+            Some(addr)
+        } else {
+            self.emit_eval_addr(HostReg::RAX, addr);
+            self.emit_addr_probe(addr, width, false, slow);
+            self.emit_load_from_rdi_rsi(0, width, dest);
+            self.read_cache = if is_cacheable_base && dest_writes_guest_raw != Some(addr.base_raw())
+            {
+                Some(ReadBaseCache {
+                    base_raw: addr.base_raw(),
+                    disp: addr.displacement_raw() as i32,
+                    checked_end: width.bytes() as u32,
+                })
+            } else {
+                None
+            };
+            None
+        };
         asm!(self.ops; =>done);
         self.stubs.push(SlowStub::Read {
             slow_label: slow,
@@ -883,6 +1035,7 @@ impl RegionCompiler {
             width,
             fault_ip,
             dest,
+            cache_miss_addr,
         });
     }
 
@@ -895,11 +1048,12 @@ impl RegionCompiler {
         smc_step_refund: i32,
         src: WriteSrc,
     ) {
+        self.read_cache = None;
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
         self.emit_eval_addr(HostReg::RAX, addr);
-        self.emit_tlb_probe_clean(width, true, slow);
+        self.emit_addr_probe(addr, width, true, slow);
         match (width, src) {
             (AccessWidth::Dword, WriteSrc::Gpr32(reg)) => {
                 asm!(self.ops; mov DWORD [rdi + rsi], Rd(reg.raw()));
@@ -960,11 +1114,12 @@ impl RegionCompiler {
         smc_next_ip: u32,
         smc_step_refund: i32,
     ) {
+        self.read_cache = None;
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
         self.emit_eval_addr(HostReg::RAX, addr);
-        self.emit_tlb_probe_clean(AccessWidth::Dword, true, slow);
+        self.emit_addr_probe(addr, AccessWidth::Dword, true, slow);
         match kind {
             Rmw32Kind::Add(src) => asm!(self.ops; add DWORD [rdi + rsi], Rd(src.raw())),
             Rmw32Kind::Sub(src) => asm!(self.ops; sub DWORD [rdi + rsi], Rd(src.raw())),
@@ -1061,6 +1216,36 @@ impl RegionCompiler {
                     fault_ip,
                     ReadDest::Gpr32(HostReg::from_guest(dst)),
                 );
+            }
+            MicroOp::MovR8Mem8 { dst, addr } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Byte,
+                    fault_ip,
+                    ReadDest::Gpr8Low(HostReg::from_guest(dst)),
+                );
+            }
+            MicroOp::MovMem8R8 { addr, src } => {
+                self.emit_mem_write(
+                    addr,
+                    AccessWidth::Byte,
+                    fault_ip,
+                    Some(next_ip),
+                    smc_step_refund,
+                    WriteSrc::Gpr32(HostReg::from_guest(src)),
+                );
+            }
+            MicroOp::MovR8Imm { dst, imm } => {
+                let d = HostReg::from_guest(dst).raw();
+                let val = imm as i8;
+                asm!(self.ops; mov Rb(d), val);
+            }
+            MicroOp::MovR8R8 { dst, src } => {
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
+                asm!(self.ops; mov Rb(d), Rb(s));
             }
             MicroOp::Lea32 { dst, addr } => {
                 self.emit_eval_addr(HostReg::from_guest(dst), addr);
@@ -1396,6 +1581,172 @@ impl RegionCompiler {
                 asm!(self.ops; test Rd(l), val);
                 self.host_flags = HostFlags::InHostLogic;
             }
+            MicroOp::TestMem8Imm { addr, imm } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Byte,
+                    fault_ip,
+                    ReadDest::Gpr32(HostReg::RAX),
+                );
+                let val = imm as i8;
+                asm!(self.ops; test al, val);
+                self.host_flags = HostFlags::InHostLogic;
+            }
+            MicroOp::AluR8R8 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
+                match op {
+                    AluOp::Adc | AluOp::Sbb => {
+                        if self.host_flags == HostFlags::InMemory {
+                            asm!(self.ops; bt DWORD [rbx + OFF_EFLAGS], 0);
+                        }
+                        if op == AluOp::Adc {
+                            asm!(self.ops; adc Rb(d), Rb(s));
+                        } else {
+                            asm!(self.ops; sbb Rb(d), Rb(s));
+                        }
+                        self.host_flags = if flags {
+                            HostFlags::InHostExact
+                        } else {
+                            HostFlags::InMemory
+                        };
+                    }
+                    AluOp::Add | AluOp::Sub => {
+                        if !flags {
+                            self.flush_flags();
+                        }
+                        if op == AluOp::Add {
+                            asm!(self.ops; add Rb(d), Rb(s));
+                        } else {
+                            asm!(self.ops; sub Rb(d), Rb(s));
+                        }
+                        if flags {
+                            self.host_flags = HostFlags::InHostExact;
+                        }
+                    }
+                    AluOp::Cmp => {
+                        asm!(self.ops; cmp Rb(d), Rb(s));
+                        self.host_flags = HostFlags::InHostExact;
+                    }
+                }
+            }
+            MicroOp::AluR8Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
+                let d = HostReg::from_guest(dst).raw();
+                let val = imm as i8;
+                match op {
+                    AluOp::Adc | AluOp::Sbb => {
+                        if self.host_flags == HostFlags::InMemory {
+                            asm!(self.ops; bt DWORD [rbx + OFF_EFLAGS], 0);
+                        }
+                        if op == AluOp::Adc {
+                            asm!(self.ops; adc Rb(d), val);
+                        } else {
+                            asm!(self.ops; sbb Rb(d), val);
+                        }
+                        self.host_flags = if flags {
+                            HostFlags::InHostExact
+                        } else {
+                            HostFlags::InMemory
+                        };
+                    }
+                    AluOp::Add | AluOp::Sub => {
+                        if !flags {
+                            self.flush_flags();
+                        }
+                        if op == AluOp::Add {
+                            asm!(self.ops; add Rb(d), val);
+                        } else {
+                            asm!(self.ops; sub Rb(d), val);
+                        }
+                        if flags {
+                            self.host_flags = HostFlags::InHostExact;
+                        }
+                    }
+                    AluOp::Cmp => {
+                        asm!(self.ops; cmp Rb(d), val);
+                        self.host_flags = HostFlags::InHostExact;
+                    }
+                }
+            }
+            MicroOp::LogicR8Imm {
+                op,
+                dst,
+                imm,
+                flags,
+            } => {
+                let d = HostReg::from_guest(dst).raw();
+                let val = imm as i8;
+                if !flags && op != LogicOp::Test {
+                    self.flush_flags();
+                }
+                match op {
+                    LogicOp::And => asm!(self.ops; and Rb(d), val),
+                    LogicOp::Or => asm!(self.ops; or Rb(d), val),
+                    LogicOp::Xor => asm!(self.ops; xor Rb(d), val),
+                    LogicOp::Test => asm!(self.ops; test Rb(d), val),
+                }
+                if flags || op == LogicOp::Test {
+                    self.host_flags = HostFlags::InHostLogic;
+                }
+            }
+            MicroOp::AdcSbbR32R32 {
+                sub,
+                dst,
+                src,
+                flags,
+            } => {
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
+                if self.host_flags == HostFlags::InMemory {
+                    asm!(self.ops; bt DWORD [rbx + OFF_EFLAGS], 0);
+                }
+                if sub {
+                    asm!(self.ops; sbb Rd(d), Rd(s));
+                } else {
+                    asm!(self.ops; adc Rd(d), Rd(s));
+                }
+                self.host_flags = if flags {
+                    HostFlags::InHostExact
+                } else {
+                    HostFlags::InMemory
+                };
+            }
+            MicroOp::AdcSbbR32Imm {
+                sub,
+                dst,
+                imm,
+                flags,
+            } => {
+                let d = HostReg::from_guest(dst).raw();
+                let val = imm as i32;
+                if self.host_flags == HostFlags::InMemory {
+                    asm!(self.ops; bt DWORD [rbx + OFF_EFLAGS], 0);
+                }
+                if sub {
+                    asm!(self.ops; sbb Rd(d), val);
+                } else {
+                    asm!(self.ops; adc Rd(d), val);
+                }
+                self.host_flags = if flags {
+                    HostFlags::InHostExact
+                } else {
+                    HostFlags::InMemory
+                };
+            }
             MicroOp::ShiftR32Imm {
                 op,
                 dst,
@@ -1416,6 +1767,7 @@ impl RegionCompiler {
                 }
             }
             MicroOp::Cold(idx) => {
+                self.read_cache = None;
                 self.flush_flags();
                 let global_idx = (cold_base + usize::from(idx)) as i64;
                 let helper = helper_cold as *const () as usize as i64;
@@ -1436,7 +1788,7 @@ impl RegionCompiler {
                     ; jne =>err_label
                 );
                 if smc_step_refund != 0 {
-                    asm!(self.ops; add rbp, smc_step_refund);
+                    asm!(self.ops; add QWORD [rbx + OFF_STEPS], smc_step_refund);
                 }
                 asm!(self.ops;
                     mov DWORD [rbx + OFF_EXIT_IP], nip
@@ -1446,9 +1798,35 @@ impl RegionCompiler {
                 );
             }
         }
+        match op {
+            MicroOp::MovR32R32 { dst, .. }
+            | MicroOp::MovR32Imm { dst, .. }
+            | MicroOp::MovR8Imm { dst, .. }
+            | MicroOp::MovR8R8 { dst, .. }
+            | MicroOp::Lea32 { dst, .. }
+            | MicroOp::MovdR32Mm { dst, .. }
+            | MicroOp::Xmm(XmmOp::MovdR32Xmm { dst, .. })
+            | MicroOp::BinR32R32 { dst, .. }
+            | MicroOp::BinR32Imm { dst, .. }
+            | MicroOp::AddSubR32Mem32 { dst, .. }
+            | MicroOp::IncDecR32 { dst, .. }
+            | MicroOp::AluR8R8 { dst, .. }
+            | MicroOp::AluR8Imm { dst, .. }
+            | MicroOp::AdcSbbR32R32 { dst, .. }
+            | MicroOp::AdcSbbR32Imm { dst, .. }
+            | MicroOp::ShiftR32Imm { dst, .. } => self.invalidate_read_cache_reg(dst),
+            MicroOp::LogicR8Imm { op, dst, .. } if op != LogicOp::Test => {
+                self.invalidate_read_cache_reg(dst);
+            }
+            MicroOp::PushR32(_) | MicroOp::PopR32(_) => {
+                self.read_cache = None;
+            }
+            _ => {}
+        }
     }
 
     fn emit_shift_flags_call(&mut self, op: ShiftOp, dst: RegSlot, count: u8) {
+        self.read_cache = None;
         self.flush_flags();
         let packed = (u64::from(op as u8) | (u64::from(count) << 8)) as i64;
         let helper = helper_shift_flags as *const () as usize as i64;
@@ -1558,13 +1936,17 @@ impl RegionCompiler {
                     width,
                     fault_ip,
                     dest,
+                    cache_miss_addr,
                 } => {
                     let fip = fault_ip as i32;
+                    asm!(self.ops; =>slow_label);
+                    if let Some(addr) = cache_miss_addr {
+                        self.emit_eval_addr(HostReg::RAX, addr);
+                    }
                     if width == AccessWidth::Oword {
                         let helper = helper_read128 as *const () as usize as i64;
                         asm!(self.ops;
-                            =>slow_label
-                            ; mov esi, eax
+                            mov esi, eax
                             ; mov edx, fip
                             ; xor ecx, ecx
                             ; mov rax, QWORD helper
@@ -1576,8 +1958,7 @@ impl RegionCompiler {
                         let helper = helper_read as *const () as usize as i64;
                         let wbytes = width.bytes() as i32;
                         asm!(self.ops;
-                            =>slow_label
-                            ; mov esi, eax
+                            mov esi, eax
                             ; mov edx, wbytes
                             ; mov ecx, fip
                             ; mov rax, QWORD helper
@@ -1591,6 +1972,9 @@ impl RegionCompiler {
                             if dst != HostReg::RAX {
                                 asm!(self.ops; mov Rd(dst.raw()), eax);
                             }
+                        }
+                        ReadDest::Gpr8Low(dst) => {
+                            asm!(self.ops; mov Rb(dst.raw()), al);
                         }
                         ReadDest::Xmm32(dst) => {
                             asm!(self.ops; movd Rx(dst.raw()), eax);
@@ -1623,7 +2007,12 @@ impl RegionCompiler {
                             asm!(self.ops; movq QWORD [rbx + off], xmm10);
                         }
                     }
-                    asm!(self.ops; jmp =>done_label);
+                    // Force any subsequent ReadBaseCache check in the same block to miss cleanly.
+                    asm!(self.ops;
+                        xor esi, esi
+                        ; xor ecx, ecx
+                        ; jmp =>done_label
+                    );
                 }
                 SlowStub::Write {
                     slow_label,
@@ -1693,7 +2082,7 @@ impl RegionCompiler {
                         );
                     }
                     if smc_step_refund != 0 {
-                        asm!(self.ops; add rbp, smc_step_refund);
+                        asm!(self.ops; add QWORD [rbx + OFF_STEPS], smc_step_refund);
                     }
                     if let Some(ip) = smc_next_ip {
                         let nip = ip as i32;
@@ -1715,7 +2104,7 @@ impl RegionCompiler {
                     let bip = block_ip as i32;
                     asm!(self.ops;
                         =>label
-                        ; add rbp, step_refund
+                        ; add QWORD [rbx + OFF_STEPS], step_refund
                         ; mov DWORD [rbx + OFF_STATUS], st
                         ; mov DWORD [rbx + OFF_EXIT_IP], bip
                         ; jmp =>self.epilogue
@@ -1786,7 +2175,7 @@ impl RegionCompiler {
                         ; jne =>err_label
                     );
                     if smc_step_refund != 0 {
-                        asm!(self.ops; add rbp, smc_step_refund);
+                        asm!(self.ops; add QWORD [rbx + OFF_STEPS], smc_step_refund);
                     }
                     asm!(self.ops;
                         mov DWORD [rbx + OFF_EXIT_IP], nip
@@ -1835,12 +2224,13 @@ pub(super) fn compile_region(
         let cold_base = plan.cold_bases[pos];
         asm!(compiler.ops; =>label);
         compiler.host_flags = HostFlags::InMemory;
+        compiler.read_cache = None;
 
         // Per-block step budget check (exact boundary handoff to interpreter).
         let step_bail = compiler.ops.new_dynamic_label();
         let steps = block.step_count as i32;
         asm!(compiler.ops;
-            sub rbp, steps
+            sub QWORD [rbx + OFF_STEPS], steps
             ; js =>step_bail
         );
         compiler.stubs.push(SlowStub::StepLimit {
@@ -1917,17 +2307,23 @@ pub(super) fn compile_region(
                         }
                     }
                     _ => {
-                        compiler.load_host_flags_from_mem();
-                        if !taken_reads && !fall_reads && taken_lbl.is_some() {
-                            // FAST PATH: neither successor reads incoming flags -> ZERO pushfq/pop!
+                        if compiler.host_flags == HostFlags::InMemory
+                            && let Some(tl) = taken_lbl
+                            && compiler.try_emit_mem_flags_jcc(*cond, tl)
+                        {
+                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                        } else if !taken_reads && !fall_reads && taken_lbl.is_some() {
+                            // FAST PATH: neither successor reads incoming flags -> ZERO flag save!
+                            compiler.load_host_flags_from_mem();
                             compiler.host_flags = HostFlags::InMemory;
                             compiler.emit_jcc(*cond, taken_lbl.unwrap());
                             compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
                         } else {
-                            // Capture condition in DL, flush flags cleanly, then branch on DL.
-                            compiler.emit_setcc_dl(*cond);
+                            // Capture condition in SIL, flush flags cleanly (uses only RAX/RDX), then branch on SIL.
+                            compiler.load_host_flags_from_mem();
+                            compiler.emit_setcc_sil(*cond);
                             compiler.flush_flags();
-                            asm!(compiler.ops; test dl, dl);
+                            asm!(compiler.ops; test sil, sil);
                             if let Some(tl) = taken_lbl {
                                 asm!(compiler.ops; jnz =>tl);
                                 compiler.emit_exit_to(*fallthrough_ip, fall_lbl);

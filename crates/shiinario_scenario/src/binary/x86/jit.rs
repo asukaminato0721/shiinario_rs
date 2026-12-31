@@ -28,6 +28,7 @@ pub(super) struct JitContext<'a, 'b> {
     pub exit_ip: u32,
     pub _pad: u32,
     pub tlb: *mut JitTlbEntry,
+    pub stack_ptr: *mut u8,
     pub cpu: *mut CpuState,
     pub memory: *mut Memory<'a>,
     pub error: *mut Option<anyhow::Error>,
@@ -45,6 +46,7 @@ pub(super) const OFF_STATUS: i32 = offset_of!(JitContext<'_, '_>, status) as i32
 pub(super) const OFF_STEPS: i32 = offset_of!(JitContext<'_, '_>, steps_remaining) as i32;
 pub(super) const OFF_EXIT_IP: i32 = offset_of!(JitContext<'_, '_>, exit_ip) as i32;
 pub(super) const OFF_TLB: i32 = offset_of!(JitContext<'_, '_>, tlb) as i32;
+pub(super) const OFF_STACK_PTR: i32 = offset_of!(JitContext<'_, '_>, stack_ptr) as i32;
 
 const _: () = assert!(OFF_XMM % 16 == 0 && OFF_XMM_SCRATCH % 16 == 0);
 
@@ -80,8 +82,15 @@ impl ExecBuffer {
     }
 }
 
-/// Conservative check: could `block` read incoming arithmetic EFLAGS before overwriting all 6?
-pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
+/// Local flag summary for one basic block:
+/// - `reads_entry`: reads incoming arithmetic EFLAGS before overwriting all 6.
+/// - `overwrites_all`: overwrites all 6 arithmetic EFLAGS before reading any.
+struct BlockFlagSummary {
+    reads_entry: bool,
+    overwrites_all: bool,
+}
+
+fn summarize_block_flags(block: &CompiledBlock) -> BlockFlagSummary {
     let mut overwritten_all = false;
     let mut reads_before_overwrite = false;
     for &op in block.ops.iter() {
@@ -95,11 +104,45 @@ pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
                 | MicroOp::CmpR32Imm { .. }
                 | MicroOp::CmpR32Mem32 { .. }
                 | MicroOp::TestR32R32 { .. }
-                | MicroOp::TestR32Imm { .. } => {
+                | MicroOp::TestR32Imm { .. }
+                | MicroOp::TestMem8Imm { .. }
+                | MicroOp::AluR8R8 {
+                    op: super::ir::AluOp::Add | super::ir::AluOp::Sub,
+                    flags: true,
+                    ..
+                }
+                | MicroOp::AluR8R8 {
+                    op: super::ir::AluOp::Cmp,
+                    ..
+                }
+                | MicroOp::AluR8Imm {
+                    op: super::ir::AluOp::Add | super::ir::AluOp::Sub,
+                    flags: true,
+                    ..
+                }
+                | MicroOp::AluR8Imm {
+                    op: super::ir::AluOp::Cmp,
+                    ..
+                }
+                | MicroOp::LogicR8Imm { flags: true, .. }
+                | MicroOp::LogicR8Imm {
+                    op: super::ir::LogicOp::Test,
+                    ..
+                } => {
                     overwritten_all = true;
                 }
                 MicroOp::IncDecR32 { flags: true, .. }
                 | MicroOp::IncDecMem32 { flags: true, .. }
+                | MicroOp::AluR8R8 {
+                    op: super::ir::AluOp::Adc | super::ir::AluOp::Sbb,
+                    ..
+                }
+                | MicroOp::AluR8Imm {
+                    op: super::ir::AluOp::Adc | super::ir::AluOp::Sbb,
+                    ..
+                }
+                | MicroOp::AdcSbbR32R32 { .. }
+                | MicroOp::AdcSbbR32Imm { .. }
                 | MicroOp::ShiftR32Imm { flags: true, .. } => {
                     reads_before_overwrite = true;
                 }
@@ -113,6 +156,7 @@ pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
                     | ColdOp::IncDec { flags: true, .. }
                     | ColdOp::Shift { .. }
                     | ColdOp::Mul { .. }
+                    | ColdOp::Setcc { .. }
                     | ColdOp::Trap(_) => {
                         reads_before_overwrite = true;
                     }
@@ -136,13 +180,26 @@ pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
             }
         }
     }
-    if reads_before_overwrite {
-        return true;
+    if !overwritten_all && !reads_before_overwrite {
+        let term_reads = matches!(
+            block.terminator,
+            Terminator::Branch { cond, .. }
+                if !matches!(cond, super::ir::Cond::Ecxz | super::ir::Cond::Cxz)
+        ) || matches!(
+            block.terminator,
+            Terminator::Loop {
+                kind: super::ir::LoopKind::Loope | super::ir::LoopKind::Loopne,
+                ..
+            }
+        );
+        if term_reads {
+            reads_before_overwrite = true;
+        }
     }
-    if overwritten_all {
-        return false;
+    BlockFlagSummary {
+        reads_entry: reads_before_overwrite,
+        overwrites_all: overwritten_all,
     }
-    true
 }
 
 #[inline(always)]
@@ -236,22 +293,69 @@ pub(super) struct RegionPlan {
 }
 impl RegionPlan {
     pub fn build(region_blocks: &[(u32, BlockId)], all_blocks: &[CompiledBlock]) -> Self {
-        let mut block_reads_flags = Vec::with_capacity(region_blocks.len());
+        let n = region_blocks.len();
+        let mut ip_to_pos = std::collections::HashMap::with_capacity(n);
+        let mut summaries = Vec::with_capacity(n);
         let mut cold_ops = Vec::new();
-        let mut cold_bases = Vec::with_capacity(region_blocks.len());
+        let mut cold_bases = Vec::with_capacity(n);
         let mut uses_mmx = false;
         let mut uses_xmm = false;
-        for &(_, id) in region_blocks {
+        for (pos, &(ip, id)) in region_blocks.iter().enumerate() {
+            ip_to_pos.insert(ip, pos);
             let block = &all_blocks[id.0 as usize];
-            block_reads_flags.push(block_may_read_entry_flags(block));
+            summaries.push(summarize_block_flags(block));
             let (b_mmx, b_xmm) = block_vector_usage(block);
             uses_mmx |= b_mmx;
             uses_xmm |= b_xmm;
             cold_bases.push(cold_ops.len());
             cold_ops.extend_from_slice(&block.cold);
         }
+
+        // Backward CFG fixed-point flag liveness across the region:
+        // a block's entry flags are live iff it reads them locally or can reach an
+        // external exit / flag-reading successor without overwriting all 6 flags.
+        let mut live_in: Vec<bool> = summaries.iter().map(|s| s.reads_entry).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (pos, &(_, id)) in region_blocks.iter().enumerate().rev() {
+                if !live_in[pos] && !summaries[pos].overwrites_all {
+                    let succ_live = match &all_blocks[id.0 as usize].terminator {
+                        Terminator::Fallthrough { next_ip, .. }
+                        | Terminator::JumpDirect {
+                            target_ip: next_ip, ..
+                        } => ip_to_pos.get(next_ip).is_none_or(|&s| live_in[s]),
+                        Terminator::Branch {
+                            taken_ip,
+                            fallthrough_ip,
+                            ..
+                        }
+                        | Terminator::Loop {
+                            taken_ip,
+                            fallthrough_ip,
+                            ..
+                        } => {
+                            ip_to_pos.get(taken_ip).is_none_or(|&s| live_in[s])
+                                || ip_to_pos.get(fallthrough_ip).is_none_or(|&s| live_in[s])
+                        }
+                        Terminator::CallDirect { target_ip, .. } => {
+                            ip_to_pos.get(target_ip).is_none_or(|&s| live_in[s])
+                        }
+                        Terminator::JumpIndirect { .. }
+                        | Terminator::CallIndirect { .. }
+                        | Terminator::Ret { .. }
+                        | Terminator::Trap { .. } => true,
+                    };
+                    if succ_live {
+                        live_in[pos] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         Self {
-            block_reads_flags,
+            block_reads_flags: live_in,
             cold_ops,
             cold_bases,
             uses_mmx,
@@ -279,6 +383,7 @@ impl JitRegion {
     pub fn run(&self, state: &mut CpuState, memory: &mut Memory<'_>) -> JitOutcome {
         let mut error_slot: Option<anyhow::Error> = None;
         let tlb_ptr = memory.jit_tlb_ptr();
+        let stack_ptr = memory.stack_ptr();
         let initial_rev = memory.code_revision;
         let mut ctx = JitContext {
             regs: [
@@ -300,6 +405,7 @@ impl JitRegion {
             exit_ip: state.ip,
             _pad: 0,
             tlb: tlb_ptr,
+            stack_ptr,
             cpu: std::ptr::from_mut(state),
             memory: std::ptr::from_mut(memory),
             error: std::ptr::from_mut(&mut error_slot),
