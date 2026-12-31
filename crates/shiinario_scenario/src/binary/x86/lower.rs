@@ -898,7 +898,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 may_write_mem: false,
             })
         }
-        Movsb | Movsw | Movsd | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd => {
+        Movsb | Movsw | Movsd | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd | Cmpsb | Cmpsw
+        | Cmpsd | Scasb | Scasw | Scasd => {
             let valid_kinds = i
                 .op_kinds()
                 .any(|kind| matches!(kind, OpKind::MemorySegESI | OpKind::MemoryESEDI))
@@ -915,16 +916,24 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 return Err("native x86 string segment is unsupported".to_string());
             }
             let width = match m {
-                Movsb | Stosb | Lodsb => IntWidth::Byte,
-                Movsw | Stosw | Lodsw => IntWidth::Word,
+                Movsb | Stosb | Lodsb | Cmpsb | Scasb => IntWidth::Byte,
+                Movsw | Stosw | Lodsw | Cmpsw | Scasw => IntWidth::Word,
                 _ => IntWidth::Dword,
             };
+            let repne = i.has_repne_prefix();
             let op = match m {
                 Movsb | Movsw | Movsd => StringOp::Movs,
                 Stosb | Stosw | Stosd => StringOp::Stos,
-                _ => StringOp::Lods,
+                Lodsb | Lodsw | Lodsd => StringOp::Lods,
+                Cmpsb | Cmpsw | Cmpsd => StringOp::Cmps { repne },
+                _ => StringOp::Scas { repne },
             };
-            let repeated = i.has_rep_prefix() || i.has_repne_prefix();
+            let repeated = i.has_rep_prefix() || repne;
+            let writes_flags = if matches!(op, StringOp::Cmps { .. } | StringOp::Scas { .. }) {
+                F_ALL
+            } else {
+                0
+            };
             Ok(LoweredStep {
                 op: push_cold(
                     cold,
@@ -935,8 +944,8 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                     },
                 ),
                 reads_flags: 0,
-                writes_flags: 0,
-                may_write_mem: !matches!(op, StringOp::Lods),
+                writes_flags,
+                may_write_mem: matches!(op, StringOp::Movs | StringOp::Stos),
             })
         }
         _ => {

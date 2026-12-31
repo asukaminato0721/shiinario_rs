@@ -1553,7 +1553,7 @@ impl CpuState {
                         false
                     }
                 }
-                StringOp::Lods => false,
+                StringOp::Lods | StringOp::Cmps { .. } | StringOp::Scas { .. } => false,
             };
             if handled {
                 return Ok(());
@@ -1566,37 +1566,68 @@ impl CpuState {
             width.bytes() as u32
         };
         let mem_width = width.to_width();
-        for _ in 0..count {
+        let mut remaining = count;
+        let mut keep_going = true;
+        while remaining > 0 && keep_going {
             self.charge()?;
-            let value = match op {
-                StringOp::Stos => u64::from(self.regs[RegSlot::EAX.index()]),
-                StringOp::Movs | StringOp::Lods => {
-                    memory.read(self.regs[RegSlot::ESI.index()], mem_width)?
-                }
-            };
             match op {
-                StringOp::Lods => {
-                    self.write_reg(
-                        RegView {
-                            slot: RegSlot::EAX,
-                            width,
-                            shift: 0,
-                        },
-                        value as u32,
-                    );
+                StringOp::Movs | StringOp::Stos | StringOp::Lods => {
+                    let value = match op {
+                        StringOp::Stos => u64::from(self.regs[RegSlot::EAX.index()]),
+                        StringOp::Movs | StringOp::Lods => {
+                            memory.read(self.regs[RegSlot::ESI.index()], mem_width)?
+                        }
+                        StringOp::Cmps { .. } | StringOp::Scas { .. } => unreachable!(),
+                    };
+                    match op {
+                        StringOp::Lods => {
+                            self.write_reg(
+                                RegView {
+                                    slot: RegSlot::EAX,
+                                    width,
+                                    shift: 0,
+                                },
+                                value as u32,
+                            );
+                        }
+                        StringOp::Movs | StringOp::Stos => {
+                            memory.write(self.regs[RegSlot::EDI.index()], mem_width, value)?;
+                        }
+                        StringOp::Cmps { .. } | StringOp::Scas { .. } => unreachable!(),
+                    }
+                    if !matches!(op, StringOp::Stos) {
+                        self.regs[RegSlot::ESI.index()] =
+                            self.regs[RegSlot::ESI.index()].wrapping_add(step);
+                    }
+                    if !matches!(op, StringOp::Lods) {
+                        self.regs[RegSlot::EDI.index()] =
+                            self.regs[RegSlot::EDI.index()].wrapping_add(step);
+                    }
                 }
-                StringOp::Movs | StringOp::Stos => {
-                    memory.write(self.regs[RegSlot::EDI.index()], mem_width, value)?;
+                StringOp::Cmps { repne } => {
+                    let lhs = memory.read(self.regs[RegSlot::ESI.index()], mem_width)? as u32;
+                    let rhs = memory.read(self.regs[RegSlot::EDI.index()], mem_width)? as u32;
+                    let _ = self.arithmetic_with_carry(lhs, rhs, false, width, true, true);
+                    self.regs[RegSlot::ESI.index()] =
+                        self.regs[RegSlot::ESI.index()].wrapping_add(step);
+                    self.regs[RegSlot::EDI.index()] =
+                        self.regs[RegSlot::EDI.index()].wrapping_add(step);
+                    if repeated {
+                        keep_going = self.flags.zf() != repne;
+                    }
+                }
+                StringOp::Scas { repne } => {
+                    let lhs = self.regs[RegSlot::EAX.index()] & width.mask32();
+                    let rhs = memory.read(self.regs[RegSlot::EDI.index()], mem_width)? as u32;
+                    let _ = self.arithmetic_with_carry(lhs, rhs, false, width, true, true);
+                    self.regs[RegSlot::EDI.index()] =
+                        self.regs[RegSlot::EDI.index()].wrapping_add(step);
+                    if repeated {
+                        keep_going = self.flags.zf() != repne;
+                    }
                 }
             }
-            if !matches!(op, StringOp::Stos) {
-                self.regs[RegSlot::ESI.index()] =
-                    self.regs[RegSlot::ESI.index()].wrapping_add(step);
-            }
-            if !matches!(op, StringOp::Lods) {
-                self.regs[RegSlot::EDI.index()] =
-                    self.regs[RegSlot::EDI.index()].wrapping_add(step);
-            }
+            remaining -= 1;
             if repeated {
                 self.regs[RegSlot::ECX.index()] -= 1;
             }

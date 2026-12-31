@@ -811,6 +811,12 @@ enum PreEffect {
     CollectRetiredScopes {
         memory_write: Option<(MemoryRange, Vec<u8>)>,
     },
+    SortMemory {
+        base: u32,
+        count: usize,
+        elem_size: usize,
+        task: u32,
+    },
 }
 
 enum PostEffect {
@@ -948,6 +954,8 @@ pub struct BinaryVm {
     image_regions: std::collections::BTreeMap<u32, (u32, SharedMemory)>,
     next_shared: u32,
     next_menu: u32,
+    in_sort_comparator: bool,
+    sort_comparator_result: u32,
     // Entry points are separate from the task's resumable program counter.
     task_entries: std::collections::BTreeMap<u32, (u32, usize)>,
     current_task: u32,
@@ -1094,6 +1102,8 @@ impl BinaryVm {
             image_regions: Default::default(),
             next_shared: 0x9000_0000,
             next_menu: 1,
+            in_sort_comparator: false,
+            sort_comparator_result: 0,
             task_entries: Default::default(),
             current_task: 0,
             tasks: Default::default(),
@@ -2825,8 +2835,132 @@ impl BinaryVm {
                 }
                 self.collect_retired_scopes();
             }
+            PreEffect::SortMemory {
+                base,
+                count,
+                elem_size,
+                task,
+            } => {
+                self.sort_memory(base, count, elem_size, task)?;
+            }
         }
         Ok(())
+    }
+
+    fn sort_memory(
+        &mut self,
+        base: u32,
+        count: usize,
+        elem_size: usize,
+        task: u32,
+    ) -> Result<()> {
+        if count < 2 || elem_size == 0 {
+            return Ok(());
+        }
+        let total = count
+            .checked_mul(elem_size)
+            .filter(|&n| n <= 64 * 1024 * 1024)
+            .context("sort memory range exceeds limit")?;
+        let original = self.memory_read(base, total)?;
+        let mut indices: Vec<usize> = (0..count).collect();
+        self.sort_indices(&mut indices, base, elem_size, task)?;
+        let mut sorted = Vec::with_capacity(total);
+        for index in indices {
+            sorted.extend_from_slice(&original[index * elem_size..(index + 1) * elem_size]);
+        }
+        let range = self.memory_range(base, total)?;
+        self.memory_write(range, &sorted);
+        Ok(())
+    }
+
+    fn sort_indices(
+        &mut self,
+        indices: &mut [usize],
+        base: u32,
+        elem_size: usize,
+        task: u32,
+    ) -> Result<()> {
+        if indices.len() < 2 {
+            return Ok(());
+        }
+        let mid = indices.len() / 2;
+        self.sort_indices(&mut indices[..mid], base, elem_size, task)?;
+        self.sort_indices(&mut indices[mid..], base, elem_size, task)?;
+        let mut merged = Vec::with_capacity(indices.len());
+        let (mut left, mut right) = (0, mid);
+        while left < mid && right < indices.len() {
+            let a = base + (indices[left] * elem_size) as u32;
+            let b = base + (indices[right] * elem_size) as u32;
+            if self.run_sort_comparator(task, a, b)? <= 0 {
+                merged.push(indices[left]);
+                left += 1;
+            } else {
+                merged.push(indices[right]);
+                right += 1;
+            }
+        }
+        merged.extend_from_slice(&indices[left..mid]);
+        merged.extend_from_slice(&indices[right..]);
+        indices.copy_from_slice(&merged);
+        Ok(())
+    }
+
+    fn run_sort_comparator(&mut self, task: u32, a: u32, b: u32) -> Result<i32> {
+        ensure!(
+            task != self.current_task,
+            "sort comparator task cannot be the active task"
+        );
+        let &(entry_base, entry_pc) = self
+            .task_entries
+            .get(&task)
+            .with_context(|| format!("sort comparator task {task} is undefined"))?;
+        self.tasks
+            .entry(task)
+            .or_insert_with(|| TaskState::new(entry_base, entry_pc));
+        let caller = self.current_task;
+        self.select_task(task);
+        let saved_sp = self.sp;
+        let saved_pc = self.pc;
+        let saved_base = self.script_base;
+        let saved_flags = self.context_flags;
+        let saved_params = std::mem::take(&mut self.parameters);
+        let saved_in_sort = self.in_sort_comparator;
+        self.in_sort_comparator = true;
+        self.sort_comparator_result = 0;
+
+        let outcome = (|| -> Result<i32> {
+            ensure!(self.sp >= 2, "sort comparator stack overflow");
+            self.sp -= 2;
+            let sp = self.sp;
+            let stack = self.banks.get_mut(&8).unwrap();
+            // Native 417a5a pushes b first (sp+1), then a (sp+0).
+            stack[sp] = a;
+            stack[sp + 1] = b;
+            self.switch_scenario(entry_base);
+            self.pc = entry_pc;
+            self.context_flags = 1;
+            let mut steps = 0usize;
+            while self.context_flags != 0 && steps < 4096 {
+                match self.execute()? {
+                    Event::BinaryInstruction { .. } => steps += 1,
+                    other => bail!("sort comparator emitted unsupported event {other:?}"),
+                }
+            }
+            ensure!(
+                self.context_flags == 0,
+                "sort comparator exceeded 4096 step budget"
+            );
+            Ok(self.sort_comparator_result as i32)
+        })();
+
+        self.in_sort_comparator = saved_in_sort;
+        self.sp = saved_sp;
+        self.pc = saved_pc;
+        self.switch_scenario(saved_base);
+        self.context_flags = saved_flags;
+        self.parameters = saved_params;
+        self.select_task(caller);
+        outcome
     }
 
     fn apply_pending_target(&mut self, target: Option<PendingTarget>) {
@@ -2996,6 +3130,19 @@ impl BinaryVm {
             0x0276 => scan::Layout::Operands(1) => {
                 let address = self.read(&mut cursor)?;
                 pre_effect = Some(PreEffect::NativeWrites(self.emulate_native(address)?));
+            },
+            0x0294 => scan::Layout::Operands(4) => {
+                // v2.50 42ae30 -> 417b80: qsort(base, count, elem_size, comparator_task).
+                let base = self.read(&mut cursor)?;
+                let count = self.read(&mut cursor)? as usize;
+                let elem_size = self.read(&mut cursor)? as usize;
+                let task = self.read(&mut cursor)?;
+                pre_effect = Some(PreEffect::SortMemory {
+                    base,
+                    count,
+                    elem_size,
+                    task,
+                });
             },
             0x05b4..=0x05c3 => scan::Layout::Movie => {
                 if opcode == 0x05be {
@@ -3243,31 +3390,36 @@ impl BinaryVm {
             0x07e8 => scan::Layout::Operands(1) => writes.push((self.destination(&mut cursor)?, self.background_mode)),
             0x0000 => scan::Layout::Operands(1) => {
                 let result = self.read(&mut cursor)?;
-                if self.text_callback.is_some() {
-                    self.text_callback_result = result;
-                }
-                self.context_flags = 0;
-                post_effect = Some(PostEffect::RescanTasks);
-                // 435890: a nonzero 07e4 result consumes the message.
-                // 4362cc: WM_CLOSE then invokes the separate 078a task.
-                // Its zero result cancels default closure; nonzero closes.
-                let close = self.window_callback.as_ref().is_some_and(|callback| {
-                    matches!(callback.kind, WindowCallbackKind::Close) && result != 0
-                });
-                if result == 0
-                    && self.window_callback.as_ref().is_some_and(|callback| {
-                        matches!(callback.kind, WindowCallbackKind::Message(0x10))
-                    })
-                {
-                    self.window_messages
-                        .push_front(QueuedWindowMessage::CloseHook);
-                }
-                if close
-                    || (result != 0
-                        && self.window_callback.is_none()
-                        && self.text_callback.is_none())
-                {
-                    self.ended = true;
+                if self.in_sort_comparator {
+                    self.sort_comparator_result = result;
+                    self.context_flags = 0;
+                } else {
+                    if self.text_callback.is_some() {
+                        self.text_callback_result = result;
+                    }
+                    self.context_flags = 0;
+                    post_effect = Some(PostEffect::RescanTasks);
+                    // 435890: a nonzero 07e4 result consumes the message.
+                    // 4362cc: WM_CLOSE then invokes the separate 078a task.
+                    // Its zero result cancels default closure; nonzero closes.
+                    let close = self.window_callback.as_ref().is_some_and(|callback| {
+                        matches!(callback.kind, WindowCallbackKind::Close) && result != 0
+                    });
+                    if result == 0
+                        && self.window_callback.as_ref().is_some_and(|callback| {
+                            matches!(callback.kind, WindowCallbackKind::Message(0x10))
+                        })
+                    {
+                        self.window_messages
+                            .push_front(QueuedWindowMessage::CloseHook);
+                    }
+                    if close
+                        || (result != 0
+                            && self.window_callback.is_none()
+                            && self.text_callback.is_none())
+                    {
+                        self.ended = true;
+                    }
                 }
             },
             0x0001 | 0x0002 => scan::Layout::Operands(2) => {

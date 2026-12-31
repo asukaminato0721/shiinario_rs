@@ -278,11 +278,12 @@ pub(super) enum ShiftOp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
 pub(super) enum StringOp {
     Movs,
     Stos,
     Lods,
+    Cmps { repne: bool },
+    Scas { repne: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
