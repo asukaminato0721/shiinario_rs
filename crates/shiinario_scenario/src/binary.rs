@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use shiinario_core::{EngineVersion, Viewport};
 use std::sync::Arc;
 mod compat;
+mod dll;
 mod image_memory;
 pub mod scan;
 mod text_execution;
@@ -3034,116 +3035,23 @@ impl BinaryVm {
                 }
                 cursor.byte()?;
                 let destination = self.destination(&mut cursor)?;
-                if convention == 1 && module.eq_ignore_ascii_case("user32.dll") {
-                    match (symbol.as_str(), arguments.as_slice()) {
-                        ("GetDoubleClickTime", [] | [0]) => {
-                            // Portable host default, in milliseconds.
-                            writes.push((destination, 500));
-                        }
-                        ("AdjustWindowRect", &[rect, _style, _menu]) => {
-                            // Validate the 16-byte RECT buffer; presentation scales the client area.
-                            self.memory_range(rect, 16)?;
-                            writes.push((destination, 1));
-                        }
-                        ("SetMenuItemInfoW", &[_menu, _item, _by_pos, info]) => {
-                            self.memory_range(info, 48)?;
-                            writes.push((destination, 1));
-                        }
-                        ("GetMessageExtraInfo", [] | [0]) => {
-                            writes.push((destination, 0));
-                        }
-                        ("GetForegroundWindow", [] | [0]) => {
-                            // Main window handle is 0 in the portable host.
-                            writes.push((destination, 0));
-                        }
-                        _ => bail!(
-                            "unsupported DLL call {module}!{symbol} (convention {convention})"
-                        ),
+                match self.dispatch_dll(convention, &module, &symbol, &arguments)? {
+                    dll::DllOutcome::Immediate(value) => {
+                        writes.push((destination, value));
                     }
-                } else if convention == 1
-                    && module.eq_ignore_ascii_case("kernel32.dll")
-                    && symbol == "GlobalMemoryStatusEx"
-                    && arguments.len() == 1
-                {
-                    let address = arguments[0];
-                    let size = u32::from_le_bytes(
-                        self.memory_read(address, 4)?.try_into().unwrap(),
-                    );
-                    ensure!(size == 64, "unsupported MEMORYSTATUSEX size {size}");
-                    let range = self.memory_range(address, 64)?;
-                    let mut status = [0u8; 64];
-                    status[0..4].copy_from_slice(&64u32.to_le_bytes());
-                    status[4..8].copy_from_slice(&25u32.to_le_bytes()); // dwMemoryLoad
-                    let phys_total: u64 = 4 * 1024 * 1024 * 1024;
-                    let phys_avail: u64 = 2 * 1024 * 1024 * 1024;
-                    let virt_total: u64 = 2 * 1024 * 1024 * 1024;
-                    let virt_avail: u64 = 1024 * 1024 * 1024;
-                    status[8..16].copy_from_slice(&phys_total.to_le_bytes());
-                    status[16..24].copy_from_slice(&phys_avail.to_le_bytes());
-                    status[24..32].copy_from_slice(&phys_total.to_le_bytes());
-                    status[32..40].copy_from_slice(&phys_avail.to_le_bytes());
-                    status[40..48].copy_from_slice(&virt_total.to_le_bytes());
-                    status[48..56].copy_from_slice(&virt_avail.to_le_bytes());
-                    pre_effect = Some(PreEffect::MemoryWrite(range, status.to_vec()));
-                    writes.push((destination, 1));
-                } else if convention == 1
-                    && module.eq_ignore_ascii_case("kernel32.dll")
-                    && symbol == "GetVersionExA"
-                    && arguments.len() == 1
-                {
-                    let address = arguments[0];
-                    let size = u32::from_le_bytes(
-                        self.memory_read(address, 4)?.try_into().unwrap(),
-                    );
-                    ensure!(
-                        matches!(size, 148 | 156),
-                        "unsupported OSVERSIONINFOA size {size}"
-                    );
-                    let range = self.memory_range(address, size as usize)?;
-                    let mut info = vec![0u8; size as usize];
-                    info[0..4].copy_from_slice(&size.to_le_bytes());
-                    // Report Windows 7 SP1 (6.1.7601, VER_PLATFORM_WIN32_NT).
-                    info[4..8].copy_from_slice(&6u32.to_le_bytes());
-                    info[8..12].copy_from_slice(&1u32.to_le_bytes());
-                    info[12..16].copy_from_slice(&7601u32.to_le_bytes());
-                    info[16..20].copy_from_slice(&2u32.to_le_bytes());
-                    pre_effect = Some(PreEffect::MemoryWrite(range, info));
-                    writes.push((destination, 1));
-                } else if convention == 1
-                    && module.eq_ignore_ascii_case("kernel32.dll")
-                    && symbol == "GetModuleFileNameA"
-                    && arguments.len() == 3
-                    && arguments[0] == 0
-                {
-                    let capacity = arguments[2];
-                    ensure!(capacity > 0, "module filename capacity is zero");
-                    self.memory_range(arguments[1], capacity as usize)?;
-                    byte_destination = Some(arguments[1]);
-                    response_destination = Some(destination);
-                    request = Some(PlatformRequest::ModuleFileName { capacity });
-                } else if convention == 1 && module.eq_ignore_ascii_case("gdi32.dll") {
-                    let command = match (symbol.as_str(), arguments.as_slice()) {
-                        ("CreateSolidBrush", &[color]) => GdiCommand::CreateSolidBrush { color },
-                        ("CreatePen", &[style, width, color]) => GdiCommand::CreatePen { style, width: width as i32, color },
-                        ("SelectObject", &[dc, object]) => GdiCommand::SelectObject { dc, object },
-                        ("DeleteObject", &[object]) => GdiCommand::DeleteObject { object },
-                        ("Ellipse", &[dc, left, top, right, bottom]) => GdiCommand::Ellipse { dc, rect: [left as i32, top as i32, right as i32, bottom as i32] },
-                        _ => bail!("unsupported GDI call {symbol} with {} arguments", arguments.len()),
-                    };
-                    response_destination = Some(destination);
-                    request = Some(PlatformRequest::Gdi(command));
-                } else {
-                    ensure!(
-                        convention == 1
-                            && module.eq_ignore_ascii_case("kernel32.dll")
-                            && symbol == "CreateDirectoryA"
-                            && arguments.len() == 2
-                            && arguments[1] == 0,
-                        "unsupported DLL call {module}!{symbol} (convention {convention})"
-                    );
-                    let path = self.string(arguments[0])?;
-                    response_destination = Some(destination);
-                    request = Some(PlatformRequest::CreateDirectory { path });
+                    dll::DllOutcome::MemoryWrite { write, result } => {
+                        let (range, bytes) = write.into_parts();
+                        pre_effect = Some(PreEffect::MemoryWrite(range, bytes));
+                        writes.push((destination, result));
+                    }
+                    dll::DllOutcome::Platform {
+                        request: platform_request,
+                        byte_destination: target_bytes,
+                    } => {
+                        byte_destination = target_bytes;
+                        response_destination = Some(destination);
+                        request = Some(platform_request);
+                    }
                 }
             },
             0x0276 => scan::Layout::Operands(1) => {
