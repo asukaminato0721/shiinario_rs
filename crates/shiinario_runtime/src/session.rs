@@ -1063,6 +1063,9 @@ impl Session {
                             (None, PlatformRequest::DeleteFile { path }) => {
                                 u32::from(resources.delete_file(project, path, host.simulated())?)
                             }
+                            (None, PlatformRequest::RenameFile { from, to }) => u32::from(
+                                resources.rename_file(project, from, to, host.simulated())?,
+                            ),
                             (None, _) => host.respond(&request)?,
                         };
                         // A task can remain in a timer retry without reaching another

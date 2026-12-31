@@ -541,6 +541,33 @@ impl Resources {
         self.deleted_files.insert(key);
         Ok(true)
     }
+    pub fn rename_file(
+        &mut self,
+        project: &Project,
+        from: &str,
+        to: &str,
+        simulated: bool,
+    ) -> Result<bool> {
+        if !simulated {
+            return project.rename_file(from, to, false);
+        }
+        let from_key = shiinario_assets::project::normalize(from)?;
+        let to_key = shiinario_assets::project::normalize(to)?;
+        let data = if let Some(bytes) = self.transient_files.remove(&from_key) {
+            bytes
+        } else if !self.deleted_files.contains(&from_key) {
+            let Some(bytes) = project.read_loose(from)? else {
+                return Ok(false);
+            };
+            bytes
+        } else {
+            return Ok(false);
+        };
+        self.deleted_files.insert(from_key);
+        self.deleted_files.remove(&to_key);
+        self.transient_files.insert(to_key, data);
+        Ok(true)
+    }
     pub fn write_file(
         &mut self,
         project: &Project,
@@ -789,7 +816,7 @@ impl Resources {
         let retained = self.resident;
         let mut samples = Vec::new();
         let mut first_block_samples = 0;
-        let info = audio::decode(data, |packet| {
+        let info = audio::decode(&ogg[..length], |packet| {
             if samples.is_empty() {
                 first_block_samples = packet.len().min(2048);
             }

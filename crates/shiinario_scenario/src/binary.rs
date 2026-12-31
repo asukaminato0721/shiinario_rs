@@ -581,6 +581,10 @@ pub enum PlatformRequest {
     DeleteFile {
         path: String,
     },
+    RenameFile {
+        from: String,
+        to: String,
+    },
     FindMedia {
         name: String,
     },
@@ -1785,16 +1789,27 @@ impl BinaryVm {
         self.text_encoding =
             crate::text::TextEncoding::detect_with_preference(source, self.text_encoding);
     }
-    /// Read a whole VM allocation for a pending resource operation.
+    /// Read bytes from a VM allocation or scenario buffer starting at `address`.
     pub fn allocation_bytes(&self, address: u32) -> Result<Vec<u8>> {
-        if let Some(data) = self.allocations.get(&address) {
-            return Ok(data.clone());
+        if let Some((&base, data)) = self.allocations.range(..=address).next_back() {
+            let offset = (address - base) as usize;
+            if offset < data.len() {
+                return Ok(data[offset..].to_vec());
+            }
         }
-        let memory = self
-            .shared_regions
-            .get(&address)
-            .context("resource address is not an allocation base")?;
-        memory.read(0, memory.len())
+        if let Some((&base, memory)) = self.shared_regions.range(..=address).next_back() {
+            let offset = (address - base) as usize;
+            if offset < memory.len() {
+                return memory.read(offset, memory.len() - offset);
+            }
+        }
+        if let Some((&base, scenario)) = self.scenarios.range(..=address).next_back() {
+            let offset = (address - base) as usize;
+            if offset < scenario.data.len() {
+                return Ok(scenario.data[offset..].to_vec());
+            }
+        }
+        bail!("resource address {address:#x} is outside allocated memory")
     }
     /// Share a heap allocation without changing its script address.
     pub fn share_allocation(&mut self, address: u32) -> Result<SharedMemory> {
@@ -3037,6 +3052,10 @@ impl BinaryVm {
                         ("GetMessageExtraInfo", [] | [0]) => {
                             writes.push((destination, 0));
                         }
+                        ("GetForegroundWindow", [] | [0]) => {
+                            // Main window handle is 0 in the portable host.
+                            writes.push((destination, 0));
+                        }
                         _ => bail!(
                             "unsupported DLL call {module}!{symbol} (convention {convention})"
                         ),
@@ -3216,7 +3235,7 @@ impl BinaryVm {
                     request = Some(PlatformRequest::Movie { id, command });
                 }
             },
-            0x05c9..=0x05cd | 0x05d3 | 0x05d4 | 0x05d6 => scan::Layout::Operands(match opcode { 0x05c9 | 0x05d3 => 3, 0x05d4 => 4, 0x05ca..=0x05cc => 1, _ => 2 }) => {
+            0x05c9..=0x05cd | 0x05d3 | 0x05d4 | 0x05d6 | 0x05d8 => scan::Layout::Operands(match opcode { 0x05c9 | 0x05d3 => 3, 0x05d4 => 4, 0x05ca..=0x05cc => 1, _ => 2 }) => {
                 let id = self.read(&mut cursor)?;
                 ensure!(id < 16, "DirectShow movie slot out of bounds");
                 let command = match opcode {
@@ -4711,6 +4730,105 @@ impl BinaryVm {
                 ensure!(id < 256, "surface release slot out of bounds");
                 request = Some(PlatformRequest::ReleaseSurface { id });
             },
+            0x0014 => scan::Layout::Operands(1) => {
+                // v2.50 429bcb returns the active task identifier.
+                writes.push((self.destination(&mut cursor)?, self.current_task));
+            },
+            0x0460 | 0x0461 => scan::Layout::Operands(0) => {
+                // v2.50 423130 / 423150: ShowCursor / HideCursor.
+            },
+            0x07bd => scan::Layout::Operands(4) => {
+                // v2.50 425b90: SendMessageA(hwnd, msg, wparam, lparam).
+                for _ in 0..4 {
+                    let _ = self.read(&mut cursor)?;
+                }
+            },
+            0x02fd => scan::Layout::Operands(5) => {
+                // v2.50 421f90 -> 441b60: zlib deflate into [total_len, raw_len, payload...].
+                use std::io::Write;
+                let source = self.read(&mut cursor)?;
+                let length = self.read(&mut cursor)? as usize;
+                let level = self.read(&mut cursor)?.min(9);
+                ensure!(
+                    length <= 64 * 1024 * 1024,
+                    "zlib compression input exceeds 64 MiB"
+                );
+                let input = self.memory_read(source, length)?;
+                let mut encoder = flate2::write::ZlibEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::new(level),
+                );
+                encoder.write_all(&input)?;
+                let compressed = encoder.finish()?;
+                let total = compressed
+                    .len()
+                    .checked_add(8)
+                    .filter(|&n| n <= 64 * 1024 * 1024)
+                    .context("zlib compression output exceeds 64 MiB")?;
+                let mut output = Vec::with_capacity(total);
+                output.extend_from_slice(&(total as u32).to_le_bytes());
+                output.extend_from_slice(&(length as u32).to_le_bytes());
+                output.extend_from_slice(&compressed);
+                let address = self.allocation_address(total)?;
+                let out_ptr = self.destination(&mut cursor)?;
+                let out_len = self.destination(&mut cursor)?;
+                self.allocations.insert(address, output);
+                writes.push((out_ptr, address));
+                writes.push((out_len, total as u32));
+            },
+            0x02fe => scan::Layout::Operands(3) => {
+                // v2.50 422030 -> 441c50: zlib inflate from [total_len, raw_len, payload...].
+                use std::io::Read;
+                let source = self.read(&mut cursor)?;
+                let header = self.memory_read(source, 8)?;
+                let total = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+                let raw_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                ensure!(
+                    total >= 8 && total <= 64 * 1024 * 1024 && raw_len <= 64 * 1024 * 1024,
+                    "invalid zlib decompression header ({total}, {raw_len})"
+                );
+                let packed = self.memory_read(
+                    source.checked_add(8).context("zlib input overflow")?,
+                    total - 8,
+                )?;
+                let mut decoder = flate2::read::ZlibDecoder::new(packed.as_slice());
+                let mut output = Vec::with_capacity(raw_len);
+                (&mut decoder)
+                    .take(raw_len as u64 + 1)
+                    .read_to_end(&mut output)?;
+                ensure!(
+                    output.len() == raw_len,
+                    "zlib decompression length mismatch: expected {raw_len}, got {}",
+                    output.len()
+                );
+                let address = self.allocation_address(raw_len)?;
+                let out_ptr = self.destination(&mut cursor)?;
+                let out_len = self.destination(&mut cursor)?;
+                self.allocations.insert(address, output);
+                writes.push((out_ptr, address));
+                writes.push((out_len, raw_len as u32));
+            },
+            0x012d => scan::Layout::Operands(3) => {
+                // v2.50 426680 joins directory with source/target and calls MoveFileA.
+                let dir = self.string(self.read(&mut cursor)?)?;
+                let src = self.string(self.read(&mut cursor)?)?;
+                let dst = self.string(self.read(&mut cursor)?)?;
+                let join = |base: &str, name: &str| -> Result<String> {
+                    let mut path = base.to_owned();
+                    if !path.is_empty() && !path.ends_with(['\\', '/']) {
+                        path.push('\\');
+                    }
+                    path.push_str(name);
+                    ensure!(
+                        encoding_rs::SHIFT_JIS.encode(&path).0.len() < 260,
+                        "file rename path exceeds engine buffer"
+                    );
+                    Ok(path)
+                };
+                let from = join(&dir, &src)?;
+                let to = join(&dir, &dst)?;
+                request = Some(PlatformRequest::RenameFile { from, to });
+            },
             0x0123 => scan::Layout::Operands(2) => {
                 // v2.48 420f40 joins directory and filename (414310), then
                 // calls DeleteFileA. The script receives no result operand.
@@ -5469,6 +5587,37 @@ impl BinaryVm {
                 }
                 writes.push((self.destination(&mut cursor)?, value));
             },
+            0x0bcc => scan::Layout::Operands(3) => {
+                // v2.50 429260 -> 44f470: strchr(s, ch) -> address or 0.
+                let address = self.read(&mut cursor)?;
+                let needle = self.read(&mut cursor)? as u8;
+                let bytes = self.string_bytes(address)?;
+                let result = if needle == 0 {
+                    address.wrapping_add(bytes.len() as u32)
+                } else {
+                    bytes
+                        .iter()
+                        .position(|&b| b == needle)
+                        .map_or(0, |offset| address.wrapping_add(offset as u32))
+                };
+                writes.push((self.destination(&mut cursor)?, result));
+            },
+            0x0bd4 => scan::Layout::Operands(3) => {
+                // v2.50 429410 -> 44f530: strstr(haystack, needle) -> address or 0.
+                let haystack_addr = self.read(&mut cursor)?;
+                let needle_addr = self.read(&mut cursor)?;
+                let haystack = self.string_bytes(haystack_addr)?;
+                let needle = self.string_bytes(needle_addr)?;
+                let result = if needle.is_empty() {
+                    haystack_addr
+                } else {
+                    haystack
+                        .windows(needle.len())
+                        .position(|window| window == needle.as_slice())
+                        .map_or(0, |offset| haystack_addr.wrapping_add(offset as u32))
+                };
+                writes.push((self.destination(&mut cursor)?, result));
+            },
             0x0bd0 => scan::Layout::Operands(3) => {
                 let destination = self.read(&mut cursor)?;
                 let source = self.read(&mut cursor)?;
@@ -5535,7 +5684,7 @@ impl BinaryVm {
                 let address = self.operand_address(tag, &mut cursor)?;
                 writes.push((self.destination(&mut cursor)?, address));
             },
-            0x0391 | 0x0392 | 0x0399 | 0x03a2 => scan::Layout::Operands(1) => {
+            0x0391 | 0x0392 | 0x0395 | 0x0399 | 0x03a2 => scan::Layout::Operands(1) => {
                 let saved = cursor.pc;
                 let value = self.read(&mut cursor)?;
                 cursor.pc = saved;
@@ -5545,6 +5694,8 @@ impl BinaryVm {
                     match opcode {
                         0x0391 => value.wrapping_add(1),
                         0x0392 => value.wrapping_sub(1),
+                        // v2.50 4223b0 bitwise-inverts the operand in place.
+                        0x0395 => !value,
                         // v2.48 41cf60 negates the existing operand in place.
                         0x0399 => value.wrapping_neg(),
                         // v2.36 4158e0 and v2.47 41cbe0 take signed abs

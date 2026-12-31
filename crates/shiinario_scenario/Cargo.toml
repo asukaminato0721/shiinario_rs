@@ -8,6 +8,7 @@ license.workspace = true
 shiinario_core.workspace = true
 anyhow.workspace = true
 encoding_rs.workspace = true
+flate2.workspace = true
 serde.workspace = true
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 
