@@ -17,6 +17,7 @@ impl BinaryVm {
         let key = (*image, *frame);
         let destination = destination.context("image pointer requires a destination")?;
         ensure!(offset < memory.len(), "image pixel offset exceeds memory");
+        let old = self.raw_image_regions.get(&key).copied();
         let existing = self
             .shared_regions
             .iter()
@@ -24,25 +25,7 @@ impl BinaryVm {
             .map(|(&base, _)| base);
         let base = match existing {
             Some(base) => base,
-            None => {
-                ensure!(
-                    self.shared_regions
-                        .values()
-                        .map(SharedMemory::len)
-                        .sum::<usize>()
-                        + memory.len()
-                        <= 256 * 1024 * 1024,
-                    "mapped resources exceed 256 MiB"
-                );
-                let base = self.next_shared;
-                let next = base
-                    .checked_add(((memory.len() as u32 + 4095) & !4095) + 4096)
-                    .context("shared memory address overflow")?;
-                ensure!(next < 0xf000_0000, "shared memory address space exhausted");
-                self.shared_regions.insert(base, memory);
-                self.next_shared = next;
-                base
-            }
+            None => self.map_shared_region(memory, old)?,
         };
         let address = base
             .checked_add(offset as u32)
