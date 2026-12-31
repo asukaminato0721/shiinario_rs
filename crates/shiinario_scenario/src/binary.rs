@@ -899,6 +899,58 @@ impl Cursor<'_> {
 }
 
 #[derive(Clone, Copy)]
+struct VirtualArena {
+    start: u32,
+    end: u32,
+}
+
+const HEAP_ARENA: VirtualArena = VirtualArena {
+    start: 0x2000_0000,
+    end: 0x3000_0000,
+};
+const SHARED_ARENA: VirtualArena = VirtualArena {
+    start: 0x9000_0000,
+    end: 0xf000_0000,
+};
+const SHARED_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+
+impl VirtualArena {
+    fn page_guarded_span(len: usize) -> Option<u32> {
+        u32::try_from(len)
+            .ok()
+            .and_then(|n| n.checked_add(4095))
+            .map(|n| n & !4095)
+            .and_then(|n| n.checked_add(4096))
+    }
+
+    /// First-fit placement among sorted live `(base, len)` regions in this arena,
+    /// preserving a trailing 4 KiB guard page after every region.
+    fn first_fit(
+        self,
+        size: usize,
+        occupied: impl IntoIterator<Item = (u32, usize)>,
+    ) -> Result<Option<u32>> {
+        let needed = Self::page_guarded_span(size).context("region size overflow")?;
+        let mut iter = occupied.into_iter();
+        let mut candidate = self.start;
+        let mut placed = false;
+        while !placed && let Some((base, length)) = iter.next() {
+            if candidate.checked_add(needed).is_some_and(|end| end <= base) {
+                placed = true;
+            } else {
+                let span = Self::page_guarded_span(length).context("region span overflow")?;
+                let after = base.checked_add(span).context("region address overflow")?;
+                candidate = candidate.max(after);
+            }
+        }
+        Ok(candidate
+            .checked_add(needed)
+            .filter(|&end| end < self.end)
+            .map(|_| candidate))
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Counter {
     divisor: u32,
     value: u32,
@@ -957,7 +1009,6 @@ pub struct BinaryVm {
     raw_image_regions: std::collections::BTreeMap<(u32, u32), u32>,
     surface_regions: std::collections::BTreeMap<u32, u32>,
     image_regions: std::collections::BTreeMap<u32, (u32, SharedMemory)>,
-    next_shared: u32,
     next_menu: u32,
     in_sort_comparator: bool,
     sort_comparator_result: u32,
@@ -1105,7 +1156,6 @@ impl BinaryVm {
             raw_image_regions: Default::default(),
             surface_regions: Default::default(),
             image_regions: Default::default(),
-            next_shared: 0x9000_0000,
             next_menu: 1,
             in_sort_comparator: false,
             sort_comparator_result: 0,
@@ -1728,6 +1778,33 @@ impl BinaryVm {
         }
         Ok(())
     }
+    /// Map a shared host memory region into the shared arena using first-fit
+    /// gap reuse so repeated image/surface allocations do not exhaust virtual addresses.
+    pub(super) fn map_shared_region(
+        &mut self,
+        memory: SharedMemory,
+        replacing: Option<u32>,
+    ) -> Result<u32> {
+        let retained: usize = self
+            .shared_regions
+            .iter()
+            .filter(|(base, _)| Some(**base) != replacing)
+            .map(|(_, region)| region.len())
+            .sum();
+        ensure!(
+            retained + memory.len() <= SHARED_MEMORY_LIMIT,
+            "mapped resources exceed 256 MiB"
+        );
+        let occupied = self
+            .shared_regions
+            .range(SHARED_ARENA.start..SHARED_ARENA.end)
+            .map(|(&base, region)| (base, region.len()));
+        let base = SHARED_ARENA
+            .first_fit(memory.len(), occupied)?
+            .context("shared memory address space exhausted")?;
+        self.shared_regions.insert(base, memory);
+        Ok(base)
+    }
     /// Bind the actual host pixel storage, preserving pointer identity on
     /// repeated queries. Host drawing and VM writes observe the same bytes.
     pub fn respond_surface_pixels(&mut self, memory: Option<SharedMemory>) -> Result<u32> {
@@ -1748,25 +1825,8 @@ impl BinaryVm {
             if let Some(base) = old.filter(|base| self.shared_regions[base].same_region(&memory)) {
                 base
             } else {
-                let retained: usize = self
-                    .shared_regions
-                    .iter()
-                    .filter(|(base, _)| Some(**base) != old)
-                    .map(|(_, m)| m.len())
-                    .sum();
-                ensure!(
-                    retained + memory.len() <= 256 * 1024 * 1024,
-                    "mapped resources exceed 256 MiB"
-                );
-                let base = self.next_shared;
-                let next = base
-                    .checked_add(((memory.len() as u32 + 4095) & !4095) + 4096)
-                    .context("shared memory address overflow")?;
-                ensure!(next < 0xf000_0000, "shared memory address space exhausted");
-                self.shared_regions.insert(base, memory);
-                self.next_shared = next;
+                let base = self.map_shared_region(memory, old)?;
                 self.surface_regions.insert(id, base);
-
                 base
             }
         } else {
@@ -1879,36 +1939,25 @@ impl BinaryVm {
             size > 0 && size <= crate::memory::MAX_ALLOCATION_BYTES,
             "allocation size outside 1..64 MiB"
         );
-        let span = |len: usize| ((len as u32 + 4095) & !4095) + 4096;
-        let needed = span(size);
-        let mut address = 0x2000_0000u32;
         let regions: std::collections::BTreeMap<_, _> = self
             .allocations
             .iter()
             .map(|(&base, bytes)| (base, bytes.len()))
             .chain(
                 self.shared_regions
-                    .range(0x2000_0000..0x3000_0000)
+                    .range(HEAP_ARENA.start..HEAP_ARENA.end)
                     .map(|(&base, memory)| (base, memory.len())),
             )
             .collect();
-        for (&base, &length) in &regions {
-            if address.checked_add(needed).is_some_and(|end| end <= base) {
-                break;
-            }
-            address = base
-                .checked_add(span(length))
-                .context("allocation address overflow")?;
-        }
-        ensure!(
-            address
-                .checked_add(needed)
-                .is_some_and(|end| end < 0x3000_0000),
-            "VM allocation address space exhausted: requested={size}, live_regions={}, live_bytes={}",
-            regions.len(),
-            regions.values().sum::<usize>()
-        );
-        Ok(address)
+        HEAP_ARENA
+            .first_fit(size, regions.iter().map(|(&base, &len)| (base, len)))?
+            .with_context(|| {
+                format!(
+                    "VM allocation address space exhausted: requested={size}, live_regions={}, live_bytes={}",
+                    regions.len(),
+                    regions.values().sum::<usize>()
+                )
+            })
     }
     /// Install a decoded archive entry and return its VM address to the script.
     pub fn respond_asset(&mut self, data: Vec<u8>) -> Result<u32> {
@@ -7253,6 +7302,43 @@ mod tests {
             assert!(vm.parameters.is_empty());
             assert_eq!(vm.data, before);
         }
+    }
+
+    #[test]
+    fn shared_memory_reuses_freed_addresses_past_arena_size() {
+        // 32 MiB * 64 iterations = 2 GiB cumulative (> 1.5 GiB shared arena).
+        let region_bytes = 32 * 1024 * 1024;
+        let mut query_surface = immediate(3);
+        query_surface.extend([12, 0, 0]);
+        let mut query_image = immediate(1);
+        query_image.extend(immediate(0));
+        query_image.extend(immediate(0));
+        query_image.extend(immediate(0));
+        query_image.extend([12, 1, 0]);
+        let mut code = Vec::new();
+        for _ in 0..64 {
+            code.extend(instruction(0x0528, &query_surface));
+            code.extend(instruction(0x0fd5, &query_image));
+            code.extend(instruction(0x04b1, &immediate(1)));
+        }
+        let mut vm = BinaryVm::new("reuse.scn", code).unwrap();
+        let mut prev_surface = 0;
+        for _ in 0..64 {
+            vm.step().unwrap();
+            let surface = vm
+                .respond_surface_pixels(Some(SharedMemory::zeroed(region_bytes).unwrap()))
+                .unwrap();
+            assert_ne!(surface, prev_surface);
+            prev_surface = surface;
+            vm.step().unwrap();
+            let image = vm
+                .respond_image_pixels(SharedMemory::zeroed(region_bytes).unwrap(), 0)
+                .unwrap();
+            assert_ne!(image, surface);
+            vm.step().unwrap();
+            vm.respond(1).unwrap();
+        }
+        assert_eq!(vm.shared_regions.len(), 1);
     }
 
     #[test]

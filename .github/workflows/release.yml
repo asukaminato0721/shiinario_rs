@@ -28,15 +28,9 @@ jobs:
           - name: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-15
-            target: x86_64-apple-darwin
           - name: windows-x86_64
             os: windows-2022
             target: x86_64-pc-windows-msvc
-          - name: windows-arm64
-            os: windows-2022
-            target: aarch64-pc-windows-msvc
 
     steps:
       - name: Checkout
@@ -102,43 +96,6 @@ jobs:
         with:
           name: shiinario-${{ matrix.name }}
           path: dist/*
-          if-no-files-found: error
-
-  freebsd:
-    name: freebsd-x86_64
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Build FreeBSD artifact
-        uses: vmactions/freebsd-vm@v1
-        with:
-          release: "14.4"
-          arch: x86_64
-          usesh: true
-          sync: rsync
-          copyback: true
-          envs: CARGO_TERM_COLOR
-          prepare: |
-            set -e
-            pkg update
-            pkg install -y \
-              git rust pkgconf cmake ninja gmake llvm19 \
-              alsa-lib libX11 libXcursor libXi libXrandr libXinerama \
-              libxcb wayland libxkbcommon vulkan-loader
-          run: |
-            set -e
-            cargo build --release --locked -p shiinario_cli --bins --verbose
-            mkdir -p dist
-            tar -C target/release -czf dist/shiinario-freebsd-x86_64.tar.gz \
-              shiinario_engine shiinario_tool
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: shiinario-freebsd-x86_64
-          path: dist/shiinario-freebsd-x86_64.tar.gz
           if-no-files-found: error
 
   wasm:
@@ -215,7 +172,7 @@ jobs:
 
   prerelease:
     name: Publish rolling prerelease
-    needs: [build, freebsd, wasm, android]
+    needs: [build, wasm, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
