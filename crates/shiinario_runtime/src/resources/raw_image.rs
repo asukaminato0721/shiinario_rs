@@ -24,15 +24,57 @@ impl RawFrame {
         if target.rgba.len() != needed {
             target.rgba.resize(needed, 0);
         }
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn abgr_to_rgba_ssse3(src: &[u8], dst: &mut [u8]) {
+            use std::arch::x86_64::*;
+            let shuf = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            let simd_bytes = src.len() & !15;
+            let mut i = 0usize;
+            while i < simd_bytes {
+                // SAFETY: `i + 16 <= src.len() == dst.len()`.
+                let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i).cast()) };
+                let out = _mm_shuffle_epi8(v, shuf);
+                unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), out) };
+                i += 16;
+            }
+            for (pixel, out) in src[i..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst[i..].as_chunks_mut::<4>().0.iter_mut())
+            {
+                *out = [pixel[3], pixel[2], pixel[1], pixel[0]];
+            }
+        }
+
         let stride = self.stride;
         let pixel_bytes = self.pixel_bytes;
         let bpp = self.bpp;
+        #[cfg(target_arch = "x86_64")]
+        let use_ssse3 = std::is_x86_feature_detected!("ssse3");
         self.memory.with_bytes(|bytes| {
             let src_rows = bytes[..pixel_bytes].chunks_exact(stride);
             let dst_rows = target.rgba.chunks_exact_mut(width * 4);
             if bpp == 4 {
                 for (src_row, dst_row) in src_rows.zip(dst_rows) {
-                    for (pixel, out) in src_row[8..8 + width * 4]
+                    let src = &src_row[8..8 + width * 4];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_ssse3 {
+                        // SAFETY: SSSE3 support checked once above; `src.len() == dst_row.len()`.
+                        unsafe { abgr_to_rgba_ssse3(src, dst_row) };
+                    } else {
+                        for (pixel, out) in src
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                        {
+                            *out = [pixel[3], pixel[2], pixel[1], pixel[0]];
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    for (pixel, out) in src
                         .as_chunks::<4>()
                         .0
                         .iter()

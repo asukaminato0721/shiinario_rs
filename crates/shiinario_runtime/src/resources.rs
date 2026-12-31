@@ -730,18 +730,71 @@ impl Resources {
                 rgba,
             });
         }
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn bgr24_to_rgba32_ssse3(src: &[u8], dst: &mut [u8]) {
+            use std::arch::x86_64::*;
+            // Shuffle 4 packed BGR24 pixels (12 bytes) into 4 RGBA32 pixels with zero alpha,
+            // then OR in 0xFF alpha in lane 3 of each pixel.
+            let shuf = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+            let alpha = _mm_set1_epi32(0xff00_0000u32 as i32);
+            let pixels = dst.len() / 4;
+            // Each 16-byte load reads 4 bytes past the 12-byte group, so stop when < 16 bytes remain.
+            let simd_pixels = if src.len() >= 16 {
+                ((src.len() - 4) / 12).min(pixels / 4) * 4
+            } else {
+                0
+            };
+            let mut s = 0usize;
+            let mut d = 0usize;
+            while d < simd_pixels * 4 {
+                // SAFETY: `s + 16 <= src.len()` and `d + 16 <= dst.len()`.
+                let v = unsafe { _mm_loadu_si128(src.as_ptr().add(s).cast()) };
+                let out = _mm_or_si128(_mm_shuffle_epi8(v, shuf), alpha);
+                unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(d).cast(), out) };
+                s += 12;
+                d += 16;
+            }
+            for (rgba, bgr) in dst[d..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src[s..].as_chunks::<3>().0)
+            {
+                *rgba = [bgr[2], bgr[1], bgr[0], 255];
+            }
+        }
+
         let display = self.display.as_mut().unwrap();
         let stride = surface.width as usize * 4;
         let src_stride = surface.stride;
+        #[cfg(target_arch = "x86_64")]
+        let use_ssse3 = std::is_x86_feature_detected!("ssse3");
         surface.pixels.with_bytes(|bytes| {
             let slice = &bytes[top * src_stride..bottom * src_stride];
             for (y, row) in (top..bottom).zip(slice.chunks_exact(src_stride)) {
                 let target = &mut display.rgba[y * stride + left * 4..y * stride + right * 4];
+                let src = &row[left * 3..right * 3];
+                #[cfg(target_arch = "x86_64")]
+                if use_ssse3 {
+                    // SAFETY: SSSE3 support checked once above; `target.len() == (src.len() / 3) * 4`.
+                    unsafe { bgr24_to_rgba32_ssse3(src, target) };
+                } else {
+                    for (rgba, bgr) in target
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<3>().0)
+                    {
+                        *rgba = [bgr[2], bgr[1], bgr[0], 255];
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 for (rgba, bgr) in target
                     .as_chunks_mut::<4>()
                     .0
                     .iter_mut()
-                    .zip(row[left * 3..right * 3].as_chunks::<3>().0)
+                    .zip(src.as_chunks::<3>().0)
                 {
                     *rgba = [bgr[2], bgr[1], bgr[0], 255];
                 }
@@ -1182,6 +1235,119 @@ impl Resources {
                 resolved.push((source, mode, left, top));
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn draw_rgba_normal_opaque_ssse3(src: &[u8], dst: &mut [u8]) {
+            use std::arch::x86_64::*;
+            // Pack 4 RGBA32 pixels (16 bytes) into 4 BGR24 pixels (12 bytes) in lanes 0..12.
+            let shuf = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+            // Unaligned 16-byte store writes 4 slack bytes past the 12-byte group, so stop while >= 16 dst bytes remain.
+            let simd_pixels = if dst.len() >= 16 {
+                ((dst.len() - 4) / 12).min(src.len() / 16) * 4
+            } else {
+                0
+            };
+            let mut s = 0usize;
+            let mut d = 0usize;
+            while s < simd_pixels * 4 {
+                // SAFETY: `s + 16 <= src.len()` and `d + 16 <= dst.len()`.
+                let v = unsafe { _mm_loadu_si128(src.as_ptr().add(s).cast()) };
+                let out = _mm_shuffle_epi8(v, shuf);
+                unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(d).cast(), out) };
+                s += 16;
+                d += 12;
+            }
+            for (rgba, out) in src[s..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst[d..].as_chunks_mut::<3>().0)
+            {
+                *out = [rgba[2], rgba[1], rgba[0]];
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn draw_rgba_normal_alpha_ssse3(src: &[u8], dst: &mut [u8]) {
+            use std::arch::x86_64::*;
+            let shuf = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+            let ff = _mm_set1_epi8(-1);
+            let zero = _mm_setzero_si128();
+            let simd_pixels = (src.len() / 16).min(dst.len() / 12) * 4;
+            let mut s = 0usize;
+            let mut d = 0usize;
+            while s < simd_pixels * 4 {
+                // SAFETY: `s + 16 <= src.len()` and `d + 12 <= dst.len()`.
+                let v = unsafe { _mm_loadu_si128(src.as_ptr().add(s).cast()) };
+                let alpha_zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) & 0x8888;
+                if alpha_zero_mask == 0x8888 {
+                    // All 4 pixels completely transparent: skip all 4 at once.
+                } else {
+                    let alpha_full_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, ff)) & 0x8888;
+                    if alpha_full_mask == 0x8888 {
+                        // All 4 pixels completely opaque: exact 8 + 4 byte write without touching bytes 12..15.
+                        let out = _mm_shuffle_epi8(v, shuf);
+                        let lo = _mm_cvtsi128_si64(out) as u64;
+                        let hi = _mm_cvtsi128_si32(_mm_srli_si128::<8>(out)) as u32;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                lo.to_le_bytes().as_ptr(),
+                                dst.as_mut_ptr().add(d),
+                                8,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                hi.to_le_bytes().as_ptr(),
+                                dst.as_mut_ptr().add(d + 8),
+                                4,
+                            );
+                        }
+                    } else {
+                        for (rgba, out) in src[s..s + 16]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst[d..d + 12].as_chunks_mut::<3>().0)
+                        {
+                            let a = i32::from(rgba[3]);
+                            if a == 255 {
+                                *out = [rgba[2], rgba[1], rgba[0]];
+                            } else if a != 0 {
+                                let b = i32::from(out[0]);
+                                let g = i32::from(out[1]);
+                                let r = i32::from(out[2]);
+                                out[0] = (b + (((i32::from(rgba[2]) - b) * a) >> 8)) as u8;
+                                out[1] = (g + (((i32::from(rgba[1]) - g) * a) >> 8)) as u8;
+                                out[2] = (r + (((i32::from(rgba[0]) - r) * a) >> 8)) as u8;
+                            }
+                        }
+                    }
+                }
+                s += 16;
+                d += 12;
+            }
+            for (rgba, out) in src[s..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst[d..].as_chunks_mut::<3>().0)
+            {
+                let a = i32::from(rgba[3]);
+                if a == 255 {
+                    *out = [rgba[2], rgba[1], rgba[0]];
+                } else if a != 0 {
+                    let b = i32::from(out[0]);
+                    let g = i32::from(out[1]);
+                    let r = i32::from(out[2]);
+                    out[0] = (b + (((i32::from(rgba[2]) - b) * a) >> 8)) as u8;
+                    out[1] = (g + (((i32::from(rgba[1]) - g) * a) >> 8)) as u8;
+                    out[2] = (r + (((i32::from(rgba[0]) - r) * a) >> 8)) as u8;
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let use_ssse3 = std::is_x86_feature_detected!("ssse3");
         dst_pixels.with_bytes_mut(|pixels| {
             for (source, mode, left, top) in resolved {
                 let surface = source.surface();
@@ -1207,6 +1373,21 @@ impl Resources {
                                     let dst_row = y as usize * dst_stride + dst_x0;
                                     let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
                                     let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    #[cfg(target_arch = "x86_64")]
+                                    if use_ssse3 {
+                                        // SAFETY: SSSE3 support checked once above.
+                                        unsafe { draw_rgba_normal_opaque_ssse3(src_rgba, dst_bgr) };
+                                    } else {
+                                        for (rgba, dst) in src_rgba
+                                            .as_chunks::<4>()
+                                            .0
+                                            .iter()
+                                            .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                        {
+                                            *dst = [rgba[2], rgba[1], rgba[0]];
+                                        }
+                                    }
+                                    #[cfg(not(target_arch = "x86_64"))]
                                     for (rgba, dst) in src_rgba
                                         .as_chunks::<4>()
                                         .0
@@ -1319,6 +1500,34 @@ impl Resources {
                                     let dst_row = y as usize * dst_stride + dst_x0;
                                     let src_rgba = &surface.rgba[src_row * 4..(src_row + span) * 4];
                                     let dst_bgr = &mut pixels[dst_row..dst_row + span * 3];
+                                    #[cfg(target_arch = "x86_64")]
+                                    if use_ssse3 {
+                                        // SAFETY: SSSE3 support checked once above.
+                                        unsafe { draw_rgba_normal_alpha_ssse3(src_rgba, dst_bgr) };
+                                    } else {
+                                        for (rgba, dst) in src_rgba
+                                            .as_chunks::<4>()
+                                            .0
+                                            .iter()
+                                            .zip(dst_bgr.as_chunks_mut::<3>().0)
+                                        {
+                                            let a = i32::from(rgba[3]);
+                                            if a == 255 {
+                                                *dst = [rgba[2], rgba[1], rgba[0]];
+                                            } else if a != 0 {
+                                                let b = i32::from(dst[0]);
+                                                let g = i32::from(dst[1]);
+                                                let r = i32::from(dst[2]);
+                                                dst[0] = (b + (((i32::from(rgba[2]) - b) * a) >> 8))
+                                                    as u8;
+                                                dst[1] = (g + (((i32::from(rgba[1]) - g) * a) >> 8))
+                                                    as u8;
+                                                dst[2] = (r + (((i32::from(rgba[0]) - r) * a) >> 8))
+                                                    as u8;
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(target_arch = "x86_64"))]
                                     for (rgba, dst) in src_rgba
                                         .as_chunks::<4>()
                                         .0

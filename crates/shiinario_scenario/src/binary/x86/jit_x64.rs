@@ -8,7 +8,7 @@
 //!   - Both XMM and MMX: Guest XMM0..XMM7 -> XMM0..XMM7 (XMM8..XMM9 scratch;
 //!     MM0..MM7 stay in `[rbx + OFF_MMX]`, temps XMM10..XMM11)
 //! - `&mut JitContext` -> RBX (callee-saved)
-//! - `tlb_ptr`         -> RBP (callee-saved; `steps_remaining` lives at `[rbx + OFF_STEPS]`)
+//! - `steps_remaining` -> RBP (callee-saved)
 //! - Scratch GPRs    -> RAX, RCX, RDX, RSI, RDI
 use super::ir::{
     AddSubOp, AluOp, BlockId, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
@@ -16,10 +16,10 @@ use super::ir::{
     XmmAluOp, XmmOp, XmmShiftImmOp, XmmSlot,
 };
 use super::jit::{
-    ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_REGS, OFF_STACK_PTR, OFF_STATUS,
-    OFF_STEPS, OFF_TLB, OFF_XMM, OFF_XMM_SCRATCH, RegionPlan, STATUS_CONTINUE, STATUS_RETURNED,
-    STATUS_SMC, STATUS_STEP_LIMIT, helper_cold, helper_read, helper_read_reg_view, helper_read128,
-    helper_shift_flags, helper_trap, helper_write, helper_write128,
+    ExecBuffer, JitRegion, OFF_EFLAGS, OFF_EXIT_IP, OFF_MMX, OFF_READ_SEG, OFF_REGS, OFF_STACK_PTR,
+    OFF_STATUS, OFF_STEPS, OFF_WRITE_SEG, OFF_XMM, OFF_XMM_SCRATCH, RegionPlan, STATUS_CONTINUE,
+    STATUS_RETURNED, STATUS_SMC, STATUS_STEP_LIMIT, helper_cold, helper_read, helper_read_reg_view,
+    helper_read128, helper_shift_flags, helper_trap, helper_write, helper_write128,
 };
 use super::memory::{AccessWidth, STACK_BASE, STACK_SIZE};
 use super::{AF, ALU_FLAG_MASK, CF, OF, PF, RETURN, SF, ZF};
@@ -38,6 +38,7 @@ macro_rules! asm {
 struct HostReg(u8);
 impl HostReg {
     const RAX: Self = Self(0);
+    const RSI: Self = Self(6);
 
     #[inline(always)]
     const fn raw(self) -> u8 {
@@ -99,7 +100,8 @@ enum SlowStub {
         width: AccessWidth,
         fault_ip: u32,
         dest: ReadDest,
-        cache_miss_addr: Option<MemAddr>,
+        slot_tag: u8,
+        addr: MemAddr,
     },
     Write {
         slow_label: DynamicLabel,
@@ -108,6 +110,8 @@ enum SlowStub {
         fault_ip: u32,
         smc_next_ip: Option<u32>,
         smc_step_refund: i32,
+        slot_tag: u8,
+        addr: MemAddr,
         src: WriteSrc,
     },
     StepLimit {
@@ -123,6 +127,8 @@ enum SlowStub {
         fault_ip: u32,
         smc_next_ip: u32,
         smc_step_refund: i32,
+        slot_tag: u8,
+        addr: MemAddr,
     },
 }
 
@@ -164,19 +170,40 @@ fn host_supports_lahf() -> bool {
     max_ext >= 0x8000_0001 && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & 1) != 0
 }
 
-/// Intra-block cache of the last non-stack, non-SIB TLB read probe.
+/// Map a guest `MemAddr` to its per-base-register segment cache slot (`0..=8`).
+/// Slots `0..=7` correspond to guest `EAX..EDI`; slot `8` handles base-less addresses.
+#[inline(always)]
+fn seg_cache_slot(addr: MemAddr) -> usize {
+    let base = addr.base_raw();
+    if base != REG_NONE {
+        usize::from(base)
+    } else {
+        8
+    }
+}
+
+/// Segment cache tag passed to slow-path helpers: `0` for direct-stack accesses, `1..=9` for slots `0..=8`.
+#[inline(always)]
+fn seg_slot_tag(addr: MemAddr) -> u8 {
+    if addr.base_raw() == RegSlot::ESP.raw() && addr.index_raw() == REG_NONE {
+        0
+    } else {
+        (seg_cache_slot(addr) + 1) as u8
+    }
+}
+
+/// Intra-block cache of the last non-stack, non-SIB segment read probe.
 ///
 /// Invariant when `Some(cache)`:
-/// - Either the establishing read took its fast path, so `RDI` holds `page_host_ptr`,
-///   `RSI` holds `guest(base_raw).wrapping_add(disp) - page_base` (`0..=65535`),
-///   `RCX` holds `read_limit` (`<= 65535`), and `RSI + checked_end <= RCX`;
-/// - Or a slow read ran since then, which zeroed `RSI = 0` and `RCX = 0`, guaranteeing
-///   every cached read check (`rsi + end_delta <= rcx` or `rsi >= -delta`) misses cleanly.
+/// - Either the establishing read took its fast path, so `RDI` holds `seg.host_ptr`,
+///   `RSI` holds `guest(base_raw).wrapping_add(disp) - seg.guest_base`, and
+///   `RCX` holds `seg.fast_limit` (guaranteeing at least 16 live bytes at any `off < RCX`);
+/// - Or a slow read ran since then, which zeroed `RCX = 0`, guaranteeing every subsequent
+///   cached read check (`rax >= rcx` via `jae`) misses cleanly.
 #[derive(Clone, Copy)]
 struct ReadBaseCache {
     base_raw: u8,
     disp: i32,
-    checked_end: u32,
 }
 
 struct RegionCompiler {
@@ -289,13 +316,13 @@ impl RegionCompiler {
             asm!(self.ops; mov rbx, rcx);
         }
 
-        // Load all 8 guest GPRs (32-bit zero-extended), active vector regs, and TLB base pointer.
+        // Load all 8 guest GPRs (32-bit zero-extended), active vector regs, and steps_remaining.
         for i in 0..8u8 {
             let off = OFF_REGS + i32::from(i) * 4;
             asm!(self.ops; mov Rd(8 + i), DWORD [rbx + off]);
         }
         self.emit_load_active_vectors();
-        asm!(self.ops; mov rbp, QWORD [rbx + OFF_TLB]);
+        asm!(self.ops; mov rbp, QWORD [rbx + OFF_STEPS]);
     }
 
     fn emit_epilogue_and_trampolines(&mut self) {
@@ -306,6 +333,7 @@ impl RegionCompiler {
             asm!(self.ops; mov DWORD [rbx + off], Rd(8 + i));
         }
         self.emit_store_active_vectors();
+        asm!(self.ops; mov QWORD [rbx + OFF_STEPS], rbp);
         #[cfg(not(windows))]
         asm!(self.ops;
             add rsp, 8
@@ -383,14 +411,14 @@ impl RegionCompiler {
         asm!(self.ops; ret);
 
         // --- Shared Cold Trampoline ---
-        // Same calling convention, but syncs ALL 8 guest GPRs and active vector regs.
-        // `OFF_STEPS` is already live in `[rbx + OFF_STEPS]`, and `rbp` (`tlb_ptr`) is callee-saved.
+        // Same calling convention, but syncs ALL 8 guest GPRs, active vector regs, and STEPS.
         asm!(self.ops; =>self.trampoline_cold);
         for i in 0..8u8 {
             let off = OFF_REGS + i32::from(i) * 4;
             asm!(self.ops; mov DWORD [rbx + off], Rd(8 + i));
         }
         self.emit_store_active_vectors();
+        asm!(self.ops; mov QWORD [rbx + OFF_STEPS], rbp);
         #[cfg(not(windows))]
         asm!(self.ops;
             sub rsp, 8
@@ -413,7 +441,10 @@ impl RegionCompiler {
             asm!(self.ops; mov Rd(8 + i), DWORD [rbx + off]);
         }
         self.emit_load_active_vectors();
-        asm!(self.ops; ret);
+        asm!(self.ops;
+            mov rbp, QWORD [rbx + OFF_STEPS]
+            ; ret
+        );
     }
 
     fn flush_flags(&mut self) {
@@ -554,11 +585,11 @@ impl RegionCompiler {
         }
     }
 
-    /// Direct stack or 16-byte software TLB address translation.
-    /// Precondition: `self.host_flags == HostFlags::InMemory`, `RBP == tlb_ptr`, and guest address is in `EAX`.
+    /// Evaluate guest `MemAddr` and translate via direct stack check or per-register segment cache.
+    /// Precondition: `self.host_flags == HostFlags::InMemory`.
     /// Postcondition on fast path: `RDI + RSI` points directly to the live `width`-byte target;
-    /// for non-stack TLB probes, `RCX` holds `read_limit` / `write_limit` (`0..=65535`).
-    /// Postcondition on slow path (`slow_label`): guest address is STILL intact in `EAX`.
+    /// for non-stack probes, `RCX` holds `seg.fast_limit` (any `off < RCX` has `>= 16` live bytes).
+    /// Slow stubs re-evaluate `addr` into `EAX` out-of-line so the fast path avoids an extra copy.
     fn emit_addr_probe(
         &mut self,
         addr: MemAddr,
@@ -567,33 +598,33 @@ impl RegionCompiler {
         slow_label: DynamicLabel,
     ) {
         debug_assert!(self.host_flags == HostFlags::InMemory);
-        let width_bytes = width.bytes() as i32;
         if addr.base_raw() == RegSlot::ESP.raw() && addr.index_raw() == REG_NONE {
-            let neg_stack_base = (0u32.wrapping_sub(STACK_BASE)) as i32;
+            let esp_reg = HostReg::from_guest(RegSlot::ESP).raw();
+            let disp_minus_stack = addr.displacement_raw().wrapping_sub(STACK_BASE) as i32;
             let max_off = (STACK_SIZE - width.bytes()) as i32;
             asm!(self.ops;
-                lea esi, [rax + neg_stack_base]
+                lea esi, [Rq(esp_reg) + disp_minus_stack]
                 ; cmp esi, max_off
                 ; ja =>slow_label
                 ; mov rdi, QWORD [rbx + OFF_STACK_PTR]
             );
             return;
         }
-        let limit_off = if for_write { 6i32 } else { 4i32 };
+        self.emit_eval_addr(HostReg::RSI, addr);
+        let slot = seg_cache_slot(addr) as i32;
+        let base_off = (if for_write {
+            OFF_WRITE_SEG
+        } else {
+            OFF_READ_SEG
+        }) + slot * 16;
+        let limit_off = base_off + 4;
+        let ptr_off = base_off + 8;
         asm!(self.ops;
-            mov edx, eax
-            ; mov ecx, eax
-            ; shr edx, 8
-            ; shr ecx, 19
-            ; xor edx, ecx
-            ; and edx, 0x7ff0
-            ; mov esi, eax
-            ; sub esi, DWORD [rbp + rdx]
-            ; movzx ecx, WORD [rbp + rdx + limit_off]
-            ; lea rdi, [rsi + width_bytes]
-            ; cmp rdi, rcx
-            ; ja =>slow_label
-            ; mov rdi, QWORD [rbp + rdx + 8]
+            sub esi, DWORD [rbx + base_off]
+            ; mov ecx, DWORD [rbx + limit_off]
+            ; mov rdi, QWORD [rbx + ptr_off]
+            ; cmp esi, ecx
+            ; jae =>slow_label
         );
     }
 
@@ -977,43 +1008,30 @@ impl RegionCompiler {
                     return None;
                 }
                 let delta = i64::from(addr.displacement_raw() as i32) - i64::from(cache.disp);
-                let end_delta = delta + width.bytes() as i64;
-                if (0..=4096).contains(&delta) {
-                    Some((delta as i32, Some(end_delta as i32)))
-                } else if (-4096..0).contains(&delta) && end_delta <= i64::from(cache.checked_end) {
-                    Some((delta as i32, None))
-                } else {
-                    None
-                }
+                (-4096..=4096).contains(&delta).then_some(delta as i32)
             })
         } else {
             None
         };
 
-        let cache_miss_addr = if let Some((delta, forward_end)) = cached_delta {
-            if let Some(end_delta) = forward_end {
+        if let Some(delta) = cached_delta {
+            if delta == 0 {
                 asm!(self.ops;
-                    lea rax, [rsi + end_delta]
-                    ; cmp rax, rcx
-                    ; ja =>slow
+                    cmp rsi, rcx
+                    ; jae =>slow
                 );
-                if let Some(cache) = &mut self.read_cache {
-                    cache.checked_end = cache.checked_end.max(end_delta as u32);
-                }
             } else {
-                let neg_delta = -delta;
                 asm!(self.ops;
-                    cmp rsi, neg_delta
-                    ; jb =>slow
+                    lea rax, [rsi + delta]
+                    ; cmp rax, rcx
+                    ; jae =>slow
                 );
             }
             self.emit_load_from_rdi_rsi(delta, width, dest);
             if dest_writes_guest_raw.is_some_and(|r| r == addr.base_raw()) {
                 self.read_cache = None;
             }
-            Some(addr)
         } else {
-            self.emit_eval_addr(HostReg::RAX, addr);
             self.emit_addr_probe(addr, width, false, slow);
             self.emit_load_from_rdi_rsi(0, width, dest);
             self.read_cache = if is_cacheable_base && dest_writes_guest_raw != Some(addr.base_raw())
@@ -1021,13 +1039,11 @@ impl RegionCompiler {
                 Some(ReadBaseCache {
                     base_raw: addr.base_raw(),
                     disp: addr.displacement_raw() as i32,
-                    checked_end: width.bytes() as u32,
                 })
             } else {
                 None
             };
-            None
-        };
+        }
         asm!(self.ops; =>done);
         self.stubs.push(SlowStub::Read {
             slow_label: slow,
@@ -1035,7 +1051,8 @@ impl RegionCompiler {
             width,
             fault_ip,
             dest,
-            cache_miss_addr,
+            slot_tag: seg_slot_tag(addr),
+            addr,
         });
     }
 
@@ -1052,7 +1069,6 @@ impl RegionCompiler {
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
-        self.emit_eval_addr(HostReg::RAX, addr);
         self.emit_addr_probe(addr, width, true, slow);
         match (width, src) {
             (AccessWidth::Dword, WriteSrc::Gpr32(reg)) => {
@@ -1101,6 +1117,8 @@ impl RegionCompiler {
             fault_ip,
             smc_next_ip,
             smc_step_refund,
+            slot_tag: seg_slot_tag(addr),
+            addr,
             src,
         });
     }
@@ -1118,7 +1136,6 @@ impl RegionCompiler {
         let slow = self.ops.new_dynamic_label();
         let done = self.ops.new_dynamic_label();
         self.flush_flags();
-        self.emit_eval_addr(HostReg::RAX, addr);
         self.emit_addr_probe(addr, AccessWidth::Dword, true, slow);
         match kind {
             Rmw32Kind::Add(src) => asm!(self.ops; add DWORD [rdi + rsi], Rd(src.raw())),
@@ -1148,6 +1165,8 @@ impl RegionCompiler {
             fault_ip,
             smc_next_ip,
             smc_step_refund,
+            slot_tag: seg_slot_tag(addr),
+            addr,
         });
     }
 
@@ -1788,7 +1807,7 @@ impl RegionCompiler {
                     ; jne =>err_label
                 );
                 if smc_step_refund != 0 {
-                    asm!(self.ops; add QWORD [rbx + OFF_STEPS], smc_step_refund);
+                    asm!(self.ops; add rbp, smc_step_refund);
                 }
                 asm!(self.ops;
                     mov DWORD [rbx + OFF_EXIT_IP], nip
@@ -1840,7 +1859,12 @@ impl RegionCompiler {
         );
     }
 
-    fn emit_exit_to(&mut self, next_ip: u32, target_label: Option<DynamicLabel>) {
+    fn emit_exit_to(
+        &mut self,
+        next_ip: u32,
+        target_label: Option<DynamicLabel>,
+        next_block_ip: Option<u32>,
+    ) {
         self.flush_flags();
         if next_ip == RETURN {
             let status = STATUS_RETURNED as i32;
@@ -1851,7 +1875,9 @@ impl RegionCompiler {
                 ; jmp =>self.epilogue
             );
         } else if let Some(label) = target_label {
-            asm!(self.ops; jmp =>label);
+            if next_block_ip != Some(next_ip) {
+                asm!(self.ops; jmp =>label);
+            }
         } else {
             let status = STATUS_CONTINUE as i32;
             let nip = next_ip as i32;
@@ -1936,19 +1962,19 @@ impl RegionCompiler {
                     width,
                     fault_ip,
                     dest,
-                    cache_miss_addr,
+                    slot_tag,
+                    addr,
                 } => {
                     let fip = fault_ip as i32;
                     asm!(self.ops; =>slow_label);
-                    if let Some(addr) = cache_miss_addr {
-                        self.emit_eval_addr(HostReg::RAX, addr);
-                    }
+                    self.emit_eval_addr(HostReg::RAX, addr);
                     if width == AccessWidth::Oword {
                         let helper = helper_read128 as *const () as usize as i64;
+                        let stag = i32::from(slot_tag);
                         asm!(self.ops;
                             mov esi, eax
                             ; mov edx, fip
-                            ; xor ecx, ecx
+                            ; mov ecx, stag
                             ; mov rax, QWORD helper
                             ; call =>self.trampoline_io
                             ; cmp DWORD [rbx + OFF_STATUS], 0
@@ -1956,10 +1982,10 @@ impl RegionCompiler {
                         );
                     } else {
                         let helper = helper_read as *const () as usize as i64;
-                        let wbytes = width.bytes() as i32;
+                        let width_and_slot = (width.bytes() as i32) | (i32::from(slot_tag) << 8);
                         asm!(self.ops;
                             mov esi, eax
-                            ; mov edx, wbytes
+                            ; mov edx, width_and_slot
                             ; mov ecx, fip
                             ; mov rax, QWORD helper
                             ; call =>self.trampoline_io
@@ -2007,10 +2033,9 @@ impl RegionCompiler {
                             asm!(self.ops; movq QWORD [rbx + off], xmm10);
                         }
                     }
-                    // Force any subsequent ReadBaseCache check in the same block to miss cleanly.
+                    // Force any subsequent ReadBaseCache check (`jae` against RCX=0) to miss cleanly.
                     asm!(self.ops;
-                        xor esi, esi
-                        ; xor ecx, ecx
+                        xor ecx, ecx
                         ; jmp =>done_label
                     );
                 }
@@ -2021,23 +2046,27 @@ impl RegionCompiler {
                     fault_ip,
                     smc_next_ip,
                     smc_step_refund,
+                    slot_tag,
+                    addr,
                     src,
                 } => {
                     let smc = STATUS_SMC as i32;
                     let ok_label = self.ops.new_dynamic_label();
                     let err_label = self.ops.new_dynamic_label();
+                    asm!(self.ops; =>slow_label);
+                    self.emit_eval_addr(HostReg::RAX, addr);
                     if width == AccessWidth::Oword {
                         let WriteSrc::Xmm128(xmm) = src else {
                             unreachable!("128-bit write requires Xmm128 source");
                         };
                         let helper = helper_write128 as *const () as usize as i64;
                         let fip = fault_ip as i32;
+                        let stag = i32::from(slot_tag);
                         asm!(self.ops;
-                            =>slow_label
-                            ; movdqu OWORD [rbx + OFF_XMM_SCRATCH], Rx(xmm.raw())
+                            movdqu OWORD [rbx + OFF_XMM_SCRATCH], Rx(xmm.raw())
                             ; mov esi, eax
                             ; mov edx, fip
-                            ; xor ecx, ecx
+                            ; mov ecx, stag
                             ; mov rax, QWORD helper
                             ; call =>self.trampoline_io
                             ; cmp DWORD [rbx + OFF_STATUS], 0
@@ -2046,12 +2075,13 @@ impl RegionCompiler {
                             ; jne =>err_label
                         );
                     } else {
-                        let width_and_ip =
-                            ((u64::from(fault_ip) << 32) | (width.bytes() as u64)) as i64;
+                        let width_and_ip = ((u64::from(fault_ip) << 32)
+                            | (u64::from(slot_tag) << 8)
+                            | (width.bytes() as u64))
+                            as i64;
                         let helper = helper_write as *const () as usize as i64;
                         asm!(self.ops;
-                            =>slow_label
-                            ; mov esi, eax
+                            mov esi, eax
                             ; mov rdx, QWORD width_and_ip
                         );
                         match src {
@@ -2082,7 +2112,7 @@ impl RegionCompiler {
                         );
                     }
                     if smc_step_refund != 0 {
-                        asm!(self.ops; add QWORD [rbx + OFF_STEPS], smc_step_refund);
+                        asm!(self.ops; add rbp, smc_step_refund);
                     }
                     if let Some(ip) = smc_next_ip {
                         let nip = ip as i32;
@@ -2104,7 +2134,7 @@ impl RegionCompiler {
                     let bip = block_ip as i32;
                     asm!(self.ops;
                         =>label
-                        ; add QWORD [rbx + OFF_STEPS], step_refund
+                        ; add rbp, step_refund
                         ; mov DWORD [rbx + OFF_STATUS], st
                         ; mov DWORD [rbx + OFF_EXIT_IP], bip
                         ; jmp =>self.epilogue
@@ -2118,16 +2148,20 @@ impl RegionCompiler {
                     fault_ip,
                     smc_next_ip,
                     smc_step_refund,
+                    slot_tag,
+                    addr,
                 } => {
                     let read_helper = helper_read as *const () as usize as i64;
                     let write_helper = helper_write as *const () as usize as i64;
-                    let width_and_ip = ((u64::from(fault_ip) << 32) | 4u64) as i64;
+                    let width_and_ip =
+                        ((u64::from(fault_ip) << 32) | (u64::from(slot_tag) << 8) | 4u64) as i64;
                     let fip = fault_ip as i32;
                     let nip = smc_next_ip as i32;
                     let smc = STATUS_SMC as i32;
+                    asm!(self.ops; =>slow_label);
+                    self.emit_eval_addr(HostReg::RAX, addr);
                     asm!(self.ops;
-                        =>slow_label
-                        ; mov DWORD [rbx + OFF_EXIT_IP], eax
+                        mov DWORD [rbx + OFF_EXIT_IP], eax
                         ; mov esi, eax
                         ; mov edx, 4
                         ; mov ecx, fip
@@ -2175,7 +2209,7 @@ impl RegionCompiler {
                         ; jne =>err_label
                     );
                     if smc_step_refund != 0 {
-                        asm!(self.ops; add QWORD [rbx + OFF_STEPS], smc_step_refund);
+                        asm!(self.ops; add rbp, smc_step_refund);
                     }
                     asm!(self.ops;
                         mov DWORD [rbx + OFF_EXIT_IP], nip
@@ -2208,9 +2242,46 @@ pub(super) fn compile_region(
         HashMap::with_capacity(region_blocks.len());
     let mut trap_messages: Vec<Box<str>> = Vec::new();
 
-    for (pos, &(ip, _)) in region_blocks.iter().enumerate() {
+    let mut in_degree: HashMap<u32, usize> = HashMap::with_capacity(region_blocks.len());
+    for (pos, &(ip, id)) in region_blocks.iter().enumerate() {
         let label = compiler.ops.new_dynamic_label();
         block_labels.insert(ip, (label, plan.block_reads_flags[pos]));
+        if pos == 0 {
+            *in_degree.entry(ip).or_insert(0) += 1;
+        }
+        match &all_blocks[id.0 as usize].terminator {
+            Terminator::Fallthrough { next_ip, .. } => {
+                *in_degree.entry(*next_ip).or_insert(0) += 1;
+            }
+            Terminator::JumpDirect { target_ip, .. } => {
+                *in_degree.entry(*target_ip).or_insert(0) += 1;
+            }
+            Terminator::Branch {
+                taken_ip,
+                fallthrough_ip,
+                ..
+            }
+            | Terminator::Loop {
+                taken_ip,
+                fallthrough_ip,
+                ..
+            } => {
+                *in_degree.entry(*taken_ip).or_insert(0) += 1;
+                *in_degree.entry(*fallthrough_ip).or_insert(0) += 1;
+            }
+            Terminator::CallDirect {
+                target_ip,
+                return_ip,
+                ..
+            } => {
+                *in_degree.entry(*target_ip).or_insert(0) += 1;
+                *in_degree.entry(*return_ip).or_insert(0) += 1;
+            }
+            Terminator::JumpIndirect { .. }
+            | Terminator::CallIndirect { .. }
+            | Terminator::Ret { .. }
+            | Terminator::Trap { .. } => {}
+        }
     }
 
     let entry_offset = compiler.ops.offset();
@@ -2218,19 +2289,22 @@ pub(super) fn compile_region(
     let entry_label = block_labels[&region_blocks[0].0].0;
     asm!(compiler.ops; jmp =>entry_label);
 
+    let mut carried_read_cache: Option<ReadBaseCache> = None;
+
     for (pos, &(start_ip, id)) in region_blocks.iter().enumerate() {
         let block = &all_blocks[id.0 as usize];
         let (label, _) = block_labels[&start_ip];
         let cold_base = plan.cold_bases[pos];
+        let next_block_ip = region_blocks.get(pos + 1).map(|&(ip, _)| ip);
         asm!(compiler.ops; =>label);
         compiler.host_flags = HostFlags::InMemory;
-        compiler.read_cache = None;
+        compiler.read_cache = carried_read_cache.take();
 
         // Per-block step budget check (exact boundary handoff to interpreter).
         let step_bail = compiler.ops.new_dynamic_label();
         let steps = block.step_count as i32;
         asm!(compiler.ops;
-            sub QWORD [rbx + OFF_STEPS], steps
+            sub rbp, steps
             ; js =>step_bail
         );
         compiler.stubs.push(SlowStub::StepLimit {
@@ -2253,15 +2327,24 @@ pub(super) fn compile_region(
                 None => (None, true),
             }
         };
+        let can_carry_to = |target_ip: u32| {
+            next_block_ip == Some(target_ip) && in_degree.get(&target_ip) == Some(&1)
+        };
 
         match &block.terminator {
             Terminator::Fallthrough { next_ip, .. } => {
                 let (lbl, _) = lookup(*next_ip);
-                compiler.emit_exit_to(*next_ip, lbl);
+                compiler.emit_exit_to(*next_ip, lbl, next_block_ip);
+                if can_carry_to(*next_ip) {
+                    carried_read_cache = compiler.read_cache;
+                }
             }
             Terminator::JumpDirect { target_ip, .. } => {
                 let (lbl, _) = lookup(*target_ip);
-                compiler.emit_exit_to(*target_ip, lbl);
+                compiler.emit_exit_to(*target_ip, lbl, next_block_ip);
+                if can_carry_to(*target_ip) {
+                    carried_read_cache = compiler.read_cache;
+                }
             }
             Terminator::JumpIndirect { src } => {
                 compiler.emit_read_operand_to_eax(*src, term_ip);
@@ -2282,13 +2365,16 @@ pub(super) fn compile_region(
                         asm!(compiler.ops; test Rd(ecx), Rd(ecx));
                         if let Some(tl) = taken_lbl {
                             asm!(compiler.ops; jz =>tl);
-                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
                         } else {
                             let not_taken = compiler.ops.new_dynamic_label();
                             asm!(compiler.ops; jnz =>not_taken);
-                            compiler.emit_exit_to(*taken_ip, None);
+                            compiler.emit_exit_to(*taken_ip, None, None);
                             asm!(compiler.ops; =>not_taken);
-                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
+                        }
+                        if can_carry_to(*fallthrough_ip) {
+                            carried_read_cache = compiler.read_cache;
                         }
                     }
                     Cond::Cxz => {
@@ -2297,13 +2383,16 @@ pub(super) fn compile_region(
                         asm!(compiler.ops; test Rw(ecx), Rw(ecx));
                         if let Some(tl) = taken_lbl {
                             asm!(compiler.ops; jz =>tl);
-                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
                         } else {
                             let not_taken = compiler.ops.new_dynamic_label();
                             asm!(compiler.ops; jnz =>not_taken);
-                            compiler.emit_exit_to(*taken_ip, None);
+                            compiler.emit_exit_to(*taken_ip, None, None);
                             asm!(compiler.ops; =>not_taken);
-                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
+                        }
+                        if can_carry_to(*fallthrough_ip) {
+                            carried_read_cache = compiler.read_cache;
                         }
                     }
                     _ => {
@@ -2311,13 +2400,19 @@ pub(super) fn compile_region(
                             && let Some(tl) = taken_lbl
                             && compiler.try_emit_mem_flags_jcc(*cond, tl)
                         {
-                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
+                            if can_carry_to(*fallthrough_ip) {
+                                carried_read_cache = compiler.read_cache;
+                            }
                         } else if !taken_reads && !fall_reads && taken_lbl.is_some() {
                             // FAST PATH: neither successor reads incoming flags -> ZERO flag save!
                             compiler.load_host_flags_from_mem();
                             compiler.host_flags = HostFlags::InMemory;
                             compiler.emit_jcc(*cond, taken_lbl.unwrap());
-                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                            compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
+                            if can_carry_to(*fallthrough_ip) {
+                                carried_read_cache = compiler.read_cache;
+                            }
                         } else {
                             // Capture condition in SIL, flush flags cleanly (uses only RAX/RDX), then branch on SIL.
                             compiler.load_host_flags_from_mem();
@@ -2326,13 +2421,13 @@ pub(super) fn compile_region(
                             asm!(compiler.ops; test sil, sil);
                             if let Some(tl) = taken_lbl {
                                 asm!(compiler.ops; jnz =>tl);
-                                compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                                compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
                             } else {
                                 let not_taken = compiler.ops.new_dynamic_label();
                                 asm!(compiler.ops; jz =>not_taken);
-                                compiler.emit_exit_to(*taken_ip, None);
+                                compiler.emit_exit_to(*taken_ip, None, None);
                                 asm!(compiler.ops; =>not_taken);
-                                compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                                compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
                             }
                         }
                     }
@@ -2366,9 +2461,9 @@ pub(super) fn compile_region(
                         ; jc =>exit_fall
                     ),
                 }
-                compiler.emit_exit_to(*taken_ip, taken_lbl);
+                compiler.emit_exit_to(*taken_ip, taken_lbl, None);
                 asm!(compiler.ops; =>exit_fall);
-                compiler.emit_exit_to(*fallthrough_ip, fall_lbl);
+                compiler.emit_exit_to(*fallthrough_ip, fall_lbl, next_block_ip);
             }
             Terminator::CallDirect {
                 target_ip,
@@ -2388,7 +2483,7 @@ pub(super) fn compile_region(
                     WriteSrc::Imm32(*return_ip),
                 );
                 let (lbl, _) = lookup(*target_ip);
-                compiler.emit_exit_to(*target_ip, lbl);
+                compiler.emit_exit_to(*target_ip, lbl, next_block_ip);
             }
             Terminator::CallIndirect { src, return_ip } => {
                 compiler.flush_flags();

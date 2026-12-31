@@ -9,6 +9,10 @@ pub(super) const FLAGS_BASE: u32 = STACK_BASE + STACK_SIZE as u32;
 const MAPPED_LIMIT: usize = 256 * 1024 * 1024;
 
 pub(super) const PAGE_SHIFT: u32 = 12;
+// On x86-64 the JIT uses inline per-register SegCacheEntry, so the interpreter TLB stays compact (4 KiB).
+#[cfg(target_arch = "x86_64")]
+const TLB_BITS: u32 = 8;
+#[cfg(not(target_arch = "x86_64"))]
 const TLB_BITS: u32 = 11;
 pub(super) const TLB_SIZE: usize = 1 << TLB_BITS;
 const INVALID_PAGE_BASE: u32 = u32::MAX;
@@ -204,6 +208,36 @@ pub(super) type JitTlbEntry = TlbEntry;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = assert!(std::mem::size_of::<TlbEntry>() == 16);
 
+/// Whole-segment direct cache entry indexed by guest base register in JIT.
+///
+/// Layout invariant (16 bytes):
+/// - offset 0: `guest_base` (segment start address)
+/// - offset 4: `fast_limit` (`len.saturating_sub(16)`: any `offset < fast_limit` guarantees at least
+///   16 live contiguous bytes from `host_ptr + offset`, covering all widths `1..=16`; `0` when empty/unwritable)
+/// - offset 8: `host_ptr` (live pointer to byte 0 of `guest_base`)
+///
+/// Safety invariant: whenever `fast_limit > 0`, `u64::from(guest_base) + u64::from(fast_limit) + 16 <= 2^32`,
+/// `[guest_base, guest_base + fast_limit + 16)` is disjoint from the flag bank, and `host_ptr` remains
+/// valid until `Memory::storage_epoch` increments.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SegCacheEntry {
+    pub guest_base: u32,
+    pub fast_limit: u32,
+    pub host_ptr: *mut u8,
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl SegCacheEntry {
+    pub const EMPTY: Self = Self {
+        guest_base: 0,
+        fast_limit: 0,
+        host_ptr: std::ptr::null_mut(),
+    };
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = assert!(std::mem::size_of::<SegCacheEntry>() == 16);
+
 #[derive(Clone, Copy)]
 enum DirtyPolicy {
     ExactRange,
@@ -225,6 +259,8 @@ pub(super) struct Memory<'a> {
     tlb_meta: Box<[TlbMeta; TLB_SIZE]>,
     mapped: usize,
     pub code_revision: u64,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub storage_epoch: u64,
 }
 impl<'a> Memory<'a> {
     pub fn new(vm: &'a BinaryVm) -> Self {
@@ -256,7 +292,45 @@ impl<'a> Memory<'a> {
             tlb_meta: Box::new([TlbMeta::EMPTY; TLB_SIZE]),
             mapped: STACK_SIZE + CELLS * 4,
             code_revision: 0,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            storage_epoch: 0,
         }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub fn lookup_seg_for_jit(&mut self, address: u32, for_write: bool) -> Option<SegCacheEntry> {
+        if !matches!(self.flag_offset(address, 1), Ok(None)) {
+            return None;
+        }
+        let idx = self
+            .segments
+            .iter()
+            .position(|segment| segment.contains(address, 1).is_some())?;
+        let segment = &mut self.segments[idx];
+        if !matches!(segment.backing, Backing::Vm | Backing::Stack) {
+            return None;
+        }
+        if for_write && !segment.jit_writable() {
+            return None;
+        }
+        let len = segment.storage.len();
+        let limit = u32::try_from(len).ok()?;
+        let fast_limit = limit.saturating_sub(16);
+        let seg_start = u64::from(segment.base);
+        let seg_end = seg_start + u64::from(limit);
+        let flag_start = u64::from(bank_base(6));
+        let flag_end = flag_start + (CELLS as u64);
+        if fast_limit == 0
+            || seg_end > (1u64 << 32)
+            || (seg_start < flag_end && flag_start < seg_end)
+        {
+            return None;
+        }
+        Some(SegCacheEntry {
+            guest_base: segment.base,
+            fast_limit,
+            host_ptr: segment.storage.as_raw_ptr(),
+        })
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -312,6 +386,10 @@ impl<'a> Memory<'a> {
     }
 
     fn invalidate_tlb_for(&mut self, segment_id: SegmentId) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            self.storage_epoch = self.storage_epoch.wrapping_add(1);
+        }
         let target = segment_id.0 as u32;
         for (entry, meta) in self.tlb.iter_mut().zip(self.tlb_meta.iter_mut()) {
             if entry.page_base != INVALID_PAGE_BASE && meta.seg_index == target {

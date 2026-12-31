@@ -689,8 +689,9 @@ impl ApplicationHandler for App<'_> {
             event_loop.exit();
             return;
         }
-        // The shared coroutine bounds interpreter work and yields to the host.
-        let deadline = Instant::now() + Duration::from_millis(8);
+        // Bound interpreter work to one 60 Hz frame budget so a heavy native kernel plus its
+        // trailing DrawImages/InvalidateRect commit completes within a single event-loop tick.
+        let deadline = Instant::now() + Duration::from_millis(16);
         let wake = if std::mem::take(&mut host.wake_input) {
             Wake::Input
         } else {
@@ -715,8 +716,9 @@ impl ApplicationHandler for App<'_> {
             },
             || Instant::now() >= deadline,
         );
-        match result {
-            Ok(SessionState::Runnable | SessionState::Waiting { .. }) => {}
+        let still_runnable = match result {
+            Ok(SessionState::Runnable) => true,
+            Ok(SessionState::Waiting { .. }) => false,
             Ok(SessionState::Ended) => {
                 event_loop.exit();
                 return;
@@ -725,13 +727,18 @@ impl ApplicationHandler for App<'_> {
                 self.fail(event_loop, error);
                 return;
             }
-        }
+        };
         if host.dirty {
             host.window.request_redraw();
         }
         let now = Instant::now();
         let elapsed = host.started.elapsed().as_millis() as u32;
         let delay = self.session.next_wake_delay_ms(elapsed).unwrap_or(0);
+        if still_runnable && !host.dirty && delay == 0 {
+            // Budget expired mid-frame before commit: finish the frame without sleeping.
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
         // Input wakes immediately. Poll busy scripts every 1 ms so 60 FPS animations
         // do not miss VSync deadlines, while preserving explicit script deadlines.
         let delay = if delay == 0 { 1 } else { delay };
