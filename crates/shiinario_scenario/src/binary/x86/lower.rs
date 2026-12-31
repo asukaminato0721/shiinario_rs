@@ -793,6 +793,12 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 {
                     MicroOp::CmpR32Mem32 { lhs: d.slot, addr }
                 }
+                (AluOp::Cmp, Operand::Mem(addr, Width::Dword), Operand::Imm(v, _)) => {
+                    MicroOp::CmpMem32Imm {
+                        addr,
+                        imm: v as u32,
+                    }
+                }
                 (AluOp::Adc | AluOp::Sbb, Operand::Reg(d), Operand::Reg(s))
                     if d.width == IntWidth::Dword && s.width == IntWidth::Dword =>
                 {
@@ -910,8 +916,12 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
         Not => {
             let dst = decode_dest(i, 0)?;
             let may_write_mem = dst.is_mem();
+            let op = match dst {
+                Operand::Reg(d) if d.width == IntWidth::Dword => MicroOp::NotR32 { dst: d.slot },
+                _ => push_cold(cold, ColdOp::Not { dst }),
+            };
             Ok(LoweredStep {
-                op: push_cold(cold, ColdOp::Not { dst }),
+                op,
                 reads_flags: 0,
                 writes_flags: 0,
                 may_write_mem,
@@ -998,6 +1008,19 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         flags: true,
                     }
                 }
+                (op, Operand::Reg(d), Operand::Reg(s))
+                    if d.width == IntWidth::Byte
+                        && d.shift == 0
+                        && s.width == IntWidth::Byte
+                        && s.shift == 0 =>
+                {
+                    MicroOp::LogicR8R8 {
+                        op,
+                        dst: d.slot,
+                        src: s.slot,
+                        flags: true,
+                    }
+                }
                 _ => push_cold(
                     cold,
                     ColdOp::Logic {
@@ -1067,6 +1090,29 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         })
                     }
                 }
+                (ShiftOp::Shl | ShiftOp::Shr | ShiftOp::Sar, Operand::Reg(d), Operand::Reg(c))
+                    if d.width == IntWidth::Dword
+                        && c.slot == RegSlot::ECX
+                        && c.width == IntWidth::Byte
+                        && c.shift == 0 =>
+                {
+                    let hot_op = match shift_op {
+                        ShiftOp::Shl => HotShiftOp::Shl,
+                        ShiftOp::Shr => HotShiftOp::Shr,
+                        ShiftOp::Sar => HotShiftOp::Sar,
+                        _ => unreachable!(),
+                    };
+                    Ok(LoweredStep {
+                        op: MicroOp::ShiftR32Cl {
+                            op: hot_op,
+                            dst: d.slot,
+                            flags: true,
+                        },
+                        reads_flags: F_ALL,
+                        writes_flags: F_ALL,
+                        may_write_mem: false,
+                    })
+                }
                 _ => Ok(LoweredStep {
                     op: push_cold(
                         cold,
@@ -1093,7 +1139,7 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
             })
         }
         Cdq => Ok(LoweredStep {
-            op: push_cold(cold, ColdOp::Cdq),
+            op: MicroOp::Cdq,
             reads_flags: 0,
             writes_flags: 0,
             may_write_mem: false,
@@ -1144,8 +1190,36 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                 (Some(dst), Some(lhs), rhs, width)
             };
             let may_write_mem = dst.is_some_and(Operand::is_mem);
-            Ok(LoweredStep {
-                op: push_cold(
+            let op = match (signed, dst, lhs, rhs, width) {
+                (
+                    true,
+                    Some(Operand::Reg(d)),
+                    Some(Operand::Reg(l)),
+                    Operand::Reg(r),
+                    IntWidth::Dword,
+                ) if d.width == IntWidth::Dword
+                    && l.width == IntWidth::Dword
+                    && r.width == IntWidth::Dword
+                    && d.slot == l.slot =>
+                {
+                    MicroOp::ImulR32R32 {
+                        dst: d.slot,
+                        src: r.slot,
+                        flags: true,
+                    }
+                }
+                (false, None, None, Operand::Reg(r), IntWidth::Dword)
+                    if r.width == IntWidth::Dword =>
+                {
+                    MicroOp::Mul32R32 {
+                        src: r.slot,
+                        flags: true,
+                    }
+                }
+                (false, None, None, Operand::Mem(addr, Width::Dword), IntWidth::Dword) => {
+                    MicroOp::Mul32Mem32 { addr, flags: true }
+                }
+                _ => push_cold(
                     cold,
                     ColdOp::Mul {
                         signed,
@@ -1155,6 +1229,9 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         width,
                     },
                 ),
+            };
+            Ok(LoweredStep {
+                op,
                 reads_flags: 0,
                 writes_flags: F_CF | F_OF,
                 may_write_mem,
@@ -1164,8 +1241,11 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
             let divisor = decode_operand(i, 0)?;
             let width = IntWidth::from_width(divisor.width())
                 .ok_or_else(|| "native x86 divide width exceeds 32 bits".to_string())?;
-            Ok(LoweredStep {
-                op: push_cold(
+            let op = match (m == Idiv, divisor, width) {
+                (true, Operand::Reg(d), IntWidth::Dword) if d.width == IntWidth::Dword => {
+                    MicroOp::IdivR32 { divisor: d.slot }
+                }
+                _ => push_cold(
                     cold,
                     ColdOp::Div {
                         signed: m == Idiv,
@@ -1173,6 +1253,9 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
                         width,
                     },
                 ),
+            };
+            Ok(LoweredStep {
+                op,
                 reads_flags: 0,
                 writes_flags: 0,
                 may_write_mem: false,
@@ -1429,9 +1512,14 @@ fn apply_flag_flag(op: &mut MicroOp, cold: &mut [ColdOp], keep_flags: bool) {
         | MicroOp::AluR8R8 { flags, .. }
         | MicroOp::AluR8Imm { flags, .. }
         | MicroOp::LogicR8Imm { flags, .. }
+        | MicroOp::LogicR8R8 { flags, .. }
+        | MicroOp::ImulR32R32 { flags, .. }
+        | MicroOp::Mul32R32 { flags, .. }
+        | MicroOp::Mul32Mem32 { flags, .. }
         | MicroOp::AdcSbbR32R32 { flags, .. }
         | MicroOp::AdcSbbR32Imm { flags, .. }
-        | MicroOp::ShiftR32Imm { flags, .. } => *flags = false,
+        | MicroOp::ShiftR32Imm { flags, .. }
+        | MicroOp::ShiftR32Cl { flags, .. } => *flags = false,
         MicroOp::Cold(idx) => match &mut cold[*idx as usize] {
             ColdOp::Alu { flags, .. }
             | ColdOp::IncDec { flags, .. }

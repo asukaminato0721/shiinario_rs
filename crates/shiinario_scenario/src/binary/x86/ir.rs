@@ -627,6 +627,10 @@ pub(super) enum MicroOp {
         lhs: RegSlot,
         addr: MemAddr,
     },
+    CmpMem32Imm {
+        addr: MemAddr,
+        imm: u32,
+    },
     IncDecR32 {
         dst: RegSlot,
         dec: bool,
@@ -667,6 +671,32 @@ pub(super) enum MicroOp {
         imm: u8,
         flags: bool,
     },
+    LogicR8R8 {
+        op: LogicOp,
+        dst: RegSlot,
+        src: RegSlot,
+        flags: bool,
+    },
+    NotR32 {
+        dst: RegSlot,
+    },
+    Cdq,
+    ImulR32R32 {
+        dst: RegSlot,
+        src: RegSlot,
+        flags: bool,
+    },
+    Mul32R32 {
+        src: RegSlot,
+        flags: bool,
+    },
+    Mul32Mem32 {
+        addr: MemAddr,
+        flags: bool,
+    },
+    IdivR32 {
+        divisor: RegSlot,
+    },
     AdcSbbR32R32 {
         sub: bool,
         dst: RegSlot,
@@ -683,6 +713,11 @@ pub(super) enum MicroOp {
         op: HotShiftOp,
         dst: RegSlot,
         count: u8,
+        flags: bool,
+    },
+    ShiftR32Cl {
+        op: HotShiftOp,
+        dst: RegSlot,
         flags: bool,
     },
     // Generic / rare instructions stored in block's `cold` table.
@@ -765,7 +800,6 @@ pub(super) enum ColdOp {
     Bswap {
         dst: Operand,
     },
-    Cdq,
     Cwde,
     Cwd,
     Cbw,

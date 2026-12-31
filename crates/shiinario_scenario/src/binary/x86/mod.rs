@@ -976,6 +976,16 @@ impl CpuState {
                 };
                 Ok(())
             }
+            MicroOp::CmpMem32Imm { addr, imm } => {
+                let a = memory.read_u32(addr.evaluate(&self.regs))?;
+                self.flags = FlagState::Sub {
+                    a,
+                    b: imm,
+                    res: a.wrapping_sub(imm),
+                    width: IntWidth::Dword,
+                };
+                Ok(())
+            }
             MicroOp::IncDecR32 { dst, dec, flags } => {
                 let a = self.regs[dst.index()];
                 let res = self.exec_inc_dec32(a, dec, flags);
@@ -1085,6 +1095,106 @@ impl CpuState {
                 }
                 Ok(())
             }
+            MicroOp::LogicR8R8 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
+                let a = self.regs[dst.index()] & 0xff;
+                let b = self.regs[src.index()] & 0xff;
+                let res = match op {
+                    LogicOp::Or => a | b,
+                    LogicOp::Xor => a ^ b,
+                    LogicOp::And | LogicOp::Test => a & b,
+                } & 0xff;
+                if flags || op == LogicOp::Test {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Byte,
+                    };
+                }
+                if op != LogicOp::Test {
+                    let slot = &mut self.regs[dst.index()];
+                    *slot = (*slot & !0xff) | res;
+                }
+                Ok(())
+            }
+            MicroOp::NotR32 { dst } => {
+                self.regs[dst.index()] = !self.regs[dst.index()];
+                Ok(())
+            }
+            MicroOp::Cdq => {
+                self.regs[RegSlot::EDX.index()] =
+                    ((self.regs[RegSlot::EAX.index()] as i32) >> 31) as u32;
+                Ok(())
+            }
+            MicroOp::ImulR32R32 { dst, src, flags } => {
+                let a = i64::from(self.regs[dst.index()] as i32);
+                let b = i64::from(self.regs[src.index()] as i32);
+                let product = a.wrapping_mul(b);
+                let low = product as u32;
+                self.regs[dst.index()] = low;
+                if flags {
+                    let overflow = i64::from(low as i32) != product;
+                    let mut bits = self.flags.materialize() & !(CF | OF);
+                    if overflow {
+                        bits |= CF | OF;
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::Mul32R32 { src, flags } => {
+                let a = u64::from(self.regs[RegSlot::EAX.index()]);
+                let b = u64::from(self.regs[src.index()]);
+                let product = a * b;
+                let hi = (product >> 32) as u32;
+                self.regs[RegSlot::EAX.index()] = product as u32;
+                self.regs[RegSlot::EDX.index()] = hi;
+                if flags {
+                    let mut bits = self.flags.materialize() & !(CF | OF);
+                    if hi != 0 {
+                        bits |= CF | OF;
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::Mul32Mem32 { addr, flags } => {
+                let b = u64::from(memory.read_u32(addr.evaluate(&self.regs))?);
+                let a = u64::from(self.regs[RegSlot::EAX.index()]);
+                let product = a * b;
+                let hi = (product >> 32) as u32;
+                self.regs[RegSlot::EAX.index()] = product as u32;
+                self.regs[RegSlot::EDX.index()] = hi;
+                if flags {
+                    let mut bits = self.flags.materialize() & !(CF | OF);
+                    if hi != 0 {
+                        bits |= CF | OF;
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::IdivR32 { divisor } => {
+                let div = self.regs[divisor.index()];
+                ensure!(div != 0, "native x86 division by zero");
+                let dividend = ((u64::from(self.regs[RegSlot::EDX.index()]) << 32)
+                    | u64::from(self.regs[RegSlot::EAX.index()]))
+                    as i64;
+                let divisor_i64 = i64::from(div as i32);
+                let quotient = dividend
+                    .checked_div(divisor_i64)
+                    .context("native x86 signed division overflow")?;
+                ensure!(
+                    quotient == i64::from(quotient as i32),
+                    "native x86 quotient exceeds register width"
+                );
+                self.regs[RegSlot::EAX.index()] = quotient as u32;
+                self.regs[RegSlot::EDX.index()] = (dividend % divisor_i64) as u32;
+                Ok(())
+            }
             MicroOp::AdcSbbR32R32 {
                 sub,
                 dst,
@@ -1116,44 +1226,55 @@ impl CpuState {
                 count,
                 flags,
             } => {
-                let v = self.regs[dst.index()];
-                let (res, cf, of_one) = match op {
-                    HotShiftOp::Shl => {
-                        let res = v << count;
-                        let cf = (v & (1u32 << (32 - count))) != 0;
-                        let of = ((res & 0x8000_0000) != 0) ^ cf;
-                        (res, cf, of)
-                    }
-                    HotShiftOp::Shr => {
-                        let res = v >> count;
-                        let cf = (v & (1u32 << (count - 1))) != 0;
-                        let of = (v & 0x8000_0000) != 0;
-                        (res, cf, of)
-                    }
-                    HotShiftOp::Sar => {
-                        let res = ((v as i32) >> count) as u32;
-                        let cf = (((v as i32) >> (count - 1)) & 1) != 0;
-                        (res, cf, false)
-                    }
-                };
-                self.regs[dst.index()] = res;
-                if flags {
-                    let mut bits =
-                        (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
-                    if cf {
-                        bits |= CF;
-                    }
-                    if count == 1 {
-                        bits &= !OF;
-                        if of_one {
-                            bits |= OF;
-                        }
-                    }
-                    self.flags = FlagState::Materialized(bits);
+                self.exec_hot_shift32(op, dst, count, flags);
+                Ok(())
+            }
+            MicroOp::ShiftR32Cl { op, dst, flags } => {
+                let count = (self.regs[RegSlot::ECX.index()] & 31) as u8;
+                if count != 0 {
+                    self.exec_hot_shift32(op, dst, count, flags);
                 }
                 Ok(())
             }
             MicroOp::Cold(idx) => self.exec_cold(&cold[idx as usize], memory),
+        }
+    }
+
+    #[inline(always)]
+    fn exec_hot_shift32(&mut self, op: HotShiftOp, dst: RegSlot, count: u8, flags: bool) {
+        let v = self.regs[dst.index()];
+        let (res, cf, of_one) = match op {
+            HotShiftOp::Shl => {
+                let res = v << count;
+                let cf = (v & (1u32 << (32 - count))) != 0;
+                let of = ((res & 0x8000_0000) != 0) ^ cf;
+                (res, cf, of)
+            }
+            HotShiftOp::Shr => {
+                let res = v >> count;
+                let cf = (v & (1u32 << (count - 1))) != 0;
+                let of = (v & 0x8000_0000) != 0;
+                (res, cf, of)
+            }
+            HotShiftOp::Sar => {
+                let res = ((v as i32) >> count) as u32;
+                let cf = (((v as i32) >> (count - 1)) & 1) != 0;
+                (res, cf, false)
+            }
+        };
+        self.regs[dst.index()] = res;
+        if flags {
+            let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
+            if cf {
+                bits |= CF;
+            }
+            if count == 1 {
+                bits &= !OF;
+                if of_one {
+                    bits |= OF;
+                }
+            }
+            self.flags = FlagState::Materialized(bits);
         }
     }
 
@@ -1425,15 +1546,6 @@ impl CpuState {
             ColdOp::Bswap { dst } => {
                 let value = self.read_op(memory, dst)? as u32;
                 self.write_op(memory, dst, u64::from(value.swap_bytes()))
-            }
-            ColdOp::Cdq => {
-                self.regs[RegSlot::EDX.index()] =
-                    if (self.regs[RegSlot::EAX.index()] & 0x8000_0000) != 0 {
-                        u32::MAX
-                    } else {
-                        0
-                    };
-                Ok(())
             }
             ColdOp::Cpuid => {
                 let leaf = self.regs[RegSlot::EAX.index()];
@@ -3862,5 +3974,123 @@ mod tests {
                 "aligned 16-byte XMM stores should only miss once per 4 KiB page: {stats:?}"
             );
         }
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_cdq_imul_mul_idiv_not_logic8_cmpmem_shiftcl() {
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,             // mov eax, [esp+4]   ; context
+            0x8b, 0x40, 0x10,                   // mov eax, [eax+16]  ; args
+            0x8b, 0x38,                         // mov edi, [eax]     ; dst
+            0x8b, 0x70, 0x04,                   // mov esi, [eax+4]   ; src
+            // 1. Cdq + IdivR32 on negative dividend (-1000 / 7 -> -142, rem -6)
+            0xb8, 0x18, 0xfc, 0xff, 0xff,       // mov eax, -1000
+            0x99,                               // cdq
+            0xbb, 0x07, 0x00, 0x00, 0x00,       // mov ebx, 7
+            0xf7, 0xfb,                         // idiv ebx
+            0x89, 0x07,                         // mov [edi], eax
+            0x89, 0x57, 0x04,                   // mov [edi+4], edx
+            // 2. ImulR32R32 (overflowing, live OF check)
+            0xb8, 0x00, 0x00, 0x01, 0x00,       // mov eax, 0x10000
+            0xbb, 0x00, 0x00, 0x01, 0x00,       // mov ebx, 0x10000
+            0x0f, 0xaf, 0xc3,                   // imul eax, ebx (overflow -> OF=1)
+            0x71, 0x05,                         // jno +5
+            0xb8, 0xef, 0xbe, 0xad, 0xde,       // mov eax, 0xdeadbeef
+            0x89, 0x47, 0x08,                   // mov [edi+8], eax
+            // 3. Mul32Mem32 ([esi] = 0x1_0000_0001u32 -> low/high + CF=1)
+            0xb8, 0x00, 0x00, 0x00, 0x80,       // mov eax, 0x80000000
+            0xf7, 0x26,                         // mul dword ptr [esi]
+            0x89, 0x47, 0x0c,                   // mov [edi+12], eax
+            0x89, 0x57, 0x10,                   // mov [edi+16], edx
+            // 4. Mul32R32 + NotR32
+            0xb8, 0x2a, 0x00, 0x00, 0x00,       // mov eax, 42
+            0xbb, 0x0a, 0x00, 0x00, 0x00,       // mov ebx, 10
+            0xf7, 0xe3,                         // mul ebx
+            0xf7, 0xd0,                         // not eax
+            0x89, 0x47, 0x14,                   // mov [edi+20], eax
+            // 5. LogicR8R8 (or/xor/and/test preserving upper 24 bits)
+            0xb8, 0x0f, 0xaa, 0xbb, 0xcc,       // mov eax, 0xccbbaa0f
+            0xbb, 0x55, 0x11, 0x22, 0x33,       // mov ebx, 0x33221155
+            0x08, 0xd8,                         // or al, bl -> 0x5f
+            0x30, 0xd8,                         // xor al, bl -> 0x0a
+            0x89, 0x47, 0x18,                   // mov [edi+24], eax
+            // 6. CmpMem32Imm
+            0x83, 0x3e, 0x05,                   // cmp dword ptr [esi], 5
+            0x75, 0x05,                         // jne +5
+            0xb8, 0x11, 0x22, 0x33, 0x44,       // mov eax, 0x44332211
+            0x89, 0x47, 0x1c,                   // mov [edi+28], eax
+            // 7. ShiftR32Cl (dead flags + live CF/ZF + cl=0 no-op)
+            0xb8, 0x00, 0x00, 0x00, 0x80,       // mov eax, 0x80000000
+            0xb9, 0x04, 0x00, 0x00, 0x00,       // mov ecx, 4
+            0xd3, 0xe8,                         // shr eax, cl -> 0x08000000
+            0xb9, 0x00, 0x00, 0x00, 0x00,       // mov ecx, 0
+            0xd3, 0xf8,                         // sar eax, cl -> unchanged
+            0xb9, 0x02, 0x00, 0x00, 0x00,       // mov ecx, 2
+            0xd3, 0xe0,                         // shl eax, cl -> 0x20000000
+            0x89, 0x47, 0x20,                   // mov [edi+32], eax
+            0xc3,                               // ret
+        ];
+
+        let src = 0x2000_0000u32;
+        let dst = 0x2100_0000u32;
+        let mut vm_jit = BinaryVm::new("hot-arith.scn", code.clone()).unwrap();
+        vm_jit.allocations.insert(src, 5u32.to_le_bytes().to_vec());
+        vm_jit.allocations.insert(dst, vec![0; 40]);
+        vm_jit.sp = 0;
+        vm_jit.banks.get_mut(&8).unwrap()[..2].copy_from_slice(&[dst, src]);
+
+        let jit_writes = vm_jit.emulate_native(0x1000_0000).unwrap();
+        let stats = vm_jit.x86_cache.borrow().last_stats;
+        for w in jit_writes {
+            w.apply(&mut vm_jit);
+        }
+
+        let mut vm_interp = BinaryVm::new("hot-arith.scn", code).unwrap();
+        vm_interp
+            .allocations
+            .insert(src, 5u32.to_le_bytes().to_vec());
+        vm_interp.allocations.insert(dst, vec![0; 40]);
+        vm_interp.sp = 0;
+        vm_interp.banks.get_mut(&8).unwrap()[..2].copy_from_slice(&[dst, src]);
+        for w in vm_interp.emulate_native_interpreted(0x1000_0000).unwrap() {
+            w.apply(&mut vm_interp);
+        }
+
+        assert_eq!(vm_jit.allocations[&dst], vm_interp.allocations[&dst]);
+        assert!(
+            vm_jit
+                .x86_cache
+                .borrow()
+                .blocks
+                .iter()
+                .all(|b| b.cold.is_empty()),
+            "all new ops must lower without ColdOp"
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(stats.cold_ops, 0);
+            assert_eq!(stats.interpreter_steps, 0);
+            let cache = vm_jit.x86_cache.borrow();
+            let region_blocks: Vec<(u32, BlockId)> =
+                cache.index.iter().map(|(&ip, &id)| (ip, id)).collect();
+            let a64 = jit_aarch64::compile_region(&region_blocks, &cache.blocks).unwrap();
+            assert!(a64.cold_ops.is_empty());
+        }
+
+        // Verify IdivR32 traps cleanly on division by zero without host SIGFPE.
+        let div0_code: Vec<u8> = vec![
+            0xb8, 0x0a, 0x00, 0x00, 0x00, // mov eax, 10
+            0x99, // cdq
+            0x31, 0xdb, // xor ebx, ebx
+            0xf7, 0xfb, // idiv ebx
+            0xc3, // ret
+        ];
+        let vm_div0 = BinaryVm::new("div0.scn", div0_code).unwrap();
+        let err = vm_div0.emulate_native(0x1000_0000).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("division by zero"),
+            "unexpected div0 error: {err:#}"
+        );
     }
 }

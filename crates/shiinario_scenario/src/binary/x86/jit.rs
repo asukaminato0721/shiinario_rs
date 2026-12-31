@@ -124,6 +124,7 @@ fn summarize_block_flags(block: &CompiledBlock) -> BlockFlagSummary {
                 | MicroOp::CmpR32R32 { .. }
                 | MicroOp::CmpR32Imm { .. }
                 | MicroOp::CmpR32Mem32 { .. }
+                | MicroOp::CmpMem32Imm { .. }
                 | MicroOp::TestR32R32 { .. }
                 | MicroOp::TestR32Imm { .. }
                 | MicroOp::TestMem8Imm { .. }
@@ -149,6 +150,11 @@ fn summarize_block_flags(block: &CompiledBlock) -> BlockFlagSummary {
                 | MicroOp::LogicR8Imm {
                     op: super::ir::LogicOp::Test,
                     ..
+                }
+                | MicroOp::LogicR8R8 { flags: true, .. }
+                | MicroOp::LogicR8R8 {
+                    op: super::ir::LogicOp::Test,
+                    ..
                 } => {
                     overwritten_all = true;
                 }
@@ -164,7 +170,11 @@ fn summarize_block_flags(block: &CompiledBlock) -> BlockFlagSummary {
                 }
                 | MicroOp::AdcSbbR32R32 { .. }
                 | MicroOp::AdcSbbR32Imm { .. }
-                | MicroOp::ShiftR32Imm { flags: true, .. } => {
+                | MicroOp::ImulR32R32 { flags: true, .. }
+                | MicroOp::Mul32R32 { flags: true, .. }
+                | MicroOp::Mul32Mem32 { flags: true, .. }
+                | MicroOp::ShiftR32Imm { flags: true, .. }
+                | MicroOp::ShiftR32Cl { flags: true, .. } => {
                     reads_before_overwrite = true;
                 }
                 MicroOp::Cold(idx) => match block.cold[idx as usize] {
@@ -260,7 +270,6 @@ fn cold_op_uses_mmx(op: &ColdOp) -> bool {
         | ColdOp::Cmc
         | ColdOp::Cld
         | ColdOp::Std
-        | ColdOp::Cdq
         | ColdOp::Cwde
         | ColdOp::Cwd
         | ColdOp::Cbw
@@ -697,6 +706,9 @@ pub(super) extern "C" fn helper_shift_flags(
     let ctx = unsafe { &mut *ctx_ptr };
     let op_kind = (op_and_count & 0xff) as u8;
     let count = ((op_and_count >> 8) & 31) as u32;
+    if count == 0 {
+        return;
+    }
     let slot = (reg_index as usize) & 7;
     let v = ctx.regs[slot];
     let (res, cf, of_one) = if op_kind == ShiftOp::Shl as u8 {

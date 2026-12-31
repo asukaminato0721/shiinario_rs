@@ -749,7 +749,7 @@ mod tests {
         let mut scn = vec![0u8; 21];
 
         // Routine 1: prologue Pushad (cold, outside loop), PIC `call +0; pop ebx`,
-        // loop with Cdq (cold, inside loop) + memory write `mov [ebx], eax`, then ret.
+        // loop with Cwde (cold, inside loop) + memory write `mov [ebx], eax`, then ret.
         let r1_off = scn.len() as u32;
         #[rustfmt::skip]
         scn.extend_from_slice(&[
@@ -758,7 +758,7 @@ mod tests {
             0x5b,                         // pop ebx (PIC self-base!)
             0xb9, 0x10, 0x00, 0x00, 0x00, // mov ecx, 16
             // loop:
-            0x99,                         // cdq (cold, IN loop)
+            0x98,                         // cwde (cold, IN loop)
             0x89, 0x03,                   // mov [ebx], eax (mem write, IN loop)
             0x49,                         // dec ecx
             0x75, 0xfa,                   // jne -6
@@ -802,7 +802,7 @@ mod tests {
         assert!(r1.loop_blocks >= 1);
         assert_eq!(r1.mem_writes_in_loops, 1);
         assert_eq!(r1.cold_ops_in_loops, 1);
-        assert_eq!(r1.loop_cold_mnemonics.get("Cdq"), Some(&1));
+        assert_eq!(r1.loop_cold_mnemonics.get("Cwde"), Some(&1));
         assert!(!r1.loop_cold_mnemonics.contains_key("Pushad"));
         assert_eq!(r1.cold_mnemonics.get("Pushad"), Some(&1));
         assert_eq!(r1.cold_mnemonics.get("Popad"), Some(&1));
@@ -825,7 +825,7 @@ mod tests {
         assert_eq!(agg.routines_with_loop_cold_ops, 1);
         assert_eq!(agg.routines_with_traps, 1);
         assert_eq!(agg.routines_with_jit_compile_error, 0);
-        assert_eq!(agg.top_loop_cold_mnemonics, vec![("Cdq".to_string(), 1)]);
+        assert_eq!(agg.top_loop_cold_mnemonics, vec![("Cwde".to_string(), 1)]);
         assert_eq!(agg.top_traps.len(), 1);
     }
 }
