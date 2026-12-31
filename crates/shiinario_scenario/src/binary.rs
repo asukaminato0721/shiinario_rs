@@ -2863,13 +2863,7 @@ impl BinaryVm {
         Ok(())
     }
 
-    fn sort_memory(
-        &mut self,
-        base: u32,
-        count: usize,
-        elem_size: usize,
-        task: u32,
-    ) -> Result<()> {
+    fn sort_memory(&mut self, base: u32, count: usize, elem_size: usize, task: u32) -> Result<()> {
         if count < 2 || elem_size == 0 {
             return Ok(());
         }

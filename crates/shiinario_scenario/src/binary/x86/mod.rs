@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use ir::{
     AddSubOp, AluOp, BlockId, ColdOp, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
-    LoopKind, MicroOp, MmxExtraOp, Operand, RegSlot, RegView, ShiftOp, StringOp, Terminator,
-    XmmOp, XmmOperand,
+    LoopKind, MicroOp, MmxExtraOp, Operand, RegSlot, RegView, ShiftOp, StringOp, Terminator, XmmOp,
+    XmmOperand,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use jit::{JitOutcome, JitRegion};
@@ -1984,7 +1984,9 @@ fn eval_xmm_op(op: XmmOp, a: u128, b: u128) -> u128 {
         XmmOp::Pcmpeqb => {
             let ab = a.to_le_bytes();
             let bb = b.to_le_bytes();
-            u128::from_le_bytes(std::array::from_fn(|i| if ab[i] == bb[i] { 0xff } else { 0 }))
+            u128::from_le_bytes(std::array::from_fn(
+                |i| if ab[i] == bb[i] { 0xff } else { 0 },
+            ))
         }
         XmmOp::Pcmpgtw => {
             let la = xmm_u16_lanes(a);
@@ -2047,7 +2049,11 @@ fn eval_xmm_op(op: XmmOp, a: u128, b: u128) -> u128 {
             let la = xmm_u16_lanes(a);
             let lb = xmm_u16_lanes(b);
             u128::from_le_bytes(std::array::from_fn(|i| {
-                let signed = if i < 8 { la[i] as i16 } else { lb[i - 8] as i16 };
+                let signed = if i < 8 {
+                    la[i] as i16
+                } else {
+                    lb[i - 8] as i16
+                };
                 signed.clamp(0, 255) as u8
             }))
         }
@@ -2055,7 +2061,11 @@ fn eval_xmm_op(op: XmmOp, a: u128, b: u128) -> u128 {
             let la = xmm_u16_lanes(a);
             let lb = xmm_u16_lanes(b);
             u128::from_le_bytes(std::array::from_fn(|i| {
-                let signed = if i < 8 { la[i] as i16 } else { lb[i - 8] as i16 };
+                let signed = if i < 8 {
+                    la[i] as i16
+                } else {
+                    lb[i - 8] as i16
+                };
                 signed.clamp(-128, 127) as i8 as u8
             }))
         }
@@ -2063,7 +2073,11 @@ fn eval_xmm_op(op: XmmOp, a: u128, b: u128) -> u128 {
             let la = xmm_u32_lanes(a);
             let lb = xmm_u32_lanes(b);
             xmm_from_u16_lanes(std::array::from_fn(|i| {
-                let signed = if i < 4 { la[i] as i32 } else { lb[i - 4] as i32 };
+                let signed = if i < 4 {
+                    la[i] as i32
+                } else {
+                    lb[i - 4] as i32
+                };
                 signed.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16
             }))
         }
