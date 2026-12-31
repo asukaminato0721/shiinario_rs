@@ -19,6 +19,8 @@ extern "C" {
     fn mkdir(path: &str) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = shiinarioRemove)]
     fn remove(path: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = shiinarioRename)]
+    fn rename_path(from: &str, to: &str) -> Result<(), JsValue>;
 }
 fn error(value: JsValue) -> io::Error {
     let text = value.as_string().unwrap_or_else(|| format!("{value:?}"));
@@ -154,6 +156,9 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
 }
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     remove(name(path.as_ref())?).map_err(error)
+}
+pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    rename_path(name(from.as_ref())?, name(to.as_ref())?).map_err(error)
 }
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
     write_bytes(name(path.as_ref())?, bytes).map_err(error)

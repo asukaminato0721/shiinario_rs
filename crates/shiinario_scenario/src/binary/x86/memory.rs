@@ -492,7 +492,6 @@ impl<'a> Memory<'a> {
         let (id, offset) = self.locate_slow(address, len)?;
         let was_owned = self.segments[id.0].storage.is_owned();
         let segment = &mut self.segments[id.0];
-        let seg_len = segment.storage.len();
         let bytes = segment.storage.make_owned();
         bytes[offset..offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
         let executable = segment.executable;
@@ -505,6 +504,7 @@ impl<'a> Memory<'a> {
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 DirtyPolicy::PromoteWholeVm => {
                     if matches!(segment.backing, Backing::Vm) {
+                        let seg_len = segment.storage.len();
                         segment.mark_dirty(0, seg_len);
                     } else {
                         segment.mark_dirty(offset, len);

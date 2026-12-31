@@ -72,6 +72,10 @@ test('installs the browser imports used by Rust', () => {
   imports.shiinarioRemove('save/slot.dat');
   assert.deepEqual(JSON.parse(imports.shiinarioList('save')), []);
   assert.throws(() => imports.shiinarioStat('save/slot.dat'), /NotFound/);
+  imports.shiinarioWrite('save/a.dat', new Uint8Array([9]));
+  imports.shiinarioRename('save/a.dat', 'save/b.dat');
+  assert.deepEqual(JSON.parse(imports.shiinarioList('save')), ['b.dat']);
+  assert.deepEqual(imports.shiinarioRead('save/b.dat', 0, 1), new Uint8Array([9]));
 });
 
 test('deletion persists for original files and saved files and permits recreation', () => {
@@ -105,4 +109,27 @@ test('failed deletion persistence keeps the file visible', () => {
   assert.deepEqual(fs.list('.'), ['slot.dat']);
   assert.deepEqual(fs.read('slot.dat', 0, 2), new Uint8Array([1, 2]));
   assert.throws(() => fs.remove('../slot.dat'), /Invalid path/);
+});
+
+test('rename moves files atomically and persists across reloads', () => {
+  const entries = [['save/orig.dat', new Uint8Array([4, 5])]];
+  let snapshot;
+  let fail = false;
+  const fs = new DirectoryFs(entries, undefined, files => {
+    if (fail) throw new Error('Disk full');
+    snapshot = structuredClone(files);
+  });
+  fs.rename('save/orig.dat', 'save/moved.dat');
+  assert.throws(() => fs.stat('save/orig.dat'), /NotFound/);
+  assert.deepEqual(fs.read('save/moved.dat', 0, 4), new Uint8Array([4, 5]));
+  fs.rename('save/moved.dat', 'save/moved.dat');
+  assert.deepEqual(fs.read('save/moved.dat', 0, 4), new Uint8Array([4, 5]));
+  assert.throws(() => fs.rename('save', 'save2'), /directory/);
+  assert.throws(() => fs.rename('save/moved.dat', 'save'), /directory/);
+  fail = true;
+  assert.throws(() => fs.rename('save/moved.dat', 'save/again.dat'), /Disk full/);
+  assert.deepEqual(fs.list('save'), ['moved.dat']);
+  const restored = new DirectoryFs(entries, undefined, () => {}, snapshot);
+  assert.deepEqual(restored.list('save'), ['moved.dat']);
+  assert.deepEqual(restored.read('save/moved.dat', 0, 4), new Uint8Array([4, 5]));
 });

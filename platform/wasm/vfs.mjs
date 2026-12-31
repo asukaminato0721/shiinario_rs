@@ -57,17 +57,21 @@ export class DirectoryFs {
     if (node === null) throw new Error('Cannot read a directory');
     return node instanceof Uint8Array ? node.slice(offset, offset + length) : this.readBlob(node.slice(offset, offset + length));
   }
-  commit(path, value) {
-    const key = normalize(path);
-    const parent = key.split('/').slice(0, -1).join('/');
-    if (!key || this.node(parent) !== null) throw new Error('NotFound: parent directory');
+  commitAll(updates) {
     const next = new Map(this.overlay);
-    next.set(key, value);
+    for (const [key, value] of updates) {
+      const parent = key.split('/').slice(0, -1).join('/');
+      if (!key || this.node(parent) !== null) throw new Error('NotFound: parent directory');
+      next.set(key, value);
+    }
     let size = 0;
     for (const data of next.values()) size += data?.length ?? 0;
     if (size > 64 * 1024 * 1024) throw new Error('Save data exceeds 64 MiB');
     this.persist([...next].map(([name, data]) => [name, data === null || data === false ? data : Array.from(data)]));
     this.overlay = next;
+  }
+  commit(path, value) {
+    this.commitAll([[normalize(path), value]]);
   }
   write(path, data) {
     const key = normalize(path);
@@ -86,6 +90,19 @@ export class DirectoryFs {
     if (this.node(key) === null) throw new Error('Cannot delete a directory');
     this.commit(key, false);
   }
+  rename(from, to) {
+    const src = normalize(from);
+    const dst = normalize(to);
+    const node = this.node(src);
+    if (node === null) throw new Error('Cannot rename a directory');
+    const current = this.overlay.has(dst) ? this.overlay.get(dst) : this.nodes.get(dst);
+    if (current === null) throw new Error('Cannot overwrite a directory');
+    if (src === dst) return;
+    const length = node.size ?? node.length;
+    if (length > 16 * 1024 * 1024) throw new Error('File write exceeds 16 MiB');
+    const data = node instanceof Uint8Array ? new Uint8Array(node) : this.readBlob(node.slice(0, length));
+    this.commitAll([[dst, data], [src, false]]);
+  }
   install(target = globalThis) {
     target.shiinarioStat = p => JSON.stringify(this.stat(p));
     target.shiinarioList = p => JSON.stringify(this.list(p));
@@ -93,6 +110,7 @@ export class DirectoryFs {
     target.shiinarioWrite = (p, bytes) => this.write(p, bytes);
     target.shiinarioMkdir = p => this.mkdir(p);
     target.shiinarioRemove = p => this.remove(p);
+    target.shiinarioRename = (from, to) => this.rename(from, to);
   }
 }
 
