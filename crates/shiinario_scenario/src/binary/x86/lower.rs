@@ -825,6 +825,12 @@ fn lower_step(i: &Instruction, cold: &mut Vec<ColdOp>) -> LoweredStep {
             writes_flags: 0,
             may_write_mem: false,
         }),
+        Cpuid => Ok(LoweredStep {
+            op: push_cold(cold, ColdOp::Cpuid),
+            reads_flags: 0,
+            writes_flags: 0,
+            may_write_mem: false,
+        }),
         Mul | Imul => {
             let signed = m == Imul;
             let (dst, lhs, rhs, width) = if i.op_count() == 1 {

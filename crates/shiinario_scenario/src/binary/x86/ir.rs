@@ -571,6 +571,7 @@ pub(super) enum ColdOp {
     Cwde,
     Cwd,
     Cbw,
+    Cpuid,
     Mul {
         signed: bool,
         dst: Option<Operand>,

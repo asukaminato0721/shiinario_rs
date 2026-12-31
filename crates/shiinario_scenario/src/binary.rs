@@ -2256,7 +2256,7 @@ impl BinaryVm {
                 // local or global matches. v2.47's 4352c0 does not. Indirect
                 // destinations still require an existing pointer variable.
                 if tag & 0x7f == 0x12
-                    && self.version == EngineVersion::V2_36
+                    && (self.version == EngineVersion::V2_36 || name.starts_with(b".."))
                     && self.find_named_address(&name).is_none()
                 {
                     let mut key = [0; 32];
@@ -2480,6 +2480,9 @@ impl BinaryVm {
                 .any(|scope| scope.names.iter().any(|n| n == name))
         {
             return Ok(self.named_scopes.len() as u32);
+        }
+        if name.starts_with(b"..") && self.find_named_address(name).is_none() {
+            return Ok(0);
         }
         let address = self.named_address(name)?;
         Ok(u32::from_le_bytes(
@@ -3110,6 +3113,10 @@ impl BinaryVm {
                 ensure!(scan < 256, "keyboard scan code out of bounds");
                 response_destination = Some(self.destination(&mut cursor)?);
                 request = Some(PlatformRequest::ReadRepeatedScanKey { scan });
+            },
+            0x0410 => scan::Layout::Operands(1) => {
+                // Report scan-code mode (GetKeyboardState = 0) matching 0x03ec.
+                writes.push((self.destination(&mut cursor)?, 0));
             },
             0x0459 => scan::Layout::Operands(1) => {
                 // v2.48 41db20 -> 40d590 returns the three mapped button bits.

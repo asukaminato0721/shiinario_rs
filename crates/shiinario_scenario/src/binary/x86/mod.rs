@@ -1221,6 +1221,13 @@ impl CpuState {
                     };
                 Ok(())
             }
+            ColdOp::Cpuid => {
+                // Report no host SIMD/vendor flags so embedded snippets select their scalar path.
+                for slot in [RegSlot::EAX, RegSlot::EBX, RegSlot::ECX, RegSlot::EDX] {
+                    self.regs[slot.index()] = 0;
+                }
+                Ok(())
+            }
             ColdOp::Cwde => {
                 self.regs[RegSlot::EAX.index()] =
                     (self.regs[RegSlot::EAX.index()] as i16 as i32) as u32;
