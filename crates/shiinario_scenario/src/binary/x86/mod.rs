@@ -15,7 +15,8 @@ use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use ir::{
     AddSubOp, AluOp, BlockId, ColdOp, CompiledBlock, Cond, HotBinOp, HotShiftOp, IntWidth, LogicOp,
-    LoopKind, MicroOp, Operand, RegSlot, RegView, ShiftOp, StringOp, Terminator,
+    LoopKind, MicroOp, MmxExtraOp, Operand, RegSlot, RegView, ShiftOp, StringOp, Terminator,
+    XmmOp, XmmOperand,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use jit::{JitOutcome, JitRegion};
@@ -496,6 +497,7 @@ struct CpuState {
     /// Registers 0..8 are EAX..EDI; slot 8 is invariant 0 for branchless `MemAddr`.
     regs: [u32; 9],
     mmx: [u64; 8],
+    xmm: [u128; 8],
     flags: FlagState,
     df: bool,
     extra_flags: u32,
@@ -507,6 +509,7 @@ impl CpuState {
         Self {
             regs: [0; 9],
             mmx: [0; 8],
+            xmm: [0; 8],
             flags: FlagState::Materialized(0),
             df: false,
             extra_flags: 0x202,
@@ -1235,6 +1238,31 @@ impl CpuState {
                 self.regs[RegSlot::EDX.index()] = edx;
                 Ok(())
             }
+            ColdOp::Setcc { cond, dst } => {
+                let bit = u64::from(self.flags.eval_cond(cond, &self.regs));
+                self.write_op(memory, dst, bit)
+            }
+            ColdOp::Bsr { dst, src, width } => {
+                let value = (self.read_op(memory, src)? as u32) & width.mask32();
+                let mut flag_bits = self.flags.materialize();
+                if value == 0 {
+                    flag_bits |= ZF;
+                    self.flags = FlagState::Materialized(flag_bits);
+                    Ok(())
+                } else {
+                    flag_bits &= !ZF;
+                    self.flags = FlagState::Materialized(flag_bits);
+                    let index = 31 - value.leading_zeros();
+                    self.write_op(memory, dst, u64::from(index))
+                }
+            }
+            ColdOp::MmxExtra { op, dst, src } => {
+                let a = self.mmx[dst.index()];
+                let b = self.read_op(memory, src)?;
+                self.mmx[dst.index()] = eval_mmx_extra(op, a, b);
+                Ok(())
+            }
+            ColdOp::Xmm { op, dst, src } => self.exec_xmm(op, dst, src, memory),
             ColdOp::Cwde => {
                 self.regs[RegSlot::EAX.index()] =
                     (self.regs[RegSlot::EAX.index()] as i16 as i32) as u32;
@@ -1291,6 +1319,112 @@ impl CpuState {
                 repeated,
             } => self.exec_string(op, width, repeated, memory),
             ColdOp::Trap(ref msg) => bail!("{msg}"),
+        }
+    }
+
+    fn exec_xmm(
+        &mut self,
+        op: XmmOp,
+        dst: XmmOperand,
+        src: XmmOperand,
+        memory: &mut Memory<'_>,
+    ) -> Result<()> {
+        match op {
+            XmmOp::Mov128 => {
+                let value = self.read_xmm_operand(memory, src)?;
+                self.write_xmm_operand(memory, dst, value)
+            }
+            XmmOp::Movd => match (dst, src) {
+                (XmmOperand::Xmm(slot), XmmOperand::Reg32(reg)) => {
+                    self.xmm[slot.index()] = u128::from(self.regs[reg.index()]);
+                    Ok(())
+                }
+                (XmmOperand::Xmm(slot), XmmOperand::Mem32(addr)) => {
+                    self.xmm[slot.index()] =
+                        u128::from(memory.read_u32(addr.evaluate(&self.regs))?);
+                    Ok(())
+                }
+                (XmmOperand::Reg32(reg), XmmOperand::Xmm(slot)) => {
+                    self.regs[reg.index()] = self.xmm[slot.index()] as u32;
+                    Ok(())
+                }
+                (XmmOperand::Mem32(addr), XmmOperand::Xmm(slot)) => {
+                    memory.write_u32(addr.evaluate(&self.regs), self.xmm[slot.index()] as u32)
+                }
+                _ => bail!("unsupported native x86 MOVD operand combination"),
+            },
+            XmmOp::Movq => match (dst, src) {
+                (XmmOperand::Xmm(slot), XmmOperand::Xmm(src_slot)) => {
+                    self.xmm[slot.index()] = u128::from(self.xmm[src_slot.index()] as u64);
+                    Ok(())
+                }
+                (XmmOperand::Xmm(slot), XmmOperand::Mem64(addr)) => {
+                    self.xmm[slot.index()] =
+                        u128::from(memory.read_u64(addr.evaluate(&self.regs))?);
+                    Ok(())
+                }
+                (XmmOperand::Mem64(addr), XmmOperand::Xmm(slot)) => {
+                    memory.write_u64(addr.evaluate(&self.regs), self.xmm[slot.index()] as u64)
+                }
+                _ => bail!("unsupported native x86 MOVQ operand combination"),
+            },
+            other => {
+                let XmmOperand::Xmm(dst_slot) = dst else {
+                    bail!("unsupported native x86 XMM destination");
+                };
+                let a = self.xmm[dst_slot.index()];
+                let b = self.read_xmm_operand(memory, src)?;
+                self.xmm[dst_slot.index()] = eval_xmm_op(other, a, b);
+                Ok(())
+            }
+        }
+    }
+
+    fn read_xmm_operand(&self, memory: &mut Memory<'_>, op: XmmOperand) -> Result<u128> {
+        match op {
+            XmmOperand::Xmm(slot) => Ok(self.xmm[slot.index()]),
+            XmmOperand::Mem128(addr) => {
+                let base = addr.evaluate(&self.regs);
+                let hi_addr = base
+                    .checked_add(8)
+                    .context("native x86 128-bit memory address overflow")?;
+                let lo = memory.read_u64(base)?;
+                let hi = memory.read_u64(hi_addr)?;
+                Ok(u128::from(lo) | (u128::from(hi) << 64))
+            }
+            XmmOperand::Mem64(addr) => Ok(u128::from(memory.read_u64(addr.evaluate(&self.regs))?)),
+            XmmOperand::Mem32(addr) => Ok(u128::from(memory.read_u32(addr.evaluate(&self.regs))?)),
+            XmmOperand::Reg32(slot) => Ok(u128::from(self.regs[slot.index()])),
+            XmmOperand::Imm(imm) => Ok(u128::from(imm)),
+        }
+    }
+
+    fn write_xmm_operand(
+        &mut self,
+        memory: &mut Memory<'_>,
+        op: XmmOperand,
+        value: u128,
+    ) -> Result<()> {
+        match op {
+            XmmOperand::Xmm(slot) => {
+                self.xmm[slot.index()] = value;
+                Ok(())
+            }
+            XmmOperand::Mem128(addr) => {
+                let base = addr.evaluate(&self.regs);
+                let hi_addr = base
+                    .checked_add(8)
+                    .context("native x86 128-bit memory address overflow")?;
+                memory.write_u64(base, value as u64)?;
+                memory.write_u64(hi_addr, (value >> 64) as u64)
+            }
+            XmmOperand::Mem64(addr) => memory.write_u64(addr.evaluate(&self.regs), value as u64),
+            XmmOperand::Mem32(addr) => memory.write_u32(addr.evaluate(&self.regs), value as u32),
+            XmmOperand::Reg32(slot) => {
+                self.regs[slot.index()] = value as u32;
+                Ok(())
+            }
+            XmmOperand::Imm(_) => bail!("unsupported native x86 XMM immediate destination"),
         }
     }
 
@@ -1633,6 +1767,366 @@ impl CpuState {
             }
         }
         Ok(())
+    }
+}
+
+fn eval_mmx_extra(op: MmxExtraOp, a: u64, b: u64) -> u64 {
+    match op {
+        MmxExtraOp::Pcmpeqb => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            let out = std::array::from_fn(|i| if ab[i] == bb[i] { 0xff } else { 0 });
+            u64::from_le_bytes(out)
+        }
+        MmxExtraOp::Pcmpgtw => {
+            let mut out = [0u8; 8];
+            for i in 0..4 {
+                let lhs = i16::from_le_bytes([a.to_le_bytes()[2 * i], a.to_le_bytes()[2 * i + 1]]);
+                let rhs = i16::from_le_bytes([b.to_le_bytes()[2 * i], b.to_le_bytes()[2 * i + 1]]);
+                let mask: u16 = if lhs > rhs { 0xffff } else { 0 };
+                out[2 * i..2 * i + 2].copy_from_slice(&mask.to_le_bytes());
+            }
+            u64::from_le_bytes(out)
+        }
+        MmxExtraOp::Pmaddwd => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            let mut out = [0u8; 8];
+            for i in 0..2 {
+                let a0 = i32::from(i16::from_le_bytes([ab[4 * i], ab[4 * i + 1]]));
+                let b0 = i32::from(i16::from_le_bytes([bb[4 * i], bb[4 * i + 1]]));
+                let a1 = i32::from(i16::from_le_bytes([ab[4 * i + 2], ab[4 * i + 3]]));
+                let b1 = i32::from(i16::from_le_bytes([bb[4 * i + 2], bb[4 * i + 3]]));
+                let sum = a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1));
+                out[4 * i..4 * i + 4].copy_from_slice(&sum.to_le_bytes());
+            }
+            u64::from_le_bytes(out)
+        }
+    }
+}
+
+fn xmm_f32_lanes(v: u128) -> [f32; 4] {
+    let bytes = v.to_le_bytes();
+    std::array::from_fn(|i| {
+        f32::from_le_bytes([
+            bytes[4 * i],
+            bytes[4 * i + 1],
+            bytes[4 * i + 2],
+            bytes[4 * i + 3],
+        ])
+    })
+}
+
+fn xmm_from_f32_lanes(lanes: [f32; 4]) -> u128 {
+    let mut out = [0u8; 16];
+    for (i, lane) in lanes.into_iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&lane.to_le_bytes());
+    }
+    u128::from_le_bytes(out)
+}
+
+fn xmm_u16_lanes(v: u128) -> [u16; 8] {
+    let bytes = v.to_le_bytes();
+    std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]))
+}
+
+fn xmm_from_u16_lanes(lanes: [u16; 8]) -> u128 {
+    let mut out = [0u8; 16];
+    for (i, lane) in lanes.into_iter().enumerate() {
+        out[2 * i..2 * i + 2].copy_from_slice(&lane.to_le_bytes());
+    }
+    u128::from_le_bytes(out)
+}
+
+fn xmm_u32_lanes(v: u128) -> [u32; 4] {
+    let bytes = v.to_le_bytes();
+    std::array::from_fn(|i| {
+        u32::from_le_bytes([
+            bytes[4 * i],
+            bytes[4 * i + 1],
+            bytes[4 * i + 2],
+            bytes[4 * i + 3],
+        ])
+    })
+}
+
+fn xmm_from_u32_lanes(lanes: [u32; 4]) -> u128 {
+    let mut out = [0u8; 16];
+    for (i, lane) in lanes.into_iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&lane.to_le_bytes());
+    }
+    u128::from_le_bytes(out)
+}
+
+fn xmm_u64_lanes(v: u128) -> [u64; 2] {
+    [v as u64, (v >> 64) as u64]
+}
+
+fn xmm_from_u64_lanes(lanes: [u64; 2]) -> u128 {
+    u128::from(lanes[0]) | (u128::from(lanes[1]) << 64)
+}
+
+fn f32_to_i32_sse(value: f32) -> i32 {
+    if value.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&value) {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+fn eval_xmm_op(op: XmmOp, a: u128, b: u128) -> u128 {
+    match op {
+        XmmOp::Mov128 | XmmOp::Movd | XmmOp::Movq => b,
+        XmmOp::Addps => {
+            let la = xmm_f32_lanes(a);
+            let lb = xmm_f32_lanes(b);
+            xmm_from_f32_lanes(std::array::from_fn(|i| la[i] + lb[i]))
+        }
+        XmmOp::Subps => {
+            let la = xmm_f32_lanes(a);
+            let lb = xmm_f32_lanes(b);
+            xmm_from_f32_lanes(std::array::from_fn(|i| la[i] - lb[i]))
+        }
+        XmmOp::Mulps => {
+            let la = xmm_f32_lanes(a);
+            let lb = xmm_f32_lanes(b);
+            xmm_from_f32_lanes(std::array::from_fn(|i| la[i] * lb[i]))
+        }
+        XmmOp::Divps => {
+            let la = xmm_f32_lanes(a);
+            let lb = xmm_f32_lanes(b);
+            xmm_from_f32_lanes(std::array::from_fn(|i| la[i] / lb[i]))
+        }
+        XmmOp::Rcpps => {
+            let lb = xmm_f32_lanes(b);
+            xmm_from_f32_lanes(std::array::from_fn(|i| 1.0_f32 / lb[i]))
+        }
+        XmmOp::Cvtdq2ps => {
+            let lb = xmm_u32_lanes(b);
+            xmm_from_f32_lanes(std::array::from_fn(|i| (lb[i] as i32) as f32))
+        }
+        XmmOp::Cvtps2dq => {
+            let lb = xmm_f32_lanes(b);
+            xmm_from_u32_lanes(std::array::from_fn(|i| {
+                f32_to_i32_sse(lb[i].round_ties_even()) as u32
+            }))
+        }
+        XmmOp::Cvttps2dq => {
+            let lb = xmm_f32_lanes(b);
+            xmm_from_u32_lanes(std::array::from_fn(|i| {
+                f32_to_i32_sse(lb[i].trunc()) as u32
+            }))
+        }
+        XmmOp::Pxor => a ^ b,
+        XmmOp::Por => a | b,
+        XmmOp::Pand => a & b,
+        XmmOp::Pandn => (!a) & b,
+        XmmOp::Paddb => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            u128::from_le_bytes(std::array::from_fn(|i| ab[i].wrapping_add(bb[i])))
+        }
+        XmmOp::Paddw => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| la[i].wrapping_add(lb[i])))
+        }
+        XmmOp::Paddd => {
+            let la = xmm_u32_lanes(a);
+            let lb = xmm_u32_lanes(b);
+            xmm_from_u32_lanes(std::array::from_fn(|i| la[i].wrapping_add(lb[i])))
+        }
+        XmmOp::Psubb => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            u128::from_le_bytes(std::array::from_fn(|i| ab[i].wrapping_sub(bb[i])))
+        }
+        XmmOp::Psubw => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| la[i].wrapping_sub(lb[i])))
+        }
+        XmmOp::Psubd => {
+            let la = xmm_u32_lanes(a);
+            let lb = xmm_u32_lanes(b);
+            xmm_from_u32_lanes(std::array::from_fn(|i| la[i].wrapping_sub(lb[i])))
+        }
+        XmmOp::Pmullw => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                ((la[i] as i16).wrapping_mul(lb[i] as i16)) as u16
+            }))
+        }
+        XmmOp::Pmulhw => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                ((i32::from(la[i] as i16) * i32::from(lb[i] as i16)) >> 16) as u16
+            }))
+        }
+        XmmOp::Pmulhuw => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                ((u32::from(la[i]) * u32::from(lb[i])) >> 16) as u16
+            }))
+        }
+        XmmOp::Pmaddwd => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u32_lanes(std::array::from_fn(|i| {
+                let p0 = i32::from(la[2 * i] as i16) * i32::from(lb[2 * i] as i16);
+                let p1 = i32::from(la[2 * i + 1] as i16) * i32::from(lb[2 * i + 1] as i16);
+                p0.wrapping_add(p1) as u32
+            }))
+        }
+        XmmOp::Pcmpeqb => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            u128::from_le_bytes(std::array::from_fn(|i| if ab[i] == bb[i] { 0xff } else { 0 }))
+        }
+        XmmOp::Pcmpgtw => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                if (la[i] as i16) > (lb[i] as i16) {
+                    0xffff
+                } else {
+                    0
+                }
+            }))
+        }
+        XmmOp::Punpcklbw => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            u128::from_le_bytes(std::array::from_fn(|i| {
+                if i % 2 == 0 { ab[i / 2] } else { bb[i / 2] }
+            }))
+        }
+        XmmOp::Punpckhbw => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            u128::from_le_bytes(std::array::from_fn(|i| {
+                if i % 2 == 0 {
+                    ab[8 + i / 2]
+                } else {
+                    bb[8 + i / 2]
+                }
+            }))
+        }
+        XmmOp::Punpcklwd => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                if i % 2 == 0 { la[i / 2] } else { lb[i / 2] }
+            }))
+        }
+        XmmOp::Punpckhwd => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                if i % 2 == 0 {
+                    la[4 + i / 2]
+                } else {
+                    lb[4 + i / 2]
+                }
+            }))
+        }
+        XmmOp::Punpckldq => {
+            let la = xmm_u32_lanes(a);
+            let lb = xmm_u32_lanes(b);
+            xmm_from_u32_lanes([la[0], lb[0], la[1], lb[1]])
+        }
+        XmmOp::Punpckhdq => {
+            let la = xmm_u32_lanes(a);
+            let lb = xmm_u32_lanes(b);
+            xmm_from_u32_lanes([la[2], lb[2], la[3], lb[3]])
+        }
+        XmmOp::Packuswb => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            u128::from_le_bytes(std::array::from_fn(|i| {
+                let signed = if i < 8 { la[i] as i16 } else { lb[i - 8] as i16 };
+                signed.clamp(0, 255) as u8
+            }))
+        }
+        XmmOp::Packsswb => {
+            let la = xmm_u16_lanes(a);
+            let lb = xmm_u16_lanes(b);
+            u128::from_le_bytes(std::array::from_fn(|i| {
+                let signed = if i < 8 { la[i] as i16 } else { lb[i - 8] as i16 };
+                signed.clamp(-128, 127) as i8 as u8
+            }))
+        }
+        XmmOp::Packssdw => {
+            let la = xmm_u32_lanes(a);
+            let lb = xmm_u32_lanes(b);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                let signed = if i < 4 { la[i] as i32 } else { lb[i - 4] as i32 };
+                signed.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16
+            }))
+        }
+        XmmOp::Psrlw => {
+            let count = b as u64;
+            let la = xmm_u16_lanes(a);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                if count >= 16 { 0 } else { la[i] >> count }
+            }))
+        }
+        XmmOp::Psrld => {
+            let count = b as u64;
+            let la = xmm_u32_lanes(a);
+            xmm_from_u32_lanes(std::array::from_fn(|i| {
+                if count >= 32 { 0 } else { la[i] >> count }
+            }))
+        }
+        XmmOp::Psrlq => {
+            let count = b as u64;
+            let la = xmm_u64_lanes(a);
+            xmm_from_u64_lanes(std::array::from_fn(|i| {
+                if count >= 64 { 0 } else { la[i] >> count }
+            }))
+        }
+        XmmOp::Psllw => {
+            let count = b as u64;
+            let la = xmm_u16_lanes(a);
+            xmm_from_u16_lanes(std::array::from_fn(|i| {
+                if count >= 16 { 0 } else { la[i] << count }
+            }))
+        }
+        XmmOp::Pslld => {
+            let count = b as u64;
+            let la = xmm_u32_lanes(a);
+            xmm_from_u32_lanes(std::array::from_fn(|i| {
+                if count >= 32 { 0 } else { la[i] << count }
+            }))
+        }
+        XmmOp::Psllq => {
+            let count = b as u64;
+            let la = xmm_u64_lanes(a);
+            xmm_from_u64_lanes(std::array::from_fn(|i| {
+                if count >= 64 { 0 } else { la[i] << count }
+            }))
+        }
+        XmmOp::Psraw => {
+            let count = (b as u64).min(15) as u32;
+            let la = xmm_u16_lanes(a);
+            xmm_from_u16_lanes(std::array::from_fn(|i| ((la[i] as i16) >> count) as u16))
+        }
+        XmmOp::Psrad => {
+            let count = (b as u64).min(31) as u32;
+            let la = xmm_u32_lanes(a);
+            xmm_from_u32_lanes(std::array::from_fn(|i| ((la[i] as i32) >> count) as u32))
+        }
+        XmmOp::Pslldq => {
+            let bytes = (b as u64).min(16) as u32;
+            if bytes >= 16 { 0 } else { a << (bytes * 8) }
+        }
+        XmmOp::Psrldq => {
+            let bytes = (b as u64).min(16) as u32;
+            if bytes >= 16 { 0 } else { a >> (bytes * 8) }
+        }
     }
 }
 
