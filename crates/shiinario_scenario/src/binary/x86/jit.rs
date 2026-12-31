@@ -1,5 +1,7 @@
 //! W^X executable code buffer, JIT execution context, and FFI slow-path helpers.
-use super::ir::{BlockId, ColdOp, CompiledBlock, IntWidth, MicroOp, RegSlot, ShiftOp};
+use super::ir::{
+    BlockId, ColdOp, CompiledBlock, IntWidth, MicroOp, Operand, RegSlot, ShiftOp, Terminator,
+};
 use super::memory::{JitTlbEntry, Memory, Width};
 use super::{AF, CF, CpuState, FlagState, OF, STEP_LIMIT, zsp_bits};
 use dynasmrt::{AssemblyOffset, ExecutableBuffer};
@@ -13,11 +15,13 @@ pub(super) const STATUS_SMC: u32 = 3;
 pub(super) const STATUS_STEP_LIMIT: u32 = 4;
 pub(super) const STATUS_ERROR: u32 = 5;
 
-/// ABI-stable execution context passed to JIT-compiled regions in `RBX`.
-#[repr(C)]
+/// ABI-stable execution context passed to JIT-compiled regions in `RBX` (x86-64) / `X27` (AArch64).
+#[repr(C, align(16))]
 pub(super) struct JitContext<'a, 'b> {
     pub regs: [u32; 8],
     pub mmx: [u64; 8],
+    pub xmm: [[u64; 2]; 8],
+    pub xmm_scratch: [u64; 2],
     pub eflags: u32,
     pub status: u32,
     pub steps_remaining: i64,
@@ -34,11 +38,25 @@ pub(super) struct JitContext<'a, 'b> {
 
 pub(super) const OFF_REGS: i32 = offset_of!(JitContext<'_, '_>, regs) as i32;
 pub(super) const OFF_MMX: i32 = offset_of!(JitContext<'_, '_>, mmx) as i32;
+pub(super) const OFF_XMM: i32 = offset_of!(JitContext<'_, '_>, xmm) as i32;
+pub(super) const OFF_XMM_SCRATCH: i32 = offset_of!(JitContext<'_, '_>, xmm_scratch) as i32;
 pub(super) const OFF_EFLAGS: i32 = offset_of!(JitContext<'_, '_>, eflags) as i32;
 pub(super) const OFF_STATUS: i32 = offset_of!(JitContext<'_, '_>, status) as i32;
 pub(super) const OFF_STEPS: i32 = offset_of!(JitContext<'_, '_>, steps_remaining) as i32;
 pub(super) const OFF_EXIT_IP: i32 = offset_of!(JitContext<'_, '_>, exit_ip) as i32;
 pub(super) const OFF_TLB: i32 = offset_of!(JitContext<'_, '_>, tlb) as i32;
+
+const _: () = assert!(OFF_XMM % 16 == 0 && OFF_XMM_SCRATCH % 16 == 0);
+
+#[inline(always)]
+fn xmm_to_u64_pairs(src: &[u128; 8]) -> [[u64; 2]; 8] {
+    std::array::from_fn(|i| [src[i] as u64, (src[i] >> 64) as u64])
+}
+
+#[inline(always)]
+fn xmm_from_u64_pairs(src: &[[u64; 2]; 8]) -> [u128; 8] {
+    std::array::from_fn(|i| u128::from(src[i][0]) | (u128::from(src[i][1]) << 64))
+}
 
 pub(super) type JitEntryFn = unsafe extern "C" fn(*mut JitContext<'_, '_>);
 
@@ -127,20 +145,108 @@ pub(super) fn block_may_read_entry_flags(block: &CompiledBlock) -> bool {
     true
 }
 
+#[inline(always)]
+fn operand_is_mmx(op: Operand) -> bool {
+    matches!(op, Operand::Mmx(_))
+}
+
+fn cold_op_uses_mmx(op: &ColdOp) -> bool {
+    match *op {
+        ColdOp::Mov { dst, src, .. }
+        | ColdOp::Movsx { dst, src, .. }
+        | ColdOp::Alu { dst, src, .. }
+        | ColdOp::Logic { dst, src, .. }
+        | ColdOp::Bsr { dst, src, .. } => operand_is_mmx(dst) || operand_is_mmx(src),
+        ColdOp::Xchg { a, b } => operand_is_mmx(a) || operand_is_mmx(b),
+        ColdOp::Lea { dst, .. }
+        | ColdOp::Pop { dst, .. }
+        | ColdOp::IncDec { dst, .. }
+        | ColdOp::Neg { dst, .. }
+        | ColdOp::Not { dst }
+        | ColdOp::Bswap { dst }
+        | ColdOp::Setcc { dst, .. } => operand_is_mmx(dst),
+        ColdOp::Push { src, .. } => operand_is_mmx(src),
+        ColdOp::Shift { dst, count, .. } => operand_is_mmx(dst) || operand_is_mmx(count),
+        ColdOp::Mul { dst, lhs, rhs, .. } => {
+            dst.is_some_and(operand_is_mmx)
+                || lhs.is_some_and(operand_is_mmx)
+                || operand_is_mmx(rhs)
+        }
+        ColdOp::Div { divisor, .. } => operand_is_mmx(divisor),
+        ColdOp::Pushfd
+        | ColdOp::Popfd
+        | ColdOp::Pushad
+        | ColdOp::Popad
+        | ColdOp::Clc
+        | ColdOp::Stc
+        | ColdOp::Cmc
+        | ColdOp::Cld
+        | ColdOp::Std
+        | ColdOp::Cdq
+        | ColdOp::Cwde
+        | ColdOp::Cwd
+        | ColdOp::Cbw
+        | ColdOp::Cpuid
+        | ColdOp::Leave
+        | ColdOp::String { .. }
+        | ColdOp::Trap(_) => false,
+    }
+}
+
+fn block_vector_usage(block: &CompiledBlock) -> (bool, bool) {
+    let mut uses_mmx = matches!(
+        block.terminator,
+        Terminator::JumpIndirect { src } | Terminator::CallIndirect { src, .. }
+            if operand_is_mmx(src)
+    );
+    let mut uses_xmm = false;
+    for &op in block.ops.iter() {
+        match op {
+            MicroOp::MovdMmR32 { .. }
+            | MicroOp::MovdR32Mm { .. }
+            | MicroOp::MovdMmMem32 { .. }
+            | MicroOp::MovdMem32Mm { .. }
+            | MicroOp::MovqMmMm { .. }
+            | MicroOp::MovqMmMem64 { .. }
+            | MicroOp::MovqMem64Mm { .. }
+            | MicroOp::SimdMmMm { .. }
+            | MicroOp::SimdMmMem { .. }
+            | MicroOp::SimdMmImm { .. } => {
+                uses_mmx = true;
+            }
+            MicroOp::Xmm(_) => {
+                uses_xmm = true;
+            }
+            MicroOp::Cold(idx) if cold_op_uses_mmx(&block.cold[idx as usize]) => {
+                uses_mmx = true;
+            }
+            _ => {}
+        }
+    }
+    (uses_mmx, uses_xmm)
+}
+
 /// Shared per-region metadata computed once before architecture-specific codegen.
 pub(super) struct RegionPlan {
     pub block_reads_flags: Vec<bool>,
     pub cold_ops: Vec<ColdOp>,
     pub cold_bases: Vec<usize>,
+    pub uses_mmx: bool,
+    pub uses_xmm: bool,
 }
 impl RegionPlan {
     pub fn build(region_blocks: &[(u32, BlockId)], all_blocks: &[CompiledBlock]) -> Self {
         let mut block_reads_flags = Vec::with_capacity(region_blocks.len());
         let mut cold_ops = Vec::new();
         let mut cold_bases = Vec::with_capacity(region_blocks.len());
+        let mut uses_mmx = false;
+        let mut uses_xmm = false;
         for &(_, id) in region_blocks {
             let block = &all_blocks[id.0 as usize];
             block_reads_flags.push(block_may_read_entry_flags(block));
+            let (b_mmx, b_xmm) = block_vector_usage(block);
+            uses_mmx |= b_mmx;
+            uses_xmm |= b_xmm;
             cold_bases.push(cold_ops.len());
             cold_ops.extend_from_slice(&block.cold);
         }
@@ -148,6 +254,8 @@ impl RegionPlan {
             block_reads_flags,
             cold_ops,
             cold_bases,
+            uses_mmx,
+            uses_xmm,
         }
     }
 }
@@ -184,6 +292,8 @@ impl JitRegion {
                 state.regs[7],
             ],
             mmx: state.mmx,
+            xmm: xmm_to_u64_pairs(&state.xmm),
+            xmm_scratch: [0; 2],
             eflags: state.flags.materialize(),
             status: STATUS_OK,
             steps_remaining: (STEP_LIMIT.saturating_sub(state.steps)) as i64,
@@ -208,6 +318,7 @@ impl JitRegion {
         state.regs[..8].copy_from_slice(&ctx.regs);
         state.regs[8] = 0;
         state.mmx = ctx.mmx;
+        state.xmm = xmm_from_u64_pairs(&ctx.xmm);
         state.flags = FlagState::Materialized(ctx.eflags);
         let remaining = ctx.steps_remaining.max(0) as u64;
         state.steps = STEP_LIMIT.saturating_sub(remaining);
@@ -299,7 +410,59 @@ pub(super) extern "C" fn helper_write(
     }
 }
 
-/// Cold instruction fallback called from JIT (all guest regs/mmx/eflags/steps synced in `ctx`).
+/// Slow-path 128-bit memory read called from JIT on TLB miss or flag-bank access.
+/// Writes the 128-bit result into `ctx.xmm_scratch`.
+pub(super) extern "C" fn helper_read128(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    addr: u64,
+    fault_ip: u64,
+    _unused: u64,
+) {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let memory = unsafe { &mut *ctx.memory };
+    match memory.read_u128(addr as u32) {
+        Ok(value) => {
+            ctx.xmm_scratch = [value as u64, (value >> 64) as u64];
+        }
+        Err(err) => {
+            ctx.status = STATUS_ERROR;
+            ctx.exit_ip = fault_ip as u32;
+            unsafe {
+                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
+            }
+        }
+    }
+}
+
+/// Slow-path 128-bit memory write called from JIT on TLB miss, CoW promotion, flag access, or SMC.
+/// Reads the 128-bit value from `ctx.xmm_scratch`.
+pub(super) extern "C" fn helper_write128(
+    ctx_ptr: *mut JitContext<'_, '_>,
+    addr: u64,
+    fault_ip: u64,
+    _unused: u64,
+) {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let memory = unsafe { &mut *ctx.memory };
+    let [lo, hi] = ctx.xmm_scratch;
+    let value = u128::from(lo) | (u128::from(hi) << 64);
+    match memory.write_u128_for_jit(addr as u32, value) {
+        Ok(()) => {
+            if memory.code_revision != ctx.code_revision {
+                ctx.status = STATUS_SMC;
+            }
+        }
+        Err(err) => {
+            ctx.status = STATUS_ERROR;
+            ctx.exit_ip = fault_ip as u32;
+            unsafe {
+                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
+            }
+        }
+    }
+}
+
+/// Cold instruction fallback called from JIT (all guest regs/mmx/xmm/eflags/steps synced in `ctx`).
 pub(super) extern "C" fn helper_cold(
     ctx_ptr: *mut JitContext<'_, '_>,
     cold_index: u64,
@@ -314,6 +477,7 @@ pub(super) extern "C" fn helper_cold(
     cpu.regs[..8].copy_from_slice(&ctx.regs);
     cpu.regs[8] = 0;
     cpu.mmx = ctx.mmx;
+    cpu.xmm = xmm_from_u64_pairs(&ctx.xmm);
     cpu.flags = FlagState::Materialized(ctx.eflags);
     let remaining = ctx.steps_remaining.max(0) as u64;
     cpu.steps = STEP_LIMIT.saturating_sub(remaining);
@@ -322,6 +486,7 @@ pub(super) extern "C" fn helper_cold(
 
     ctx.regs.copy_from_slice(&cpu.regs[..8]);
     ctx.mmx = cpu.mmx;
+    ctx.xmm = xmm_to_u64_pairs(&cpu.xmm);
     ctx.eflags = cpu.flags.materialize();
     ctx.steps_remaining = (STEP_LIMIT.saturating_sub(cpu.steps)) as i64;
 

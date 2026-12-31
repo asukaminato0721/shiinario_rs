@@ -141,6 +141,28 @@ pub(super) fn scalar(op: SimdOp, a: u64, b: u64) -> u64 {
         Pmullw => lanes(a, b, 2, u64::wrapping_mul),
         Pmulhw => lanes(a, b, 2, |a, b| ((signed(a, 2) * signed(b, 2)) >> 16) as u64),
         Pmulhuw => lanes(a, b, 2, |a, b| (a * b) >> 16),
+        Pmaddwd => {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            let mut out = [0u8; 8];
+            for i in 0..2 {
+                let a0 = i32::from(i16::from_le_bytes([ab[4 * i], ab[4 * i + 1]]));
+                let b0 = i32::from(i16::from_le_bytes([bb[4 * i], bb[4 * i + 1]]));
+                let a1 = i32::from(i16::from_le_bytes([ab[4 * i + 2], ab[4 * i + 3]]));
+                let b1 = i32::from(i16::from_le_bytes([bb[4 * i + 2], bb[4 * i + 3]]));
+                let sum = a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1));
+                out[4 * i..4 * i + 4].copy_from_slice(&sum.to_le_bytes());
+            }
+            u64::from_le_bytes(out)
+        }
+        Pcmpeqb => lanes(a, b, 1, |a, b| if a == b { 0xff } else { 0 }),
+        Pcmpgtw => lanes(a, b, 2, |a, b| {
+            if signed(a, 2) > signed(b, 2) {
+                0xffff
+            } else {
+                0
+            }
+        }),
         Punpcklbw | Punpcklwd | Punpckldq | Punpckhbw | Punpckhwd | Punpckhdq => {
             let width = match op {
                 Punpcklbw | Punpckhbw => 1,

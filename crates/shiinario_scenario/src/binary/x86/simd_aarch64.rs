@@ -34,6 +34,16 @@ pub(super) fn evaluate(op: SimdOp, a: u64, b: u64) -> u64 {
                 let prod = vmull_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8));
                 vreinterpret_u8_u16(vshrn_n_u32::<16>(prod))
             }
+            Pmaddwd => {
+                let prod = vmull_s16(vreinterpret_s16_u8(a8), vreinterpret_s16_u8(b8));
+                let lo = vget_low_s32(prod);
+                let hi = vget_high_s32(prod);
+                vreinterpret_u8_s32(vpadd_s32(lo, hi))
+            }
+            Pcmpeqb => vceq_u8(a8, b8),
+            Pcmpgtw => {
+                vreinterpret_u8_u16(vcgt_s16(vreinterpret_s16_u8(a8), vreinterpret_s16_u8(b8)))
+            }
             Punpcklbw => vzip1_u8(a8, b8),
             Punpcklwd => {
                 vreinterpret_u8_u16(vzip1_u16(vreinterpret_u16_u8(a8), vreinterpret_u16_u8(b8)))

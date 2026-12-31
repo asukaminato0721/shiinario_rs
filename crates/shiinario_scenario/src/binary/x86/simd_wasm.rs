@@ -25,6 +25,9 @@ pub(super) fn evaluate(op: SimdOp, a: u64, b: u64) -> u64 {
             let shifted = u32x4_shr(prod, 16);
             u16x8_narrow_i32x4(shifted, shifted)
         }
+        Pmaddwd => i32x4_dot_i16x8(va, vb),
+        Pcmpeqb => i8x16_eq(va, vb),
+        Pcmpgtw => i16x8_gt(va, vb),
         Punpcklbw => i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 8, 8, 8, 8, 8, 8, 8, 8>(va, vb),
         Punpcklwd => i8x16_shuffle::<0, 1, 16, 17, 2, 3, 18, 19, 8, 8, 8, 8, 8, 8, 8, 8>(va, vb),
         Punpckldq => i8x16_shuffle::<0, 1, 2, 3, 16, 17, 18, 19, 8, 8, 8, 8, 8, 8, 8, 8>(va, vb),
