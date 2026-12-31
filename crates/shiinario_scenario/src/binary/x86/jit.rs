@@ -3,7 +3,7 @@ use super::ir::{
     BlockId, ColdOp, CompiledBlock, IntWidth, MicroOp, Operand, RegSlot, ShiftOp, Terminator,
 };
 use super::memory::{JitTlbEntry, Memory, SegCacheEntry, Width};
-use super::{AF, CF, CpuState, FlagState, OF, STEP_LIMIT, zsp_bits};
+use super::{AF, CF, CpuState, FlagState, JitStats, OF, STEP_LIMIT, zsp_bits};
 use dynasmrt::{AssemblyOffset, ExecutableBuffer};
 use std::marker::PhantomData;
 use std::mem::offset_of;
@@ -35,6 +35,7 @@ pub(super) struct JitContext<'a, 'b> {
     pub stack_ptr: *mut u8,
     pub cpu: *mut CpuState,
     pub memory: *mut Memory<'a>,
+    pub stats: *mut JitStats,
     pub error: *mut Option<anyhow::Error>,
     pub code_revision: u64,
     pub storage_epoch: u64,
@@ -400,7 +401,12 @@ pub(super) enum JitOutcome {
 }
 
 impl JitRegion {
-    pub fn run(&self, state: &mut CpuState, memory: &mut Memory<'_>) -> JitOutcome {
+    pub fn run(
+        &self,
+        state: &mut CpuState,
+        memory: &mut Memory<'_>,
+        stats: &mut JitStats,
+    ) -> JitOutcome {
         let mut error_slot: Option<anyhow::Error> = None;
         let tlb_ptr = memory.jit_tlb_ptr();
         let stack_ptr = memory.stack_ptr();
@@ -431,6 +437,7 @@ impl JitRegion {
             stack_ptr,
             cpu: std::ptr::from_mut(state),
             memory: std::ptr::from_mut(memory),
+            stats: std::ptr::from_mut(stats),
             error: std::ptr::from_mut(&mut error_slot),
             code_revision: initial_rev,
             storage_epoch: initial_storage_epoch,
@@ -480,6 +487,7 @@ pub(super) extern "C" fn helper_read(
 ) -> u64 {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
+    unsafe { (*ctx.stats).slow_reads += 1 };
     let width_bytes = (width_and_slot & 0xff) as usize;
     let slot_tag = ((width_and_slot >> 8) & 0xff) as usize;
     let Some(width) = Width::from_bytes(width_bytes) else {
@@ -525,6 +533,7 @@ pub(super) extern "C" fn helper_write(
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
+    unsafe { (*ctx.stats).slow_writes += 1 };
     let width_bytes = (width_and_ip & 0xff) as usize;
     let slot_tag = ((width_and_ip >> 8) & 0xff) as usize;
     let fault_ip = (width_and_ip >> 32) as u32;
@@ -570,6 +579,7 @@ pub(super) extern "C" fn helper_read128(
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
+    unsafe { (*ctx.stats).slow_reads += 1 };
     match memory.read_u128(addr as u32) {
         Ok(value) => {
             ctx.xmm_scratch = [value as u64, (value >> 64) as u64];
@@ -602,6 +612,7 @@ pub(super) extern "C" fn helper_write128(
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
     let memory = unsafe { &mut *ctx.memory };
+    unsafe { (*ctx.stats).slow_writes += 1 };
     let [lo, hi] = ctx.xmm_scratch;
     let value = u128::from(lo) | (u128::from(hi) << 64);
     match memory.write_u128_for_jit(addr as u32, value) {
@@ -639,6 +650,7 @@ pub(super) extern "C" fn helper_cold(
     let ctx = unsafe { &mut *ctx_ptr };
     let cpu = unsafe { &mut *ctx.cpu };
     let memory = unsafe { &mut *ctx.memory };
+    unsafe { (*ctx.stats).cold_ops += 1 };
     let cold_op = unsafe { &*ctx.cold_ops.add(cold_index as usize) };
 
     cpu.regs[..8].copy_from_slice(&ctx.regs);

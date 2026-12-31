@@ -2,6 +2,7 @@ use super::super::{BinaryVm, CELLS, MemoryRange, bank_base};
 use super::Write;
 use anyhow::{Context, Result, ensure};
 use std::cell::Ref;
+use std::collections::BTreeMap;
 
 pub(super) const STACK_BASE: u32 = 0xf000_0000;
 pub(super) const STACK_SIZE: usize = 64 * 1024;
@@ -9,6 +10,9 @@ pub(super) const FLAGS_BASE: u32 = STACK_BASE + STACK_SIZE as u32;
 const MAPPED_LIMIT: usize = 256 * 1024 * 1024;
 
 pub(super) const PAGE_SHIFT: u32 = 12;
+pub(super) const COW_PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+const PAGE_POOL_CAP: usize = 256;
+
 // On x86-64 the JIT uses inline per-register SegCacheEntry, so the interpreter TLB stays compact (4 KiB).
 #[cfg(target_arch = "x86_64")]
 const TLB_BITS: u32 = 8;
@@ -72,6 +76,25 @@ impl AccessWidth {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SegmentId(usize);
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+struct CowPageIndex(u32);
+impl CowPageIndex {
+    #[inline(always)]
+    const fn from_offset(offset: usize) -> Self {
+        Self((offset >> PAGE_SHIFT) as u32)
+    }
+    #[inline(always)]
+    const fn start_offset(self) -> usize {
+        (self.0 as usize) << PAGE_SHIFT
+    }
+    #[inline(always)]
+    fn end_offset(self, seg_len: usize) -> usize {
+        self.start_offset()
+            .saturating_add(COW_PAGE_SIZE)
+            .min(seg_len)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Backing {
     Vm,
@@ -79,18 +102,19 @@ enum Backing {
     Flags,
 }
 
-enum SegmentStorage<'a> {
+/// Read-only view of VM segment storage.
+/// Safe-by-construction invariant: exposes no whole-segment clone or mutable slice,
+/// so writes to large segments can never accidentally copy the entire backing buffer.
+enum ReadOnlyBacking<'a> {
     Borrowed(&'a [u8]),
     Shared(Ref<'a, [u8]>),
-    Owned(Vec<u8>),
 }
-impl SegmentStorage<'_> {
+impl ReadOnlyBacking<'_> {
     #[inline(always)]
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
             Self::Shared(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
         }
     }
     #[inline(always)]
@@ -98,31 +122,153 @@ impl SegmentStorage<'_> {
         self.as_slice().len()
     }
     #[inline(always)]
-    fn is_owned(&self) -> bool {
-        matches!(self, Self::Owned(_))
+    fn as_raw_ptr(&self) -> *mut u8 {
+        self.as_slice().as_ptr().cast_mut()
+    }
+}
+
+/// One materialized 4 KiB CoW page owned by a `Paged` segment.
+/// Pointer stability invariant: `data` is a fixed-size heap `Box` whose address
+/// never moves while the `ShadowPage` remains in `shadows`.
+struct ShadowPage {
+    data: Box<[u8; COW_PAGE_SIZE]>,
+    len: u16,
+    dirty_start: u16,
+    dirty_end: u16,
+}
+impl ShadowPage {
+    #[inline(always)]
+    fn slice(&self) -> &[u8] {
+        &self.data[..usize::from(self.len)]
     }
     #[inline(always)]
-    fn as_raw_ptr(&mut self) -> *mut u8 {
-        match self {
-            Self::Borrowed(bytes) => bytes.as_ptr().cast_mut(),
-            Self::Shared(bytes) => bytes.as_ptr().cast_mut(),
-            Self::Owned(bytes) => bytes.as_mut_ptr(),
+    fn slice_mut(&mut self) -> &mut [u8] {
+        &mut self.data[..usize::from(self.len)]
+    }
+    #[inline(always)]
+    fn is_full_dirty(&self) -> bool {
+        self.dirty_start == 0 && self.dirty_end == self.len
+    }
+    #[inline(always)]
+    fn mark_dirty(&mut self, offset: usize, length: usize) {
+        let start = offset as u16;
+        let end = (offset + length) as u16;
+        self.dirty_start = self.dirty_start.min(start);
+        self.dirty_end = self.dirty_end.max(end);
+    }
+    #[inline(always)]
+    fn mark_full_dirty(&mut self) {
+        self.dirty_start = 0;
+        self.dirty_end = self.len;
+    }
+}
+
+enum SegmentStorage<'a> {
+    /// Fixed scratch storage borrowed from `MemoryScratch` (stack & flags).
+    DirectMut(&'a mut [u8]),
+    /// Small materialized bank snapshot (invariant: `len <= COW_PAGE_SIZE`).
+    SmallOwned(Vec<u8>),
+    /// Read-only VM backing with lazy 4 KiB CoW shadow pages.
+    Paged {
+        backing: ReadOnlyBacking<'a>,
+        shadows: BTreeMap<CowPageIndex, ShadowPage>,
+    },
+}
+impl<'a> SegmentStorage<'a> {
+    fn small_bank(bytes: Vec<u8>) -> Self {
+        debug_assert!(bytes.len() <= COW_PAGE_SIZE);
+        Self::SmallOwned(bytes)
+    }
+
+    fn paged(backing: ReadOnlyBacking<'a>) -> Self {
+        Self::Paged {
+            backing,
+            shadows: BTreeMap::new(),
         }
     }
-    fn make_owned(&mut self) -> &mut Vec<u8> {
-        if !self.is_owned() {
-            let owned = self.as_slice().to_vec();
-            *self = Self::Owned(owned);
-        }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
         match self {
-            Self::Owned(bytes) => bytes,
-            Self::Borrowed(_) | Self::Shared(_) => unreachable!("promoted to owned storage"),
+            Self::DirectMut(bytes) => bytes.len(),
+            Self::SmallOwned(bytes) => bytes.len(),
+            Self::Paged { backing, .. } => backing.len(),
         }
     }
-    fn into_owned(self) -> Option<Vec<u8>> {
+
+    #[inline(always)]
+    fn direct_mut_ptr(&mut self) -> Option<*mut u8> {
         match self {
-            Self::Owned(bytes) => Some(bytes),
-            Self::Borrowed(_) | Self::Shared(_) => None,
+            Self::DirectMut(bytes) => Some(bytes.as_mut_ptr()),
+            Self::SmallOwned(bytes) => Some(bytes.as_mut_ptr()),
+            Self::Paged { .. } => None,
+        }
+    }
+
+    /// Read a contiguous slice within a single 4 KiB page for `Paged`, or the whole slice otherwise.
+    #[inline(always)]
+    fn page_slice(&self, page: CowPageIndex) -> &[u8] {
+        match self {
+            Self::DirectMut(bytes) => {
+                let start = page.start_offset();
+                let end = page.end_offset(bytes.len());
+                &bytes[start..end]
+            }
+            Self::SmallOwned(bytes) => {
+                let start = page.start_offset();
+                let end = page.end_offset(bytes.len());
+                &bytes[start..end]
+            }
+            Self::Paged { backing, shadows } => match shadows.get(&page) {
+                Some(shadow) => shadow.slice(),
+                None => {
+                    let start = page.start_offset();
+                    let end = page.end_offset(backing.len());
+                    &backing.as_slice()[start..end]
+                }
+            },
+        }
+    }
+
+    /// Copy `[offset, offset + out.len())` across arbitrary clean/shadowed page boundaries.
+    fn copy_out(&self, offset: usize, out: &mut [u8]) {
+        match self {
+            Self::DirectMut(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
+            Self::SmallOwned(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
+            Self::Paged { .. } => {
+                let mut pos = 0usize;
+                while pos < out.len() {
+                    let cur = offset + pos;
+                    let page = CowPageIndex::from_offset(cur);
+                    let in_page = cur & (COW_PAGE_SIZE - 1);
+                    let src = self.page_slice(page);
+                    let take = (src.len() - in_page).min(out.len() - pos);
+                    out[pos..pos + take].copy_from_slice(&src[in_page..in_page + take]);
+                    pos += take;
+                }
+            }
+        }
+    }
+
+    /// Compare `[offset, offset + expected.len())` against `expected` across page boundaries.
+    fn matches_bytes(&self, offset: usize, expected: &[u8]) -> bool {
+        match self {
+            Self::DirectMut(bytes) => &bytes[offset..offset + expected.len()] == expected,
+            Self::SmallOwned(bytes) => &bytes[offset..offset + expected.len()] == expected,
+            Self::Paged { .. } => {
+                let mut pos = 0usize;
+                let mut matched = true;
+                while matched && pos < expected.len() {
+                    let cur = offset + pos;
+                    let page = CowPageIndex::from_offset(cur);
+                    let in_page = cur & (COW_PAGE_SIZE - 1);
+                    let src = self.page_slice(page);
+                    let take = (src.len() - in_page).min(expected.len() - pos);
+                    matched = src[in_page..in_page + take] == expected[pos..pos + take];
+                    pos += take;
+                }
+                matched
+            }
         }
     }
 }
@@ -136,6 +282,10 @@ struct CodeCoverage {
     ranges: Vec<(usize, usize)>,
 }
 impl CodeCoverage {
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
     fn clear(&mut self) {
         self.ranges.clear();
     }
@@ -206,6 +356,7 @@ struct Segment<'a> {
     storage: SegmentStorage<'a>,
     backing: Backing,
     code: CodeCoverage,
+    /// Used only for `DirectMut` / `SmallOwned` segments.
     dirty_start: usize,
     dirty_end: usize,
 }
@@ -217,18 +368,32 @@ impl Segment<'_> {
         (offset <= len && length <= len - offset).then_some(offset)
     }
     #[inline(always)]
-    fn mark_dirty(&mut self, offset: usize, length: usize) {
+    fn mark_direct_dirty(&mut self, offset: usize, length: usize) {
         self.dirty_start = self.dirty_start.min(offset);
         self.dirty_end = self.dirty_end.max(offset + length);
     }
     #[inline(always)]
-    fn jit_writable_storage(&self) -> bool {
-        self.storage.is_owned()
-            && match self.backing {
-                Backing::Stack => true,
-                Backing::Vm => self.dirty_start == 0 && self.dirty_end == self.storage.len(),
-                Backing::Flags => false,
+    fn mark_dirty_in_writable_page(&mut self, offset: usize, length: usize) {
+        match &mut self.storage {
+            SegmentStorage::DirectMut(_) | SegmentStorage::SmallOwned(_) => {
+                self.mark_direct_dirty(offset, length);
             }
+            SegmentStorage::Paged { shadows, .. } => {
+                let page = CowPageIndex::from_offset(offset);
+                let in_page = offset & (COW_PAGE_SIZE - 1);
+                if let Some(shadow) = shadows.get_mut(&page) {
+                    shadow.mark_dirty(in_page, length);
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn direct_jit_writable(&self) -> bool {
+        match self.backing {
+            Backing::Stack => true,
+            Backing::Vm => self.dirty_start == 0 && self.dirty_end == self.storage.len(),
+            Backing::Flags => false,
+        }
     }
 }
 
@@ -236,14 +401,15 @@ impl Segment<'_> {
 ///
 /// Layout invariant (verified at compile time on 64-bit JIT targets):
 /// - offset 0: `page_base` (`page << 12`, or `u32::MAX` when empty)
-/// - offset 4: `read_limit` (`0..=65535`: max valid `(addr - page_base) + width` for reads)
-/// - offset 6: `write_limit` (`read_limit` when `jit_writable`, else `0`)
+/// - offset 4: `read_limit` (`0..=4096`: max valid `(addr - page_base) + width` for reads)
+/// - offset 6: `write_limit` (`<= read_limit` when writable without dirty-tracking, else `0`)
 /// - offset 8: `page_host_ptr` (live pointer to byte 0 of `page_base`, valid for `read_limit` bytes)
 ///
 /// Safety invariant: whenever `read_limit > 0`, `page_base` is a 4096-aligned guest address with
 /// `u64::from(page_base) + u64::from(read_limit) <= 2^32`, and `page_host_ptr` points to byte 0 of
-/// `page_base` inside `segments[meta.seg_index]` with at least `read_limit` live bytes.
-/// Any storage promotion invalidates all entries for that segment before replacing storage.
+/// `page_base` inside `segments[meta.seg_index]` (either its read-only backing or a pinned
+/// `Box<[u8; COW_PAGE_SIZE]>` shadow page) with at least `read_limit` live bytes.
+/// Any clean->shadowed transition or `code.mark` invalidates all TLB entries for that segment.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct TlbEntry {
@@ -278,16 +444,17 @@ pub(super) type JitTlbEntry = TlbEntry;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = assert!(std::mem::size_of::<TlbEntry>() == 16);
 
-/// Whole-segment direct cache entry indexed by guest base register in JIT.
+/// Contiguous segment/page direct cache entry indexed by guest base register in JIT.
 ///
 /// Layout invariant (16 bytes):
-/// - offset 0: `guest_base` (segment start address)
-/// - offset 4: `fast_limit` (`len.saturating_sub(16)`: any `offset < fast_limit` guarantees at least
-///   16 live contiguous bytes from `host_ptr + offset`, covering all widths `1..=16`; `0` when empty/unwritable)
+/// - offset 0: `guest_base` (window start address)
+/// - offset 4: `fast_limit` (`limit - 15` when `limit >= 16`, else `0`: any `offset < fast_limit`
+///   satisfies `offset + 16 <= limit`, guaranteeing 16 live contiguous bytes from `host_ptr + offset`,
+///   covering all widths `1..=16`)
 /// - offset 8: `host_ptr` (live pointer to byte 0 of `guest_base`)
 ///
-/// Safety invariant: whenever `fast_limit > 0`, `u64::from(guest_base) + u64::from(fast_limit) + 16 <= 2^32`,
-/// `[guest_base, guest_base + fast_limit + 16)` is disjoint from the flag bank, and `host_ptr` remains
+/// Safety invariant: whenever `fast_limit > 0`, `u64::from(guest_base) + u64::from(fast_limit) + 15 <= 2^32`,
+/// `[guest_base, guest_base + fast_limit + 15)` is disjoint from the flag bank, and `host_ptr` remains
 /// valid until `Memory::storage_epoch` increments.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[repr(C)]
@@ -308,11 +475,33 @@ impl SegCacheEntry {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = assert!(std::mem::size_of::<SegCacheEntry>() == 16);
 
+/// Reusable per-VM scratch buffers for native x86 execution, eliminating per-call
+/// heap allocations for the private 64 KiB stack, flags view, TLB, and 4 KiB CoW pages.
+pub(in super::super) struct MemoryScratch {
+    stack: Box<[u8; STACK_SIZE]>,
+    flags: Vec<u8>,
+    tlb: Box<[TlbEntry; TLB_SIZE]>,
+    tlb_meta: Box<[TlbMeta; TLB_SIZE]>,
+    page_pool: Vec<Box<[u8; COW_PAGE_SIZE]>>,
+}
+impl Default for MemoryScratch {
+    fn default() -> Self {
+        Self {
+            stack: Box::new([0u8; STACK_SIZE]),
+            flags: Vec::with_capacity(CELLS * 4),
+            tlb: Box::new([TlbEntry::EMPTY; TLB_SIZE]),
+            tlb_meta: Box::new([TlbMeta::EMPTY; TLB_SIZE]),
+            page_pool: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DirtyPolicy {
     ExactRange,
+    /// Promote only the touched 4 KiB page (or `<= 4 KiB` small bank) for fast JIT writes.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    PromoteWholeVm,
+    PromotePageForJit,
 }
 
 #[inline(always)]
@@ -320,30 +509,68 @@ fn tlb_index(page: u32) -> usize {
     ((page ^ (page >> TLB_BITS)) & ((TLB_SIZE as u32) - 1)) as usize
 }
 
-/// Copy-on-write snapshots preserve aliasing and avoid copying read-only data.
+#[inline(always)]
+fn alloc_page_buf(pool: &mut Vec<Box<[u8; COW_PAGE_SIZE]>>) -> Box<[u8; COW_PAGE_SIZE]> {
+    pool.pop().unwrap_or_else(|| Box::new([0u8; COW_PAGE_SIZE]))
+}
+
+#[inline(always)]
+fn recycle_page_buf(pool: &mut Vec<Box<[u8; COW_PAGE_SIZE]>>, buf: Box<[u8; COW_PAGE_SIZE]>) {
+    if pool.len() < PAGE_POOL_CAP {
+        pool.push(buf);
+    }
+}
+
+/// Page-granular copy-on-write snapshot preserving aliasing and bounding copy cost
+/// to $O(\text{touched 4 KiB pages})$ regardless of segment size.
 /// VM writes commit only after RET succeeds.
 pub(super) struct Memory<'a> {
     vm: &'a BinaryVm,
     segments: Vec<Segment<'a>>,
-    tlb: Box<[TlbEntry; TLB_SIZE]>,
-    tlb_meta: Box<[TlbMeta; TLB_SIZE]>,
+    tlb: &'a mut [TlbEntry; TLB_SIZE],
+    tlb_meta: &'a mut [TlbMeta; TLB_SIZE],
+    page_pool: &'a mut Vec<Box<[u8; COW_PAGE_SIZE]>>,
     mapped: usize,
     pub code_revision: u64,
+    pub cow_bytes_copied: u64,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub storage_epoch: u64,
 }
-impl<'a> Memory<'a> {
-    pub fn new(vm: &'a BinaryVm) -> Self {
-        let mut flags_bytes = Vec::with_capacity(CELLS * 4);
-        for &value in &vm.banks[&6] {
-            flags_bytes.extend_from_slice(&value.to_le_bytes());
+impl Drop for Memory<'_> {
+    fn drop(&mut self) {
+        for segment in self.segments.drain(..) {
+            if let SegmentStorage::Paged { shadows, .. } = segment.storage {
+                for (_, shadow) in shadows {
+                    recycle_page_buf(self.page_pool, shadow.data);
+                }
+            }
         }
+    }
+}
+impl<'a> Memory<'a> {
+    pub fn new(vm: &'a BinaryVm, scratch: &'a mut MemoryScratch) -> Self {
+        let MemoryScratch {
+            stack,
+            flags,
+            tlb,
+            tlb_meta,
+            page_pool,
+        } = scratch;
+        stack.fill(0);
+        flags.clear();
+        flags.reserve(CELLS * 4);
+        for &value in &vm.banks[&6] {
+            flags.extend_from_slice(&value.to_le_bytes());
+        }
+        tlb.fill(TlbEntry::EMPTY);
+        tlb_meta.fill(TlbMeta::EMPTY);
+
         Self {
             vm,
             segments: vec![
                 Segment {
                     base: STACK_BASE,
-                    storage: SegmentStorage::Owned(vec![0; STACK_SIZE]),
+                    storage: SegmentStorage::DirectMut(&mut stack[..]),
                     backing: Backing::Stack,
                     code: CodeCoverage::default(),
                     dirty_start: usize::MAX,
@@ -351,17 +578,19 @@ impl<'a> Memory<'a> {
                 },
                 Segment {
                     base: FLAGS_BASE,
-                    storage: SegmentStorage::Owned(flags_bytes),
+                    storage: SegmentStorage::DirectMut(&mut flags[..]),
                     backing: Backing::Flags,
                     code: CodeCoverage::default(),
                     dirty_start: usize::MAX,
                     dirty_end: 0,
                 },
             ],
-            tlb: Box::new([TlbEntry::EMPTY; TLB_SIZE]),
-            tlb_meta: Box::new([TlbMeta::EMPTY; TLB_SIZE]),
+            tlb,
+            tlb_meta,
+            page_pool,
             mapped: STACK_SIZE + CELLS * 4,
             code_revision: 0,
+            cow_bytes_copied: 0,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             storage_epoch: 0,
         }
@@ -380,21 +609,85 @@ impl<'a> Memory<'a> {
         if !matches!(segment.backing, Backing::Vm | Backing::Stack) {
             return None;
         }
-        let len = segment.storage.len();
-        let (window_start, window_end) = if for_write {
-            if !segment.jit_writable_storage() {
-                return None;
+        let seg_len = segment.storage.len();
+        let offset = (address - segment.base) as usize;
+        let direct_writable = segment.direct_jit_writable();
+
+        let (window_start, window_end, host_ptr) = match &mut segment.storage {
+            SegmentStorage::DirectMut(bytes) => {
+                let (win_start, win_end) = if for_write {
+                    if !matches!(segment.backing, Backing::Stack) {
+                        return None;
+                    }
+                    segment.code.non_code_window(offset, seg_len)?
+                } else {
+                    (0, seg_len)
+                };
+                // SAFETY: `win_start < win_end <= bytes.len()`.
+                let ptr = unsafe { bytes.as_mut_ptr().add(win_start) };
+                (win_start, win_end, ptr)
             }
-            let offset = (address - segment.base) as usize;
-            segment.code.non_code_window(offset, len)?
-        } else {
-            (0, len)
+            SegmentStorage::SmallOwned(bytes) => {
+                let (win_start, win_end) = if for_write {
+                    if !direct_writable {
+                        return None;
+                    }
+                    segment.code.non_code_window(offset, seg_len)?
+                } else {
+                    (0, seg_len)
+                };
+                // SAFETY: `win_start < win_end <= bytes.len()`.
+                let ptr = unsafe { bytes.as_mut_ptr().add(win_start) };
+                (win_start, win_end, ptr)
+            }
+            SegmentStorage::Paged { backing, shadows } => {
+                let page = CowPageIndex::from_offset(offset);
+                let page_start = page.start_offset();
+                let page_end = page.end_offset(seg_len);
+                if for_write {
+                    let shadow = shadows.get_mut(&page)?;
+                    if !shadow.is_full_dirty() {
+                        return None;
+                    }
+                    let (nc_start, nc_end) = segment.code.non_code_window(offset, seg_len)?;
+                    let win_start = page_start.max(nc_start);
+                    let win_end = page_end.min(nc_end);
+                    if win_start >= win_end {
+                        return None;
+                    }
+                    // SAFETY: `win_start - page_start < shadow.len <= COW_PAGE_SIZE`.
+                    let ptr = unsafe { shadow.data.as_mut_ptr().add(win_start - page_start) };
+                    (win_start, win_end, ptr)
+                } else if let Some(shadow) = shadows.get_mut(&page) {
+                    (page_start, page_end, shadow.data.as_mut_ptr())
+                } else if shadows.is_empty() {
+                    // Whole-segment fast read when segment has zero dirty pages.
+                    (0, seg_len, backing.as_raw_ptr())
+                } else {
+                    // Maximal contiguous clean run around `page`.
+                    let clean_start = shadows
+                        .range(..page)
+                        .next_back()
+                        .map_or(0, |(&prev, _)| (prev.0 as usize + 1) << PAGE_SHIFT);
+                    let clean_end = shadows
+                        .range(page..)
+                        .next()
+                        .map_or(seg_len, |(&next, _)| next.start_offset().min(seg_len));
+                    if clean_start >= clean_end {
+                        return None;
+                    }
+                    // SAFETY: `clean_start < clean_end <= backing.len()`.
+                    let ptr = unsafe { backing.as_raw_ptr().add(clean_start) };
+                    (clean_start, clean_end, ptr)
+                }
+            }
         };
+
         let guest_base = segment
             .base
             .checked_add(u32::try_from(window_start).ok()?)?;
         let limit = u32::try_from(window_end - window_start).ok()?;
-        let fast_limit = limit.saturating_sub(16);
+        let fast_limit = if limit >= 16 { limit - 15 } else { 0 };
         let seg_start = u64::from(guest_base);
         let seg_end = seg_start + u64::from(limit);
         let flag_start = u64::from(bank_base(6));
@@ -405,9 +698,6 @@ impl<'a> Memory<'a> {
         {
             return None;
         }
-        // SAFETY: `window_start < window_end <= segment.storage.len()`, so adding
-        // `window_start` stays in-bounds and has `limit` live bytes.
-        let host_ptr = unsafe { segment.storage.as_raw_ptr().add(window_start) };
         Some(SegCacheEntry {
             guest_base,
             fast_limit,
@@ -422,11 +712,14 @@ impl<'a> Memory<'a> {
     }
 
     /// Raw pointer to the private 64 KiB stack buffer (`segments[0]`).
-    /// Invariant: `segments[0]` is always `Owned(STACK_SIZE)`, non-executable, and never reallocates.
+    /// Invariant: `segments[0]` is always `DirectMut(STACK_SIZE)`, non-executable, and never moves.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub fn stack_ptr(&mut self) -> *mut u8 {
-        self.segments[0].storage.as_raw_ptr()
+        self.segments[0]
+            .storage
+            .direct_mut_ptr()
+            .expect("stack segment must be DirectMut")
     }
 
     #[inline(always)]
@@ -438,26 +731,54 @@ impl<'a> Memory<'a> {
             return;
         }
         let seg_page_offset = (page_start - segment.base) as usize;
-        let len = segment.storage.len();
-        if seg_page_offset >= len {
+        let seg_len = segment.storage.len();
+        if seg_page_offset >= seg_len {
             return;
         }
-        let avail = len - seg_page_offset;
-        let read_limit = avail.min(usize::from(u16::MAX)) as u16;
+
+        let cow_page = CowPageIndex::from_offset(seg_page_offset);
+        let chunk_end = cow_page.end_offset(seg_len);
+        let avail = chunk_end - seg_page_offset;
+        let read_limit = avail.min(COW_PAGE_SIZE) as u16;
         let non_code_prefix = segment
             .code
             .next_covered_at_or_after(seg_page_offset)
             .map_or(avail, |code_start| code_start - seg_page_offset);
-        let write_limit = if segment.jit_writable_storage() {
+        let direct_writable = segment.direct_jit_writable();
+
+        let (page_host_ptr, is_owned_page, jit_writable) = match &mut segment.storage {
+            SegmentStorage::DirectMut(bytes) => {
+                // SAFETY: `seg_page_offset < bytes.len()`.
+                let ptr = unsafe { bytes.as_mut_ptr().add(seg_page_offset) };
+                (ptr, true, direct_writable)
+            }
+            SegmentStorage::SmallOwned(bytes) => {
+                // SAFETY: `seg_page_offset < bytes.len()`.
+                let ptr = unsafe { bytes.as_mut_ptr().add(seg_page_offset) };
+                (ptr, true, direct_writable)
+            }
+            SegmentStorage::Paged { backing, shadows } => match shadows.get_mut(&cow_page) {
+                Some(shadow) => {
+                    let in_chunk = seg_page_offset & (COW_PAGE_SIZE - 1);
+                    // SAFETY: `in_chunk < shadow.len`.
+                    let ptr = unsafe { shadow.data.as_mut_ptr().add(in_chunk) };
+                    (ptr, true, shadow.is_full_dirty())
+                }
+                None => {
+                    // SAFETY: `seg_page_offset < backing.len()`.
+                    let ptr = unsafe { backing.as_raw_ptr().add(seg_page_offset) };
+                    (ptr, false, false)
+                }
+            },
+        };
+
+        let write_limit = if jit_writable {
             non_code_prefix.min(usize::from(read_limit)) as u16
         } else {
             0
         };
-        let fast_writable =
-            segment.storage.is_owned() && non_code_prefix >= usize::from(read_limit);
-        // SAFETY: `seg_page_offset < len`, so `as_raw_ptr().add(seg_page_offset)` stays in-bounds
-        // and has at least `read_limit` live bytes.
-        let page_host_ptr = unsafe { segment.storage.as_raw_ptr().add(seg_page_offset) };
+        let fast_writable = is_owned_page && non_code_prefix >= usize::from(read_limit);
+
         let idx = tlb_index(page);
         self.tlb[idx] = TlbEntry {
             page_base: page_start,
@@ -486,6 +807,92 @@ impl<'a> Memory<'a> {
         }
     }
 
+    /// Ensure `cow_page` in a `Paged` segment has a materialized `ShadowPage`.
+    /// When `skip_cow_copy` is true (full-page overwrite), skips copying old bytes from backing.
+    /// Returns `true` if the page transitioned from clean to shadowed.
+    fn write_paged_range(
+        &mut self,
+        segment_id: SegmentId,
+        offset: usize,
+        src_bytes: &[u8],
+        policy: DirtyPolicy,
+        touches_code: bool,
+    ) {
+        let mut transitioned = false;
+        let mut pos = 0usize;
+        while pos < src_bytes.len() {
+            let cur = offset + pos;
+            let page = CowPageIndex::from_offset(cur);
+            let in_page = cur & (COW_PAGE_SIZE - 1);
+            let seg_len = self.segments[segment_id.0].storage.len();
+            let page_start = page.start_offset();
+            let page_end = page.end_offset(seg_len);
+            let page_len = page_end - page_start;
+            let take = (page_len - in_page).min(src_bytes.len() - pos);
+            let overwrites_full_page = in_page == 0 && take == page_len;
+
+            let segment = &mut self.segments[segment_id.0];
+            match &mut segment.storage {
+                SegmentStorage::DirectMut(bytes) => {
+                    bytes[cur..cur + take].copy_from_slice(&src_bytes[pos..pos + take]);
+                    segment.mark_direct_dirty(cur, take);
+                }
+                SegmentStorage::SmallOwned(bytes) => {
+                    bytes[cur..cur + take].copy_from_slice(&src_bytes[pos..pos + take]);
+                    if touches_code {
+                        segment.mark_direct_dirty(cur, take);
+                    } else {
+                        match policy {
+                            DirtyPolicy::ExactRange => segment.mark_direct_dirty(cur, take),
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            DirtyPolicy::PromotePageForJit => {
+                                let len = bytes.len();
+                                segment.mark_direct_dirty(0, len);
+                            }
+                        }
+                    }
+                }
+                SegmentStorage::Paged { backing, shadows } => {
+                    let is_new = !shadows.contains_key(&page);
+                    if is_new {
+                        let mut buf = alloc_page_buf(self.page_pool);
+                        if !overwrites_full_page {
+                            buf[..page_len]
+                                .copy_from_slice(&backing.as_slice()[page_start..page_end]);
+                            self.cow_bytes_copied += page_len as u64;
+                        }
+                        shadows.insert(
+                            page,
+                            ShadowPage {
+                                data: buf,
+                                len: page_len as u16,
+                                dirty_start: u16::MAX,
+                                dirty_end: 0,
+                            },
+                        );
+                        transitioned = true;
+                    }
+                    let shadow = shadows.get_mut(&page).expect("shadow page inserted");
+                    shadow.slice_mut()[in_page..in_page + take]
+                        .copy_from_slice(&src_bytes[pos..pos + take]);
+                    if touches_code {
+                        shadow.mark_dirty(in_page, take);
+                    } else {
+                        match policy {
+                            DirtyPolicy::ExactRange => shadow.mark_dirty(in_page, take),
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            DirtyPolicy::PromotePageForJit => shadow.mark_full_dirty(),
+                        }
+                    }
+                }
+            }
+            pos += take;
+        }
+        if transitioned {
+            self.invalidate_tlb_for(segment_id);
+        }
+    }
+
     fn locate_slow(&mut self, address: u32, length: usize) -> Result<(SegmentId, usize)> {
         if let Some((index, offset)) = self
             .segments
@@ -501,33 +908,38 @@ impl<'a> Memory<'a> {
         let (base, storage) = match self.vm.memory_range(address, length)? {
             MemoryRange::Script(range) => (
                 address - range.start as u32,
-                SegmentStorage::Borrowed(&self.vm.data),
+                SegmentStorage::paged(ReadOnlyBacking::Borrowed(&self.vm.data)),
             ),
             MemoryRange::Scenario(base, _) => (
                 base,
-                SegmentStorage::Borrowed(&self.vm.scenarios[&base].data),
+                SegmentStorage::paged(ReadOnlyBacking::Borrowed(&self.vm.scenarios[&base].data)),
             ),
-            MemoryRange::Heap(base, _) => {
-                (base, SegmentStorage::Borrowed(&self.vm.allocations[&base]))
-            }
+            MemoryRange::Heap(base, _) => (
+                base,
+                SegmentStorage::paged(ReadOnlyBacking::Borrowed(&self.vm.allocations[&base])),
+            ),
             MemoryRange::Shared(base, _) => (
                 base,
-                SegmentStorage::Shared(self.vm.shared_regions[&base].borrow()),
+                SegmentStorage::paged(ReadOnlyBacking::Shared(
+                    self.vm.shared_regions[&base].borrow(),
+                )),
             ),
             MemoryRange::Bank(bank, range) => {
                 let base = address - range.start as u32;
                 let size = CELLS * if bank == 6 { 1 } else { 4 };
+                self.cow_bytes_copied += size as u64;
                 (
                     base,
-                    SegmentStorage::Owned(self.vm.memory_read(base, size)?),
+                    SegmentStorage::small_bank(self.vm.memory_read(base, size)?),
                 )
             }
             MemoryRange::TaskBank(_, _, range) => {
                 let base = address - range.start as u32;
                 let size = CELLS * 4;
+                self.cow_bytes_copied += size as u64;
                 (
                     base,
-                    SegmentStorage::Owned(self.vm.memory_read(base, size)?),
+                    SegmentStorage::small_bank(self.vm.memory_read(base, size)?),
                 )
             }
         };
@@ -650,14 +1062,15 @@ impl<'a> Memory<'a> {
             return Ok(value);
         }
         let (id, offset) = self.locate_slow(address, len)?;
-        let bytes = &self.segments[id.0].storage.as_slice()[offset..offset + len];
+        let mut buf = [0u8; 8];
+        self.segments[id.0]
+            .storage
+            .copy_out(offset, &mut buf[..len]);
         Ok(match width {
-            Width::Byte => u64::from(bytes[0]),
-            Width::Word => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
-            Width::Dword => u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-            Width::Qword => u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]),
+            Width::Byte => u64::from(buf[0]),
+            Width::Word => u64::from(u16::from_le_bytes([buf[0], buf[1]])),
+            Width::Dword => u64::from(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
+            Width::Qword => u64::from_le_bytes(buf),
         })
     }
 
@@ -676,14 +1089,14 @@ impl<'a> Memory<'a> {
         let page_off = u64::from(address.wrapping_sub(entry.page_base));
         if meta.fast_writable && page_off + (N as u64) <= u64::from(entry.read_limit) {
             let off = page_off as usize;
-            // SAFETY: `meta.fast_writable` guarantees `Owned` non-executable storage
-            // with mutable `page_host_ptr` valid for `read_limit` bytes.
+            // SAFETY: `meta.fast_writable` guarantees owned/shadowed non-executable storage
+            // with mutable `page_host_ptr` valid for `read_limit` bytes inside a single page.
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.page_host_ptr.add(off), N);
             }
             if entry.write_limit == 0 {
                 self.segments[meta.seg_index as usize]
-                    .mark_dirty(meta.seg_page_offset as usize + off, N);
+                    .mark_dirty_in_writable_page(meta.seg_page_offset as usize + off, N);
             }
             return Ok(());
         }
@@ -720,14 +1133,14 @@ impl<'a> Memory<'a> {
         if meta.fast_writable && page_off + 16 <= u64::from(entry.read_limit) {
             let off = page_off as usize;
             let bytes = value.to_le_bytes();
-            // SAFETY: `meta.fast_writable` guarantees `Owned` non-executable storage
-            // with mutable `page_host_ptr` valid for `read_limit` bytes.
+            // SAFETY: `meta.fast_writable` guarantees owned/shadowed non-executable storage
+            // with mutable `page_host_ptr` valid for `read_limit` bytes inside a single page.
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), entry.page_host_ptr.add(off), 16);
             }
             if entry.write_limit == 0 {
                 self.segments[meta.seg_index as usize]
-                    .mark_dirty(meta.seg_page_offset as usize + off, 16);
+                    .mark_dirty_in_writable_page(meta.seg_page_offset as usize + off, 16);
             }
             return Ok(());
         }
@@ -767,40 +1180,21 @@ impl<'a> Memory<'a> {
             return Ok(());
         }
         let (id, offset) = self.locate_slow(address, len)?;
-        let was_owned = self.segments[id.0].storage.is_owned();
-        let segment = &mut self.segments[id.0];
-        let bytes = segment.storage.make_owned();
-        bytes[offset..offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
-        let touches_code = segment.code.overlaps(offset, offset + len);
+        let touches_code = self.segments[id.0].code.overlaps(offset, offset + len);
+        let raw = value.to_le_bytes();
+        self.write_paged_range(id, offset, &raw[..len], policy, touches_code);
         if touches_code {
             self.code_revision = self.code_revision.wrapping_add(1);
-            segment.mark_dirty(offset, len);
-        } else {
-            match policy {
-                DirtyPolicy::ExactRange => segment.mark_dirty(offset, len),
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                DirtyPolicy::PromoteWholeVm => {
-                    if matches!(segment.backing, Backing::Vm) {
-                        let seg_len = segment.storage.len();
-                        segment.mark_dirty(0, seg_len);
-                    } else {
-                        segment.mark_dirty(offset, len);
-                    }
-                }
-            }
-        }
-        if !was_owned {
-            self.invalidate_tlb_for(id);
         }
         self.insert_tlb(address, id);
         Ok(())
     }
 
-    /// Slow-path write invoked from JIT code: promotes non-executable `Vm` segments
-    /// to full-dirty owned buffers so all subsequent writes hit the fast JIT TLB.
+    /// Slow-path write invoked from JIT code: promotes only the touched 4 KiB page
+    /// to a full-dirty shadow page so subsequent writes on that page hit the fast path.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn write_for_jit(&mut self, address: u32, width: Width, value: u64) -> Result<()> {
-        self.write_slow_inner(address, width, value, DirtyPolicy::PromoteWholeVm)
+        self.write_slow_inner(address, width, value, DirtyPolicy::PromotePageForJit)
     }
 
     /// Slow-path 128-bit write invoked from JIT code.
@@ -839,33 +1233,24 @@ impl<'a> Memory<'a> {
             if !disjoint {
                 return Ok(false);
             }
-            let was_owned = self.segments[dst_id.0].storage.is_owned();
-            let segment = &mut self.segments[dst_id.0];
-            let bytes = segment.storage.make_owned();
-            bytes.copy_within(src_off..src_off + byte_len, dst_off);
-            segment.mark_dirty(dst_off, byte_len);
-            if !was_owned {
-                self.invalidate_tlb_for(dst_id);
-            }
-            self.insert_tlb(dst, dst_id);
-            return Ok(true);
         }
-        let was_owned = self.segments[dst_id.0].storage.is_owned();
-        let _ = self.segments[dst_id.0].storage.make_owned();
-        let (src_seg, dst_seg) = if src_id.0 < dst_id.0 {
-            let (left, right) = self.segments.split_at_mut(dst_id.0);
-            (&left[src_id.0], &mut right[0])
-        } else {
-            let (left, right) = self.segments.split_at_mut(src_id.0);
-            (&right[0], &mut left[dst_id.0])
-        };
-        let src_slice = &src_seg.storage.as_slice()[src_off..src_off + byte_len];
-        let dst_bytes = dst_seg.storage.make_owned();
-        dst_bytes[dst_off..dst_off + byte_len].copy_from_slice(src_slice);
-        dst_seg.mark_dirty(dst_off, byte_len);
-        if !was_owned {
-            self.invalidate_tlb_for(dst_id);
+        let mut scratch = alloc_page_buf(self.page_pool);
+        let mut copied = 0usize;
+        while copied < byte_len {
+            let chunk = (byte_len - copied).min(COW_PAGE_SIZE);
+            self.segments[src_id.0]
+                .storage
+                .copy_out(src_off + copied, &mut scratch[..chunk]);
+            self.write_paged_range(
+                dst_id,
+                dst_off + copied,
+                &scratch[..chunk],
+                DirtyPolicy::ExactRange,
+                false,
+            );
+            copied += chunk;
         }
+        recycle_page_buf(self.page_pool, scratch);
         self.insert_tlb(dst, dst_id);
         Ok(true)
     }
@@ -885,6 +1270,9 @@ impl<'a> Memory<'a> {
         if byte_len == 0 {
             return Ok(true);
         }
+        if matches!(width, Width::Qword) {
+            return Ok(false);
+        }
         if self.flag_offset(dst, 1)?.is_some() {
             return Ok(false);
         }
@@ -897,35 +1285,42 @@ impl<'a> Memory<'a> {
         {
             return Ok(false);
         }
-        let was_owned = self.segments[dst_id.0].storage.is_owned();
-        let segment = &mut self.segments[dst_id.0];
-        let bytes = segment.storage.make_owned();
-        let target = &mut bytes[dst_off..dst_off + byte_len];
+        let mut pattern_buf = alloc_page_buf(self.page_pool);
+        let fill_len = byte_len.min(COW_PAGE_SIZE);
         match width {
-            Width::Byte => target.fill(value as u8),
+            Width::Byte => pattern_buf[..fill_len].fill(value as u8),
             Width::Word => {
                 let pattern = (value as u16).to_le_bytes();
-                for chunk in target.chunks_exact_mut(2) {
-                    chunk.copy_from_slice(&pattern);
+                for chunk in pattern_buf[..fill_len].as_chunks_mut::<2>().0 {
+                    *chunk = pattern;
                 }
             }
             Width::Dword => {
                 let pattern = value.to_le_bytes();
-                for chunk in target.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&pattern);
+                for chunk in pattern_buf[..fill_len].as_chunks_mut::<4>().0 {
+                    *chunk = pattern;
                 }
             }
-            Width::Qword => return Ok(false),
+            Width::Qword => unreachable!("qword rejected above"),
         }
-        segment.mark_dirty(dst_off, byte_len);
-        if !was_owned {
-            self.invalidate_tlb_for(dst_id);
+        let mut filled = 0usize;
+        while filled < byte_len {
+            let chunk = (byte_len - filled).min(COW_PAGE_SIZE);
+            self.write_paged_range(
+                dst_id,
+                dst_off + filled,
+                &pattern_buf[..chunk],
+                DirtyPolicy::ExactRange,
+                false,
+            );
+            filled += chunk;
         }
+        recycle_page_buf(self.page_pool, pattern_buf);
         self.insert_tlb(dst, dst_id);
         Ok(true)
     }
 
-    pub fn instruction_bytes(&mut self, address: u32) -> Result<&[u8]> {
+    pub fn instruction_bytes(&mut self, address: u32) -> Result<([u8; 15], usize)> {
         ensure!(
             self.flag_offset(address, 1)?.is_none(),
             "native x86 cannot execute flag storage"
@@ -935,8 +1330,12 @@ impl<'a> Memory<'a> {
             matches!(self.segments[id.0].backing, Backing::Vm),
             "native x86 cannot execute stack or flag storage"
         );
-        let slice = self.segments[id.0].storage.as_slice();
-        Ok(&slice[offset..slice.len().min(offset + 15)])
+        let avail = (self.segments[id.0].storage.len() - offset).min(15);
+        let mut buf = [0u8; 15];
+        self.segments[id.0]
+            .storage
+            .copy_out(offset, &mut buf[..avail]);
+        Ok((buf, avail))
     }
 
     /// Record `[address, address + length)` as decoded executable code so any
@@ -962,8 +1361,15 @@ impl<'a> Memory<'a> {
 
     /// Drop tracked executable code ranges after `CodeCache::clear()`.
     pub fn clear_executable(&mut self) {
-        for segment in &mut self.segments {
-            segment.code.clear();
+        let mut cleared_ids = Vec::new();
+        for (idx, segment) in self.segments.iter_mut().enumerate() {
+            if !segment.code.is_empty() {
+                segment.code.clear();
+                cleared_ids.push(SegmentId(idx));
+            }
+        }
+        for id in cleared_ids {
+            self.invalidate_tlb_for(id);
         }
     }
 
@@ -982,7 +1388,7 @@ impl<'a> Memory<'a> {
         if !matches!(self.segments[id.0].backing, Backing::Vm) {
             return false;
         }
-        if &self.segments[id.0].storage.as_slice()[offset..offset + expected.len()] != expected {
+        if !self.segments[id.0].storage.matches_bytes(offset, expected) {
             return false;
         }
         if self.segments[id.0]
@@ -1007,39 +1413,94 @@ impl<'a> Memory<'a> {
         }
     }
 
-    pub fn finish(self) -> Result<Vec<Write>> {
-        self.segments
-            .into_iter()
-            .filter(|s| !matches!(s.backing, Backing::Stack) && s.dirty_start < s.dirty_end)
-            .map(|segment| {
-                let Segment {
-                    base,
-                    storage,
-                    backing,
-                    dirty_start,
-                    dirty_end,
-                    ..
-                } = segment;
-                let range = dirty_start..dirty_end;
-                let bytes = storage
-                    .into_owned()
-                    .context("dirty segment must have owned storage")?;
-                if matches!(backing, Backing::Flags) {
-                    let cells = range.start / 4..range.end.div_ceil(4);
-                    let bytes = bytes[cells.start * 4..cells.end * 4].to_vec();
-                    return Ok(Write::Flags(cells, bytes));
+    /// Commit dirty pages/ranges into minimal coalesced `Write` entries, returning
+    /// `(writes, total_commit_bytes)` and recycling shadow pages into `MemoryScratch`.
+    pub fn finish(mut self) -> Result<(Vec<Write>, u64)> {
+        let segments = std::mem::take(&mut self.segments);
+        let mut writes = Vec::new();
+        let mut commit_bytes = 0u64;
+
+        for segment in segments {
+            let Segment {
+                base,
+                storage,
+                backing,
+                dirty_start,
+                dirty_end,
+                ..
+            } = segment;
+            if matches!(backing, Backing::Stack) {
+                // Stack is private to the native call.
+            } else {
+                match storage {
+                    SegmentStorage::DirectMut(bytes) => {
+                        if dirty_start < dirty_end && matches!(backing, Backing::Flags) {
+                            let cells = dirty_start / 4..dirty_end.div_ceil(4);
+                            let payload = bytes[cells.start * 4..cells.end * 4].to_vec();
+                            commit_bytes += payload.len() as u64;
+                            writes.push(Write::Flags(cells, payload));
+                        }
+                    }
+                    SegmentStorage::SmallOwned(bytes) => {
+                        if dirty_start < dirty_end {
+                            let range = dirty_start..dirty_end;
+                            let address = base
+                                .checked_add(range.start as u32)
+                                .context("native x86 write address overflow")?;
+                            let memory_range = self.vm.memory_range(address, range.len())?;
+                            let payload = if range.start == 0 && range.end == bytes.len() {
+                                bytes
+                            } else {
+                                bytes[range].to_vec()
+                            };
+                            commit_bytes += payload.len() as u64;
+                            writes.push(Write::Memory(memory_range, payload));
+                        }
+                    }
+                    SegmentStorage::Paged { shadows, .. } => {
+                        let mut pending: Option<(usize, Vec<u8>)> = None;
+                        for (page_idx, shadow) in shadows {
+                            let start = usize::from(shadow.dirty_start);
+                            let end = usize::from(shadow.dirty_end);
+                            if start < end {
+                                let seg_start = page_idx.start_offset() + start;
+                                let slice = &shadow.data[start..end];
+                                let merged = match &mut pending {
+                                    Some((run_start, run_bytes))
+                                        if *run_start + run_bytes.len() == seg_start =>
+                                    {
+                                        run_bytes.extend_from_slice(slice);
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if !merged {
+                                    if let Some((run_start, run_bytes)) = pending.take() {
+                                        let address = base
+                                            .checked_add(run_start as u32)
+                                            .context("native x86 write address overflow")?;
+                                        let memory_range =
+                                            self.vm.memory_range(address, run_bytes.len())?;
+                                        commit_bytes += run_bytes.len() as u64;
+                                        writes.push(Write::Memory(memory_range, run_bytes));
+                                    }
+                                    pending = Some((seg_start, slice.to_vec()));
+                                }
+                            }
+                            recycle_page_buf(self.page_pool, shadow.data);
+                        }
+                        if let Some((run_start, run_bytes)) = pending {
+                            let address = base
+                                .checked_add(run_start as u32)
+                                .context("native x86 write address overflow")?;
+                            let memory_range = self.vm.memory_range(address, run_bytes.len())?;
+                            commit_bytes += run_bytes.len() as u64;
+                            writes.push(Write::Memory(memory_range, run_bytes));
+                        }
+                    }
                 }
-                let address = base
-                    .checked_add(range.start as u32)
-                    .context("native x86 write address overflow")?;
-                let memory_range = self.vm.memory_range(address, range.len())?;
-                let payload = if range.start == 0 && range.end == bytes.len() {
-                    bytes
-                } else {
-                    bytes[range].to_vec()
-                };
-                Ok(Write::Memory(memory_range, payload))
-            })
-            .collect()
+            }
+        }
+        Ok((writes, commit_bytes))
     }
 }
