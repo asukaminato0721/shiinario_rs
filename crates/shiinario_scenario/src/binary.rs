@@ -2663,11 +2663,15 @@ impl BinaryVm {
                 return Ok(MemoryRange::Bank(bank, r));
             }
         }
-        for &id in self.tasks.keys() {
-            for tag in [8, 12] {
-                if let Some(r) = range(task_bank_base(id, tag), CELLS * 4) {
-                    return Ok(MemoryRange::TaskBank(id, tag, r));
-                }
+        if address >= 0x8000_0000 {
+            let rel = address - 0x8000_0000;
+            let id = rel / 0x2000;
+            let tag = if (rel % 0x2000) >= 0x1000 { 12 } else { 8 };
+            if id != 0
+                && self.tasks.contains_key(&id)
+                && let Some(r) = range(task_bank_base(id, tag), CELLS * 4)
+            {
+                return Ok(MemoryRange::TaskBank(id, tag, r));
             }
         }
         if let Some((&base, data)) = self.allocations.range(..=address).next_back()
@@ -2683,26 +2687,50 @@ impl BinaryVm {
         bail!("invalid memory range {address:#x} + {len:#x}")
     }
     fn memory_read(&self, address: u32, len: usize) -> Result<Vec<u8>> {
+        fn read_u32_cells(cells: &[u32], r: std::ops::Range<usize>) -> Vec<u8> {
+            if r.start.is_multiple_of(4) && r.len().is_multiple_of(4) {
+                let mut out = Vec::with_capacity(r.len());
+                for &cell in &cells[r.start / 4..r.end / 4] {
+                    out.extend_from_slice(&cell.to_le_bytes());
+                }
+                out
+            } else {
+                r.map(|index| cells[index / 4].to_le_bytes()[index % 4])
+                    .collect()
+            }
+        }
         Ok(match self.memory_range(address, len)? {
             MemoryRange::Shared(base, r) => self.shared_regions[&base].read(r.start, r.len())?,
             MemoryRange::Script(r) => self.data[r].to_vec(),
             MemoryRange::Scenario(base, r) => self.scenarios[&base].data[r].to_vec(),
             MemoryRange::Heap(base, r) => self.allocations[&base][r].to_vec(),
-            MemoryRange::TaskBank(id, tag, r) => r
-                .map(|index| self.tasks[&id].bank(tag)[index / 4].to_le_bytes()[index % 4])
-                .collect(),
-            MemoryRange::Bank(bank, r) => r
-                .map(|index| {
-                    if bank == 6 {
-                        self.banks[&bank][index] as u8
-                    } else {
-                        self.banks[&bank][index / 4].to_le_bytes()[index % 4]
-                    }
-                })
-                .collect(),
+            MemoryRange::TaskBank(id, tag, r) => read_u32_cells(self.tasks[&id].bank(tag), r),
+            MemoryRange::Bank(bank, r) => {
+                if bank == 6 {
+                    self.banks[&bank][r].iter().map(|&v| v as u8).collect()
+                } else {
+                    read_u32_cells(&self.banks[&bank], r)
+                }
+            }
         })
     }
     fn memory_write(&mut self, range: MemoryRange, bytes: &[u8]) {
+        fn write_u32_cells(cells: &mut [u32], r: std::ops::Range<usize>, bytes: &[u8]) {
+            if r.start.is_multiple_of(4) && bytes.len().is_multiple_of(4) {
+                for (cell, chunk) in cells[r.start / 4..r.end / 4]
+                    .iter_mut()
+                    .zip(bytes.as_chunks::<4>().0)
+                {
+                    *cell = u32::from_le_bytes(*chunk);
+                }
+            } else {
+                for (index, &value) in r.zip(bytes) {
+                    let shift = (index & 3) * 8;
+                    let slot = &mut cells[index / 4];
+                    *slot = (*slot & !(0xffu32 << shift)) | (u32::from(value) << shift);
+                }
+            }
+        }
         match range {
             MemoryRange::Shared(base, r) => self.shared_regions[&base]
                 .write(r.start, bytes)
@@ -2715,23 +2743,16 @@ impl BinaryVm {
                 self.allocations.get_mut(&base).unwrap()[r].copy_from_slice(bytes)
             }
             MemoryRange::TaskBank(id, tag, r) => {
-                let cells = self.tasks.get_mut(&id).unwrap().bank_mut(tag);
-                for (index, &value) in r.zip(bytes) {
-                    let mut cell = cells[index / 4].to_le_bytes();
-                    cell[index % 4] = value;
-                    cells[index / 4] = u32::from_le_bytes(cell);
-                }
+                write_u32_cells(self.tasks.get_mut(&id).unwrap().bank_mut(tag), r, bytes);
             }
             MemoryRange::Bank(bank, r) => {
                 let cells = self.banks.get_mut(&bank).unwrap();
-                for (index, &value) in r.zip(bytes) {
-                    if bank == 6 {
-                        cells[index] = u32::from(value);
-                    } else {
-                        let mut cell = cells[index / 4].to_le_bytes();
-                        cell[index % 4] = value;
-                        cells[index / 4] = u32::from_le_bytes(cell);
+                if bank == 6 {
+                    for (cell, &value) in cells[r].iter_mut().zip(bytes) {
+                        *cell = u32::from(value);
                     }
+                } else {
+                    write_u32_cells(cells, r, bytes);
                 }
             }
         }
