@@ -74,6 +74,24 @@ impl AccessWidth {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+/// Monotonic generation counter incremented whenever a segment's backing storage or
+/// executable coverage changes, invalidating cached `SegCacheEntry` pointers.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct StorageEpoch(u64);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl StorageEpoch {
+    const INITIAL: Self = Self(0);
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = assert!(std::mem::size_of::<StorageEpoch>() == 8);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SegmentId(usize);
 
@@ -538,7 +556,7 @@ pub(super) struct Memory<'a> {
     pub code_revision: u64,
     pub cow_bytes_copied: u64,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub storage_epoch: u64,
+    storage_epoch: StorageEpoch,
 }
 impl Drop for Memory<'_> {
     fn drop(&mut self) {
@@ -596,8 +614,14 @@ impl<'a> Memory<'a> {
             code_revision: 0,
             cow_bytes_copied: 0,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            storage_epoch: 0,
+            storage_epoch: StorageEpoch::INITIAL,
         }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    pub fn storage_epoch(&self) -> StorageEpoch {
+        self.storage_epoch
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -800,7 +824,7 @@ impl<'a> Memory<'a> {
     fn invalidate_tlb_for(&mut self, segment_id: SegmentId) {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            self.storage_epoch = self.storage_epoch.wrapping_add(1);
+            self.storage_epoch.advance();
         }
         let target = segment_id.0 as u32;
         for (entry, meta) in self.tlb.iter_mut().zip(self.tlb_meta.iter_mut()) {
@@ -1452,9 +1476,272 @@ impl<'a> Memory<'a> {
         }
     }
 
+    /// Verify structural, pointer-liveness, CoW, code-coverage, and software-TLB invariants.
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_invariants(&self) {
+        assert!(self.segments.len() >= 2, "stack and flags segments missing");
+        let stack_seg = &self.segments[0];
+        assert_eq!(stack_seg.base, STACK_BASE);
+        assert!(matches!(stack_seg.backing, Backing::Stack));
+        assert!(matches!(
+            &stack_seg.storage,
+            SegmentStorage::DirectMut(bytes) if bytes.len() == STACK_SIZE
+        ));
+        assert!(stack_seg.code.is_empty());
+
+        let flags_seg = &self.segments[1];
+        assert_eq!(flags_seg.base, FLAGS_BASE);
+        assert!(matches!(flags_seg.backing, Backing::Flags));
+        assert!(matches!(
+            &flags_seg.storage,
+            SegmentStorage::DirectMut(bytes) if bytes.len() == CELLS * 4
+        ));
+        assert!(flags_seg.code.is_empty());
+
+        let mut total_mapped = 0usize;
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let seg_len = seg.storage.len();
+            total_mapped += seg_len;
+            if idx >= 2 {
+                assert!(matches!(seg.backing, Backing::Vm));
+                assert!(
+                    u64::from(seg.base) + seg_len as u64 <= u64::from(STACK_BASE),
+                    "VM segment overlaps private stack"
+                );
+            }
+
+            // CodeCoverage must be strictly sorted, disjoint, non-adjacent, and within segment.
+            let mut prev_end: Option<usize> = None;
+            for &(start, end) in &seg.code.ranges {
+                assert!(start < end && end <= seg_len, "invalid code range");
+                if let Some(prev) = prev_end {
+                    assert!(prev < start, "code ranges not strictly disjoint/coalesced");
+                }
+                prev_end = Some(end);
+            }
+
+            match &seg.storage {
+                SegmentStorage::DirectMut(_) | SegmentStorage::DenseOwned(_) => {
+                    let untouched = seg.dirty_start == usize::MAX && seg.dirty_end == 0;
+                    let valid_dirty = seg.dirty_start < seg.dirty_end && seg.dirty_end <= seg_len;
+                    assert!(
+                        untouched || valid_dirty,
+                        "invalid dirty bounds {}..{} (len={seg_len})",
+                        seg.dirty_start,
+                        seg.dirty_end
+                    );
+                }
+                SegmentStorage::Paged { backing, shadows } => {
+                    let backing_len = backing.len();
+                    let total_pages = backing_len.div_ceil(COW_PAGE_SIZE);
+                    assert!(
+                        !(shadows.len() >= DENSE_PROMOTE_MIN_PAGES
+                            && shadows.len() * 2 >= total_pages),
+                        "Paged segment exceeded sparse-to-dense promotion threshold"
+                    );
+                    for (&page, shadow) in shadows {
+                        let page_start = page.start_offset();
+                        let expected_len = page.end_offset(backing_len) - page_start;
+                        assert!(page_start < backing_len, "shadow page past segment end");
+                        assert!(shadow.len > 0 && usize::from(shadow.len) == expected_len);
+                        let untouched = shadow.dirty_start == u16::MAX && shadow.dirty_end == 0;
+                        let valid_dirty =
+                            shadow.dirty_start < shadow.dirty_end && shadow.dirty_end <= shadow.len;
+                        assert!(
+                            untouched || valid_dirty,
+                            "invalid shadow dirty bounds {}..{} (len={})",
+                            shadow.dirty_start,
+                            shadow.dirty_end,
+                            shadow.len
+                        );
+                    }
+                }
+            }
+
+            // Segments must be pairwise non-overlapping in guest address space.
+            let seg_start = u64::from(seg.base);
+            let seg_end = seg_start + seg_len as u64;
+            for other in &self.segments[idx + 1..] {
+                let other_start = u64::from(other.base);
+                let other_end = other_start + other.storage.len() as u64;
+                assert!(
+                    seg_end <= other_start || other_end <= seg_start,
+                    "overlapping segments [{seg_start:#x}, {seg_end:#x}) and [{other_start:#x}, {other_end:#x})"
+                );
+            }
+        }
+        assert_eq!(self.mapped, total_mapped);
+        assert!(self.mapped <= MAPPED_LIMIT);
+
+        // Software TLB entries must match live storage pointers and code/write invariants.
+        for (slot, (entry, meta)) in self.tlb.iter().zip(self.tlb_meta.iter()).enumerate() {
+            if entry.page_base == INVALID_PAGE_BASE {
+                assert_eq!(entry.read_limit, 0);
+                assert_eq!(entry.write_limit, 0);
+                assert!(entry.page_host_ptr.is_null());
+                assert!(!meta.fast_writable);
+            } else {
+                assert_eq!(entry.page_base & ((COW_PAGE_SIZE as u32) - 1), 0);
+                assert_eq!(tlb_index(entry.page_base >> PAGE_SHIFT), slot);
+                assert!(entry.read_limit > 0 && usize::from(entry.read_limit) <= COW_PAGE_SIZE);
+                assert!(u64::from(entry.page_base) + u64::from(entry.read_limit) <= (1u64 << 32));
+                assert!(entry.write_limit <= entry.read_limit);
+
+                let seg = &self.segments[meta.seg_index as usize];
+                assert!(entry.page_base >= seg.base);
+                assert_eq!(meta.seg_page_offset, entry.page_base - seg.base);
+                let seg_off = meta.seg_page_offset as usize;
+                let seg_len = seg.storage.len();
+                assert!(seg_off < seg_len);
+
+                let cow_page = CowPageIndex::from_offset(seg_off);
+                let avail = cow_page.end_offset(seg_len) - seg_off;
+                assert_eq!(usize::from(entry.read_limit), avail.min(COW_PAGE_SIZE));
+
+                let (expected_ptr, expected_owned, expected_jit_writable) = match &seg.storage {
+                    SegmentStorage::DirectMut(bytes) => (
+                        bytes.as_ptr().wrapping_add(seg_off),
+                        true,
+                        seg.direct_jit_writable(),
+                    ),
+                    SegmentStorage::DenseOwned(bytes) => (
+                        bytes.as_ptr().wrapping_add(seg_off),
+                        true,
+                        seg.direct_jit_writable(),
+                    ),
+                    SegmentStorage::Paged { backing, shadows } => match shadows.get(&cow_page) {
+                        Some(shadow) => (
+                            shadow
+                                .data
+                                .as_ptr()
+                                .wrapping_add(seg_off & (COW_PAGE_SIZE - 1)),
+                            true,
+                            shadow.is_full_dirty(),
+                        ),
+                        None => (backing.as_slice().as_ptr().wrapping_add(seg_off), false, false),
+                    },
+                };
+                assert_eq!(
+                    entry.page_host_ptr as *const u8, expected_ptr,
+                    "stale TLB host pointer for page {:#x}",
+                    entry.page_base
+                );
+
+                let non_code_prefix = seg
+                    .code
+                    .next_covered_at_or_after(seg_off)
+                    .map_or(avail, |code_start| code_start - seg_off);
+                let max_write_limit = if expected_jit_writable {
+                    non_code_prefix.min(usize::from(entry.read_limit)) as u16
+                } else {
+                    0
+                };
+                assert!(
+                    entry.write_limit <= max_write_limit,
+                    "TLB write_limit {} exceeds safe limit {}",
+                    entry.write_limit,
+                    max_write_limit
+                );
+                if meta.fast_writable {
+                    assert!(expected_owned);
+                    assert!(non_code_prefix >= usize::from(entry.read_limit));
+                }
+            }
+        }
+    }
+
+    /// Verify that a cached JIT `SegCacheEntry` still points to live, up-to-date memory
+    /// and obeys flag-bank disjointness and write/code-coverage safety.
+    #[cfg(all(debug_assertions, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(super) fn assert_seg_cache_entry_valid(&self, entry: SegCacheEntry, for_write: bool) {
+        if entry.fast_limit == 0 {
+            assert!(entry.host_ptr.is_null());
+        } else {
+            let limit = u64::from(entry.fast_limit) + 15;
+            let seg_start = u64::from(entry.guest_base);
+            let seg_end = seg_start + limit;
+            assert!(seg_end <= (1u64 << 32), "SegCacheEntry overflows 32-bit space");
+
+            let flag_start = u64::from(bank_base(6));
+            let flag_end = flag_start + (CELLS as u64);
+            assert!(
+                !(seg_start < flag_end && flag_start < seg_end),
+                "SegCacheEntry overlaps flag bank"
+            );
+
+            let seg = self
+                .segments
+                .iter()
+                .find(|s| s.contains(entry.guest_base, limit as usize).is_some())
+                .expect("SegCacheEntry must belong to a live segment");
+            assert!(matches!(seg.backing, Backing::Vm | Backing::Stack));
+
+            let win_start = (entry.guest_base - seg.base) as usize;
+            let win_end = win_start + limit as usize;
+            if for_write {
+                assert!(
+                    !seg.code.overlaps(win_start, win_end),
+                    "writable SegCacheEntry overlaps executable code"
+                );
+            }
+
+            let actual_ptr = entry.host_ptr as *const u8;
+            match &seg.storage {
+                SegmentStorage::DirectMut(bytes) => {
+                    if for_write {
+                        assert!(matches!(seg.backing, Backing::Stack));
+                    }
+                    assert_eq!(actual_ptr, bytes.as_ptr().wrapping_add(win_start));
+                }
+                SegmentStorage::DenseOwned(bytes) => {
+                    if for_write {
+                        assert!(seg.direct_jit_writable());
+                    }
+                    assert_eq!(actual_ptr, bytes.as_ptr().wrapping_add(win_start));
+                }
+                SegmentStorage::Paged { backing, shadows } => {
+                    let first_page = CowPageIndex::from_offset(win_start);
+                    let last_page = CowPageIndex::from_offset(win_end - 1);
+                    if for_write {
+                        assert_eq!(first_page, last_page, "writable paged window must stay in one page");
+                        let shadow = shadows
+                            .get(&first_page)
+                            .expect("writable paged SegCacheEntry must point to a shadow page");
+                        assert!(shadow.is_full_dirty());
+                        assert_eq!(
+                            actual_ptr,
+                            shadow
+                                .data
+                                .as_ptr()
+                                .wrapping_add(win_start - first_page.start_offset())
+                        );
+                    } else if let Some(shadow) = shadows.get(&first_page) {
+                        assert_eq!(first_page, last_page, "shadowed read window must stay in one page");
+                        assert_eq!(
+                            actual_ptr,
+                            shadow
+                                .data
+                                .as_ptr()
+                                .wrapping_add(win_start - first_page.start_offset())
+                        );
+                    } else {
+                        let any_shadow = shadows.range(first_page..=last_page).next().is_some();
+                        assert!(
+                            !any_shadow,
+                            "clean read SegCacheEntry spans a newly shadowed page"
+                        );
+                        assert_eq!(actual_ptr, backing.as_slice().as_ptr().wrapping_add(win_start));
+                    }
+                }
+            }
+        }
+    }
+
     /// Commit dirty pages/ranges into minimal coalesced `Write` entries, returning
     /// `(writes, total_commit_bytes)` and recycling shadow pages into `MemoryScratch`.
     pub fn finish(mut self) -> Result<(Vec<Write>, u64)> {
+        #[cfg(debug_assertions)]
+        self.assert_invariants();
         let segments = std::mem::take(&mut self.segments);
         let mut writes = Vec::new();
         let mut commit_bytes = 0u64;
@@ -1541,5 +1828,474 @@ impl<'a> Memory<'a> {
             }
         }
         Ok((writes, commit_bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+    }
+
+    struct OracleRegion {
+        base: u32,
+        bytes: Vec<u8>,
+        executable_allowed: bool,
+    }
+    impl OracleRegion {
+        fn end(&self) -> u64 {
+            u64::from(self.base) + self.bytes.len() as u64
+        }
+    }
+
+    /// Reference flat-memory specification for `Memory` (refinement oracle).
+    struct FlatOracle {
+        regions: Vec<OracleRegion>,
+        flags: Vec<u8>,
+        executable: BTreeSet<u32>,
+        code_revision: u64,
+    }
+    impl FlatOracle {
+        fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+            let flag_base = bank_base(6);
+            let flag_off = addr.wrapping_sub(flag_base) as usize;
+            if flag_off < self.flags.len() {
+                out.copy_from_slice(&self.flags[flag_off..flag_off + out.len()]);
+            } else {
+                let region = self
+                    .regions
+                    .iter()
+                    .find(|r| {
+                        u64::from(addr) >= u64::from(r.base)
+                            && u64::from(addr) + out.len() as u64 <= r.end()
+                    })
+                    .expect("oracle address in bounds");
+                let off = (addr - region.base) as usize;
+                out.copy_from_slice(&region.bytes[off..off + out.len()]);
+            }
+        }
+
+        fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+            let flag_base = bank_base(6);
+            let flag_off = addr.wrapping_sub(flag_base) as usize;
+            if flag_off < self.flags.len() {
+                self.flags[flag_off..flag_off + data.len()].copy_from_slice(data);
+            } else {
+                let touches_code = (0..data.len()).any(|i| self.executable.contains(&(addr + i as u32)));
+                if touches_code {
+                    self.code_revision = self.code_revision.wrapping_add(1);
+                }
+                let region = self
+                    .regions
+                    .iter_mut()
+                    .find(|r| {
+                        u64::from(addr) >= u64::from(r.base)
+                            && u64::from(addr) + data.len() as u64 <= r.end()
+                    })
+                    .expect("oracle write in bounds");
+                let off = (addr - region.base) as usize;
+                region.bytes[off..off + data.len()].copy_from_slice(data);
+            }
+        }
+
+        fn mark_executable(&mut self, addr: u32, len: usize) {
+            for i in 0..len {
+                self.executable.insert(addr + i as u32);
+            }
+        }
+
+        fn overlaps_executable(&self, addr: u32, len: usize) -> bool {
+            (0..len).any(|i| self.executable.contains(&(addr + i as u32)))
+        }
+    }
+
+    fn pick_width(rng: &mut XorShift64) -> Width {
+        match rng.range(4) {
+            0 => Width::Byte,
+            1 => Width::Word,
+            2 => Width::Dword,
+            _ => Width::Qword,
+        }
+    }
+
+    fn pick_offset_near_boundary(rng: &mut XorShift64, region_len: usize, access_len: usize) -> usize {
+        let max_off = region_len - access_len;
+        if max_off == 0 {
+            0
+        } else if rng.range(3) == 0 {
+            // Bias toward 4 KiB page boundaries and tail edges.
+            let pages = region_len.div_ceil(COW_PAGE_SIZE);
+            let boundary = rng.range(pages + 1) * COW_PAGE_SIZE;
+            let jitter = rng.range(33);
+            boundary.saturating_sub(16).saturating_add(jitter).min(max_off)
+        } else {
+            rng.range(max_off + 1)
+        }
+    }
+
+    #[test]
+    fn memory_differential_refinement_against_flat_oracle() {
+        const SCRIPT_BASE: u32 = 0x1000_0000;
+        const HEAP_LARGE: u32 = 0x2100_0000;
+        const HEAP_SMALL: u32 = 0x2200_0000;
+        const HEAP_UNALIGNED: u32 = 0x2300_0123;
+
+        let script_len = 5 * COW_PAGE_SIZE + 37;
+        let large_len = 10 * COW_PAGE_SIZE + 113;
+        let small_len = 300;
+        let unaligned_len = 6 * COW_PAGE_SIZE + 77;
+
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+        let mut fill_pattern = |len: usize| -> Vec<u8> {
+            (0..len).map(|_| (rng.next() & 0xff) as u8).collect()
+        };
+
+        let script_init = fill_pattern(script_len);
+        let large_init = fill_pattern(large_len);
+        let small_init = fill_pattern(small_len);
+        let unaligned_init = fill_pattern(unaligned_len);
+        let flags_init: Vec<u8> = (0..CELLS).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+
+        let mut vm = BinaryVm::new("oracle.scn", script_init.clone()).unwrap();
+        vm.allocations.insert(HEAP_LARGE, large_init.clone());
+        vm.allocations.insert(HEAP_SMALL, small_init.clone());
+        vm.allocations.insert(HEAP_UNALIGNED, unaligned_init.clone());
+        for (slot, &val) in vm.banks.get_mut(&6).unwrap().iter_mut().zip(&flags_init) {
+            *slot = u32::from(val);
+        }
+
+        let mut oracle = FlatOracle {
+            regions: vec![
+                OracleRegion {
+                    base: SCRIPT_BASE,
+                    bytes: script_init,
+                    executable_allowed: true,
+                },
+                OracleRegion {
+                    base: HEAP_LARGE,
+                    bytes: large_init,
+                    executable_allowed: true,
+                },
+                OracleRegion {
+                    base: HEAP_SMALL,
+                    bytes: small_init,
+                    executable_allowed: true,
+                },
+                OracleRegion {
+                    base: HEAP_UNALIGNED,
+                    bytes: unaligned_init,
+                    executable_allowed: true,
+                },
+                OracleRegion {
+                    base: STACK_BASE,
+                    bytes: vec![0u8; STACK_SIZE],
+                    executable_allowed: false,
+                },
+            ],
+            flags: flags_init,
+            executable: BTreeSet::new(),
+            code_revision: 0,
+        };
+
+        let mut scratch = MemoryScratch::default();
+        let mut memory = Memory::new(&vm, &mut scratch);
+        #[cfg(debug_assertions)]
+        memory.assert_invariants();
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut sim_epoch = memory.storage_epoch();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut cached_read = SegCacheEntry::EMPTY;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut cached_write = SegCacheEntry::EMPTY;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut fast_read_hits = 0usize;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut fast_write_hits = 0usize;
+
+        for _ in 0..2500 {
+            let op = rng.range(100);
+            let region_idx = rng.range(oracle.regions.len() + 1);
+            let is_flag = region_idx == oracle.regions.len();
+
+            if is_flag {
+                let width = pick_width(&mut rng);
+                let len = width.bytes();
+                let off = rng.range(CELLS - len + 1);
+                let addr = bank_base(6) + off as u32;
+                if op < 50 {
+                    let actual = memory.read(addr, width).unwrap();
+                    let mut expected_bytes = [0u8; 8];
+                    oracle.read_bytes(addr, &mut expected_bytes[..len]);
+                    let expected = u64::from_le_bytes(expected_bytes);
+                    assert_eq!(actual, expected, "flag read mismatch at {addr:#x}");
+                } else {
+                    let val = rng.next();
+                    memory.write(addr, width, val).unwrap();
+                    let raw = val.to_le_bytes();
+                    oracle.write_bytes(addr, &raw[..len]);
+                }
+            } else {
+                let r_base = oracle.regions[region_idx].base;
+                let r_len = oracle.regions[region_idx].bytes.len();
+                let r_exec = oracle.regions[region_idx].executable_allowed;
+
+                if op < 24 {
+                    // Scalar read (1/2/4/8 bytes).
+                    let width = pick_width(&mut rng);
+                    let len = width.bytes();
+                    let off = pick_offset_near_boundary(&mut rng, r_len, len);
+                    let addr = r_base + off as u32;
+                    let actual = memory.read(addr, width).unwrap();
+                    let mut expected_bytes = [0u8; 8];
+                    oracle.read_bytes(addr, &mut expected_bytes[..len]);
+                    assert_eq!(actual, u64::from_le_bytes(expected_bytes));
+                } else if op < 32 {
+                    // 128-bit read.
+                    let off = pick_offset_near_boundary(&mut rng, r_len, 16);
+                    let addr = r_base + off as u32;
+                    let actual = memory.read_u128(addr).unwrap();
+                    let mut expected_bytes = [0u8; 16];
+                    oracle.read_bytes(addr, &mut expected_bytes);
+                    assert_eq!(actual, u128::from_le_bytes(expected_bytes));
+                } else if op < 52 {
+                    // Interpreter exact-range write (1/2/4/8 bytes).
+                    let width = pick_width(&mut rng);
+                    let len = width.bytes();
+                    let off = pick_offset_near_boundary(&mut rng, r_len, len);
+                    let addr = r_base + off as u32;
+                    let val = rng.next();
+                    memory.write(addr, width, val).unwrap();
+                    let raw = val.to_le_bytes();
+                    oracle.write_bytes(addr, &raw[..len]);
+                } else if op < 60 {
+                    // Interpreter 128-bit write.
+                    let off = pick_offset_near_boundary(&mut rng, r_len, 16);
+                    let addr = r_base + off as u32;
+                    let val = u128::from(rng.next()) | (u128::from(rng.next()) << 64);
+                    memory.write_u128(addr, val).unwrap();
+                    let raw = val.to_le_bytes();
+                    oracle.write_bytes(addr, &raw[..8]);
+                    oracle.write_bytes(addr + 8, &raw[8..]);
+                } else if op < 76 {
+                    // JIT slow-path write (PromotePageForJit + dense consolidation).
+                    let width = pick_width(&mut rng);
+                    let len = width.bytes();
+                    let off = pick_offset_near_boundary(&mut rng, r_len, len);
+                    let addr = r_base + off as u32;
+                    let val = rng.next();
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    memory.write_for_jit(addr, width, val).unwrap();
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                    memory.write(addr, width, val).unwrap();
+                    let raw = val.to_le_bytes();
+                    oracle.write_bytes(addr, &raw[..len]);
+                } else if op < 82 {
+                    // Bulk fill (Byte/Word/Dword).
+                    let width = match rng.range(3) {
+                        0 => Width::Byte,
+                        1 => Width::Word,
+                        _ => Width::Dword,
+                    };
+                    let max_count = (r_len / width.bytes()).min(1500);
+                    let count = rng.range(max_count + 1);
+                    let byte_len = count * width.bytes();
+                    let off = pick_offset_near_boundary(&mut rng, r_len, byte_len.max(1));
+                    let safe_count = ((r_len - off) / width.bytes()).min(count);
+                    let safe_bytes = safe_count * width.bytes();
+                    let addr = r_base + off as u32;
+                    let pattern = rng.next() as u32;
+                    let handled = memory.try_bulk_fill(addr, pattern, width, safe_count).unwrap();
+                    if safe_bytes == 0 {
+                        assert!(handled);
+                    } else if oracle.overlaps_executable(addr, safe_bytes) {
+                        assert!(!handled);
+                    } else {
+                        assert!(handled);
+                        let mut fill_buf = Vec::with_capacity(safe_bytes);
+                        let pat_bytes = pattern.to_le_bytes();
+                        for _ in 0..safe_count {
+                            fill_buf.extend_from_slice(&pat_bytes[..width.bytes()]);
+                        }
+                        oracle.write_bytes(addr, &fill_buf);
+                    }
+                } else if op < 88 {
+                    // Bulk copy between regions (or non-overlapping same region).
+                    let dst_idx = rng.range(oracle.regions.len());
+                    let dst_base = oracle.regions[dst_idx].base;
+                    let dst_len = oracle.regions[dst_idx].bytes.len();
+                    let max_len = r_len.min(dst_len).min(2048);
+                    let copy_len = rng.range(max_len + 1);
+                    let src_off = pick_offset_near_boundary(&mut rng, r_len, copy_len.max(1));
+                    let dst_off = pick_offset_near_boundary(&mut rng, dst_len, copy_len.max(1));
+                    let safe_len = copy_len.min(r_len - src_off).min(dst_len - dst_off);
+                    let src_addr = r_base + src_off as u32;
+                    let dst_addr = dst_base + dst_off as u32;
+                    let handled = memory.try_bulk_copy(src_addr, dst_addr, safe_len).unwrap();
+                    let same_overlap = region_idx == dst_idx
+                        && !(dst_off + safe_len <= src_off || src_off + safe_len <= dst_off);
+                    if safe_len == 0 {
+                        assert!(handled);
+                    } else if same_overlap || oracle.overlaps_executable(dst_addr, safe_len) {
+                        assert!(!handled);
+                    } else {
+                        assert!(handled);
+                        let mut tmp = vec![0u8; safe_len];
+                        oracle.read_bytes(src_addr, &mut tmp);
+                        oracle.write_bytes(dst_addr, &tmp);
+                    }
+                } else if op < 96 && r_exec {
+                    // Executable marking, instruction fetch, verification, and periodic clearing.
+                    let sub = rng.range(4);
+                    if sub == 0 {
+                        let code_len = rng.range(32.min(r_len)) + 1;
+                        let off = pick_offset_near_boundary(&mut rng, r_len, code_len);
+                        let addr = r_base + off as u32;
+                        memory.mark_executable(addr, code_len).unwrap();
+                        oracle.mark_executable(addr, code_len);
+                    } else if sub == 1 {
+                        let off = pick_offset_near_boundary(&mut rng, r_len, 1);
+                        let addr = r_base + off as u32;
+                        let (actual_buf, actual_len) = memory.instruction_bytes(addr).unwrap();
+                        let expected_len = (r_len - off).min(15);
+                        let mut expected_buf = [0u8; 15];
+                        oracle.read_bytes(addr, &mut expected_buf[..expected_len]);
+                        assert_eq!(actual_len, expected_len);
+                        assert_eq!(&actual_buf[..actual_len], &expected_buf[..expected_len]);
+                    } else if sub == 2 {
+                        let ver_len = rng.range(24.min(r_len)) + 1;
+                        let off = pick_offset_near_boundary(&mut rng, r_len, ver_len);
+                        let addr = r_base + off as u32;
+                        let mut expected = vec![0u8; ver_len];
+                        oracle.read_bytes(addr, &mut expected);
+                        assert!(memory.verify_executable_bytes(addr, &expected));
+                        oracle.mark_executable(addr, ver_len);
+                        expected[0] ^= 0xff;
+                        assert!(!memory.verify_executable_bytes(addr, &expected));
+                    } else {
+                        memory.clear_executable();
+                        oracle.executable.clear();
+                    }
+                } else {
+                    // Simulated JIT SegCache lookup + direct host pointer read/write.
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    {
+                        let off = pick_offset_near_boundary(&mut rng, r_len, 16);
+                        let addr = r_base + off as u32;
+                        if let Some(entry) = memory.lookup_seg_for_jit(addr, false) {
+                            cached_read = entry;
+                        }
+                        if let Some(entry) = memory.lookup_seg_for_jit(addr, true) {
+                            cached_write = entry;
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(
+                memory.code_revision, oracle.code_revision,
+                "SMC code_revision diverged from oracle"
+            );
+
+            // Model `JitContext::sync_storage_epoch` and exercise direct host-pointer hits.
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            {
+                let cur_epoch = memory.storage_epoch();
+                if sim_epoch != cur_epoch {
+                    cached_read = SegCacheEntry::EMPTY;
+                    cached_write = SegCacheEntry::EMPTY;
+                    sim_epoch = cur_epoch;
+                }
+                #[cfg(debug_assertions)]
+                {
+                    memory.assert_seg_cache_entry_valid(cached_read, false);
+                    memory.assert_seg_cache_entry_valid(cached_write, true);
+                }
+
+                if cached_read.fast_limit > 0 {
+                    let probe = rng.range(cached_read.fast_limit as usize);
+                    let addr = cached_read.guest_base + probe as u32;
+                    let mut actual = [0u8; 16];
+                    // SAFETY: validated above by `assert_seg_cache_entry_valid` and `probe < fast_limit`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            cached_read.host_ptr.add(probe),
+                            actual.as_mut_ptr(),
+                            16,
+                        );
+                    }
+                    let mut expected = [0u8; 16];
+                    oracle.read_bytes(addr, &mut expected);
+                    assert_eq!(actual, expected, "SegCache direct read mismatch at {addr:#x}");
+                    fast_read_hits += 1;
+                }
+
+                if cached_write.fast_limit > 0 {
+                    let probe = rng.range(cached_write.fast_limit as usize);
+                    let addr = cached_write.guest_base + probe as u32;
+                    let payload = rng.next().to_le_bytes();
+                    // SAFETY: validated above by `assert_seg_cache_entry_valid` and `probe < fast_limit`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            payload.as_ptr(),
+                            cached_write.host_ptr.add(probe),
+                            8,
+                        );
+                    }
+                    oracle.write_bytes(addr, &payload);
+                    fast_write_hits += 1;
+                }
+            }
+
+            #[cfg(debug_assertions)]
+            memory.assert_invariants();
+        }
+
+        assert!(oracle.code_revision > 0, "expected SMC transitions in differential run");
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert!(fast_read_hits > 0, "expected SegCache direct read hits");
+            assert!(fast_write_hits > 0, "expected SegCache direct write hits");
+            let large_promoted = memory
+                .segments
+                .iter()
+                .any(|s| s.base == HEAP_LARGE && matches!(s.storage, SegmentStorage::DenseOwned(_)));
+            assert!(large_promoted, "expected HEAP_LARGE to consolidate into DenseOwned");
+        }
+
+        let (writes, _commit_bytes) = memory.finish().unwrap();
+        for w in writes {
+            w.apply(&mut vm);
+        }
+
+        assert_eq!(vm.data, oracle.regions[0].bytes, "committed script bytes mismatch");
+        assert_eq!(
+            vm.allocations[&HEAP_LARGE], oracle.regions[1].bytes,
+            "committed HEAP_LARGE mismatch"
+        );
+        assert_eq!(
+            vm.allocations[&HEAP_SMALL], oracle.regions[2].bytes,
+            "committed HEAP_SMALL mismatch"
+        );
+        assert_eq!(
+            vm.allocations[&HEAP_UNALIGNED], oracle.regions[3].bytes,
+            "committed HEAP_UNALIGNED mismatch"
+        );
+        let actual_flags: Vec<u8> = vm.banks[&6].iter().map(|&v| (v & 0xff) as u8).collect();
+        assert_eq!(actual_flags, oracle.flags, "committed flags mismatch");
     }
 }
