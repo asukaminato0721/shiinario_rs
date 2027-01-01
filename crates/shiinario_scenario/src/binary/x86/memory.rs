@@ -12,6 +12,7 @@ const MAPPED_LIMIT: usize = 256 * 1024 * 1024;
 pub(super) const PAGE_SHIFT: u32 = 12;
 pub(super) const COW_PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 const PAGE_POOL_CAP: usize = 256;
+const DENSE_PROMOTE_MIN_PAGES: usize = 4;
 
 // On x86-64 the JIT uses inline per-register SegCacheEntry, so the interpreter TLB stays compact (4 KiB).
 #[cfg(target_arch = "x86_64")]
@@ -166,8 +167,11 @@ impl ShadowPage {
 enum SegmentStorage<'a> {
     /// Fixed scratch storage borrowed from `MemoryScratch` (stack & flags).
     DirectMut(&'a mut [u8]),
-    /// Small materialized bank snapshot (invariant: `len <= COW_PAGE_SIZE`).
-    SmallOwned(Vec<u8>),
+    /// Contiguous owned VM storage: either a small (`<= 4 KiB`) bank snapshot,
+    /// or a `Paged` segment consolidated only after `>= 50%` of its pages were
+    /// dirtied (preserving $O(\text{touched bytes})$ copy cost while eliminating
+    /// 4 KiB page thrashing on column-major / strided full-frame kernels).
+    DenseOwned(Vec<u8>),
     /// Read-only VM backing with lazy 4 KiB CoW shadow pages.
     Paged {
         backing: ReadOnlyBacking<'a>,
@@ -177,7 +181,7 @@ enum SegmentStorage<'a> {
 impl<'a> SegmentStorage<'a> {
     fn small_bank(bytes: Vec<u8>) -> Self {
         debug_assert!(bytes.len() <= COW_PAGE_SIZE);
-        Self::SmallOwned(bytes)
+        Self::DenseOwned(bytes)
     }
 
     fn paged(backing: ReadOnlyBacking<'a>) -> Self {
@@ -191,7 +195,7 @@ impl<'a> SegmentStorage<'a> {
     fn len(&self) -> usize {
         match self {
             Self::DirectMut(bytes) => bytes.len(),
-            Self::SmallOwned(bytes) => bytes.len(),
+            Self::DenseOwned(bytes) => bytes.len(),
             Self::Paged { backing, .. } => backing.len(),
         }
     }
@@ -200,7 +204,7 @@ impl<'a> SegmentStorage<'a> {
     fn direct_mut_ptr(&mut self) -> Option<*mut u8> {
         match self {
             Self::DirectMut(bytes) => Some(bytes.as_mut_ptr()),
-            Self::SmallOwned(bytes) => Some(bytes.as_mut_ptr()),
+            Self::DenseOwned(bytes) => Some(bytes.as_mut_ptr()),
             Self::Paged { .. } => None,
         }
     }
@@ -214,7 +218,7 @@ impl<'a> SegmentStorage<'a> {
                 let end = page.end_offset(bytes.len());
                 &bytes[start..end]
             }
-            Self::SmallOwned(bytes) => {
+            Self::DenseOwned(bytes) => {
                 let start = page.start_offset();
                 let end = page.end_offset(bytes.len());
                 &bytes[start..end]
@@ -234,7 +238,7 @@ impl<'a> SegmentStorage<'a> {
     fn copy_out(&self, offset: usize, out: &mut [u8]) {
         match self {
             Self::DirectMut(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
-            Self::SmallOwned(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
+            Self::DenseOwned(bytes) => out.copy_from_slice(&bytes[offset..offset + out.len()]),
             Self::Paged { .. } => {
                 let mut pos = 0usize;
                 while pos < out.len() {
@@ -254,7 +258,7 @@ impl<'a> SegmentStorage<'a> {
     fn matches_bytes(&self, offset: usize, expected: &[u8]) -> bool {
         match self {
             Self::DirectMut(bytes) => &bytes[offset..offset + expected.len()] == expected,
-            Self::SmallOwned(bytes) => &bytes[offset..offset + expected.len()] == expected,
+            Self::DenseOwned(bytes) => &bytes[offset..offset + expected.len()] == expected,
             Self::Paged { .. } => {
                 let mut pos = 0usize;
                 let mut matched = true;
@@ -375,7 +379,7 @@ impl Segment<'_> {
     #[inline(always)]
     fn mark_dirty_in_writable_page(&mut self, offset: usize, length: usize) {
         match &mut self.storage {
-            SegmentStorage::DirectMut(_) | SegmentStorage::SmallOwned(_) => {
+            SegmentStorage::DirectMut(_) | SegmentStorage::DenseOwned(_) => {
                 self.mark_direct_dirty(offset, length);
             }
             SegmentStorage::Paged { shadows, .. } => {
@@ -627,7 +631,7 @@ impl<'a> Memory<'a> {
                 let ptr = unsafe { bytes.as_mut_ptr().add(win_start) };
                 (win_start, win_end, ptr)
             }
-            SegmentStorage::SmallOwned(bytes) => {
+            SegmentStorage::DenseOwned(bytes) => {
                 let (win_start, win_end) = if for_write {
                     if !direct_writable {
                         return None;
@@ -752,7 +756,7 @@ impl<'a> Memory<'a> {
                 let ptr = unsafe { bytes.as_mut_ptr().add(seg_page_offset) };
                 (ptr, true, direct_writable)
             }
-            SegmentStorage::SmallOwned(bytes) => {
+            SegmentStorage::DenseOwned(bytes) => {
                 // SAFETY: `seg_page_offset < bytes.len()`.
                 let ptr = unsafe { bytes.as_mut_ptr().add(seg_page_offset) };
                 (ptr, true, direct_writable)
@@ -837,7 +841,7 @@ impl<'a> Memory<'a> {
                     bytes[cur..cur + take].copy_from_slice(&src_bytes[pos..pos + take]);
                     segment.mark_direct_dirty(cur, take);
                 }
-                SegmentStorage::SmallOwned(bytes) => {
+                SegmentStorage::DenseOwned(bytes) => {
                     bytes[cur..cur + take].copy_from_slice(&src_bytes[pos..pos + take]);
                     if touches_code {
                         segment.mark_direct_dirty(cur, take);
@@ -883,6 +887,41 @@ impl<'a> Memory<'a> {
                             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                             DirtyPolicy::PromotePageForJit => shadow.mark_full_dirty(),
                         }
+                    }
+                    let total_pages = seg_len.div_ceil(COW_PAGE_SIZE);
+                    let should_consolidate = shadows.len() >= DENSE_PROMOTE_MIN_PAGES
+                        && shadows.len() * 2 >= total_pages;
+                    if should_consolidate {
+                        let mut dense = backing.as_slice().to_vec();
+                        let mut shadowed_bytes = 0usize;
+                        let mut dirty_min = usize::MAX;
+                        let mut dirty_max = 0usize;
+                        let old_shadows = std::mem::take(shadows);
+                        for (p_idx, sh) in old_shadows {
+                            let p_start = p_idx.start_offset();
+                            let p_len = usize::from(sh.len);
+                            dense[p_start..p_start + p_len].copy_from_slice(&sh.data[..p_len]);
+                            shadowed_bytes += p_len;
+                            if sh.dirty_start < sh.dirty_end {
+                                dirty_min = dirty_min.min(p_start + usize::from(sh.dirty_start));
+                                dirty_max = dirty_max.max(p_start + usize::from(sh.dirty_end));
+                            }
+                            recycle_page_buf(self.page_pool, sh.data);
+                        }
+                        self.cow_bytes_copied += seg_len.saturating_sub(shadowed_bytes) as u64;
+                        segment.storage = SegmentStorage::DenseOwned(dense);
+                        match policy {
+                            DirtyPolicy::ExactRange => {
+                                if dirty_min < dirty_max {
+                                    segment.mark_direct_dirty(dirty_min, dirty_max - dirty_min);
+                                }
+                            }
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            DirtyPolicy::PromotePageForJit => {
+                                segment.mark_direct_dirty(0, seg_len);
+                            }
+                        }
+                        transitioned = true;
                     }
                 }
             }
@@ -1441,7 +1480,7 @@ impl<'a> Memory<'a> {
                             writes.push(Write::Flags(cells, payload));
                         }
                     }
-                    SegmentStorage::SmallOwned(bytes) => {
+                    SegmentStorage::DenseOwned(bytes) => {
                         if dirty_start < dirty_end {
                             let range = dirty_start..dirty_end;
                             let address = base
