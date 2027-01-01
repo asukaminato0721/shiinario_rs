@@ -10,5 +10,11 @@ struct Vertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f3
     return result;
 }
 @fragment fn fragment(in: Vertex) -> @location(0) vec4<f32> {
-    return textureSample(canvas, canvas_sampler, in.uv);
+    let src_size = vec2<f32>(textureDimensions(canvas));
+    let texel = in.uv * src_size;
+    let scale = max(1.0 / max(fwidth(texel), vec2<f32>(1e-5)), vec2<f32>(1.0));
+    let region = 0.5 - 0.5 / scale;
+    let center = fract(texel) - 0.5;
+    let adjusted = (center - clamp(center, -region, region)) * scale + 0.5;
+    return textureSample(canvas, canvas_sampler, (floor(texel) + adjusted) / src_size);
 }

@@ -30,9 +30,23 @@ enum Kind {
     Count,
     AltCount,
     Ushimitsu,
+    Nukitashi2,
+    Saimin,
 }
 
 impl ExtraCrypt {
+    pub(crate) fn from_maki_fes(seed: u32, table: Vec<u8>) -> Result<Self> {
+        ensure!(!table.is_empty(), "empty MakiFes extra crypt table");
+        Ok(Self {
+            kind: Kind::MakiFes,
+            seed,
+            table,
+            min: 0x400,
+            post: 0x200,
+            size: 0x100,
+        })
+    }
+
     pub(crate) fn from_record(doc: &Document<'_>, value: &Value<'_>) -> Result<Option<Self>> {
         let value = doc.resolve(value)?;
         if matches!(value, Value::Null) {
@@ -58,6 +72,8 @@ impl ExtraCrypt {
             Some("CountCrypt") => Kind::Count,
             Some("AltCountCrypt") => Kind::AltCount,
             Some("UshimitsuCrypt") => Kind::Ushimitsu,
+            Some("Nukitashi2Crypt") => Kind::Nukitashi2,
+            Some("SaiminCrypt") => Kind::Saimin,
             _ => bail!("unknown extra crypt class {name}"),
         };
         let mut result = Self {
@@ -98,6 +114,9 @@ impl ExtraCrypt {
             );
         } else if kind == Kind::Ushimitsu {
             result.seed = number("m_key")?;
+        } else if matches!(kind, Kind::Nukitashi2 | Kind::Saimin) {
+            result.table = doc.bytes(doc.field(value, "Key")?)?.to_vec();
+            ensure!(!result.table.is_empty(), "empty extra crypt key");
         }
         Ok(Some(result))
     }
@@ -185,6 +204,22 @@ impl ExtraCrypt {
                 for pos in (0..0x100).step_by(4) {
                     xor_word(data, pos, self.seed)?;
                 }
+            }
+            Nukitashi2 | Saimin if !post && len >= 0x200 => {
+                let count = (len & 0x7e) | 1;
+                ensure!(
+                    self.table.len() >= count.min(0x40),
+                    "extra crypt key shorter than encrypted prefix"
+                );
+                for (i, byte) in data[..count].iter_mut().enumerate() {
+                    *byte ^= self.table[i % 0x40];
+                }
+                let length_at = if self.kind == Nukitashi2 {
+                    0x100
+                } else {
+                    0x104
+                };
+                xor_word(data, length_at, len as u32)?;
             }
             Dodakure | Jokers | Binbo
                 if post && len >= if self.kind == Jokers { 0x400 } else { 0x200 } =>
@@ -409,5 +444,37 @@ mod tests {
         lz[12..17].copy_from_slice(&[b'A', 255, 0, 0, 0]);
         make(Kind::Binbo).decrypt(&mut lz, true).unwrap();
         assert_eq!(&lz[..6], b"AAAAAA");
+    }
+
+    #[test]
+    fn nukitashi2_and_saimin_prefix_xor_and_length_word() {
+        let key: Vec<u8> = (0..64).map(|i| (i * 5 + 7) as u8).collect();
+        for (kind, length_at) in [(Kind::Nukitashi2, 0x100usize), (Kind::Saimin, 0x104usize)] {
+            let crypt = ExtraCrypt {
+                kind,
+                seed: 0,
+                table: key.clone(),
+                min: 0x200,
+                post: 0x200,
+                size: 0x100,
+            };
+            let len = 0x246usize;
+            let count = (len & 0x7e) | 1;
+            let original: Vec<u8> = (0..len).map(|i| (i * 13 + 1) as u8).collect();
+            let mut data = original.clone();
+            crypt.decrypt(&mut data, true).unwrap();
+            assert_eq!(data, original);
+            crypt.decrypt(&mut data, false).unwrap();
+            for i in 0..count {
+                assert_eq!(data[i], original[i] ^ key[i % 64]);
+            }
+            assert_eq!(
+                u32::from_le_bytes(data[length_at..length_at + 4].try_into().unwrap()),
+                u32::from_le_bytes(original[length_at..length_at + 4].try_into().unwrap())
+                    ^ len as u32
+            );
+            crypt.decrypt(&mut data, false).unwrap();
+            assert_eq!(data, original);
+        }
     }
 }

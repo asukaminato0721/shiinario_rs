@@ -11,7 +11,7 @@ mod recovery;
 use anyhow::{Context, Result, ensure};
 use fs::File;
 use profile::Profile;
-pub use recovery::{engine_executable, engine_integrity};
+pub use recovery::{DateEvidence, DateFinding, engine_executable, engine_integrity, find_decode_date};
 use serde::Serialize;
 use std::sync::Arc;
 use std::{
@@ -185,12 +185,22 @@ impl Archive {
             };
         }
         let size = u32le(&data[4..]);
-        let sig = u32le(&data)
+        let raw_sig = u32le(&data);
+        let xored_sig = raw_sig
             ^ if self.version > 110 {
                 (size ^ 0x82ad82) & 0xffffff
             } else {
                 0
             };
+        let is_packed = |value: u32| matches!(value & 0xffffff, 0x314859 | 0x4b5059 | 0x5a4c59);
+        // Repacked fan-translation archives often store plaintext YH1/YPK/YLZ headers
+        // without XORing by (unpacked_size ^ 0x82AD82). Fall back only when the XORed
+        // signature is not packed and the raw signature is.
+        let sig = if self.version > 110 && !is_packed(xored_sig) && is_packed(raw_sig) {
+            raw_sig
+        } else {
+            xored_sig
+        };
         if self.version > 110 {
             if entry.flags & 0x80000000 != 0 {
                 crypt::decrypt(&self.profile, self.version, &mut data[8..])?;
@@ -203,7 +213,7 @@ impl Archive {
                 crypt::decrypt2(&self.profile, &mut data[8..])?;
             }
         }
-        let compressed = matches!(sig & 0xffffff, 0x314859 | 0x4b5059 | 0x5a4c59);
+        let compressed = is_packed(sig);
         let mut output = compression::unpack(sig, &mut data, size as usize)
             .with_context(|| format!("{}:{}", self.path.display(), entry.name))?;
         if compressed && self.version > 110 {
@@ -284,5 +294,46 @@ mod archive_versions {
             assert_eq!(archive.read(&archive.entries[0]).unwrap(), payload);
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn repacked_unxored_ypk_entry_decompresses() {
+        use std::io::Write;
+        let payload = b"repacked translation scenario line\r\n";
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut stored = Vec::new();
+        // Plaintext "YPK\0" header (not XORed with unpacked_size ^ 0x82AD82).
+        stored.extend_from_slice(b"YPK\0");
+        stored.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        stored.extend_from_slice(&compressed);
+
+        let path = std::env::temp_dir().join(format!(
+            "shiinario-repacked-unxored-{}.war",
+            std::process::id()
+        ));
+        let mut file = b"WARC 1.7".to_vec();
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&stored);
+        std::fs::write(&path, &file).unwrap();
+
+        let archive = Archive {
+            path: path.clone(),
+            entries: vec![Entry {
+                name: "START.SCN".into(),
+                offset: 12,
+                size: stored.len() as u32,
+                unpacked_size: payload.len() as u32,
+                filetime: 0,
+                flags: 0x0000_0003,
+            }],
+            profile: Arc::new(crate::profile::oracle_profile(2470)),
+            version: 170,
+        };
+        let decoded = archive.read(&archive.entries[0]).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(decoded, payload);
     }
 }

@@ -1,7 +1,10 @@
 //! Verified subset of the supplied v2.47 engine. See docs/SCN_RESEARCH.md.
 use crate::{Event, Location, SharedMemory};
 use anyhow::{Context, Result, bail, ensure};
-use shiinario_core::{EngineVersion, Viewport};
+use shiinario_core::{
+    DirectMovieDialect, DrawItemDialect, EngineVersion, FormatArgsDialect, ImageOpDialect,
+    MusicDialect, Viewport,
+};
 use std::sync::Arc;
 mod compat;
 mod dll;
@@ -102,6 +105,35 @@ pub enum GdiCommand {
     Ellipse { dc: u32, rect: [i32; 4] },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ImageBoxBlur {
+    pub destination: [u32; 2],
+    pub destination_rect: [i32; 4],
+    pub source: [u32; 2],
+    pub source_origin: [i32; 2],
+    pub radius: [u32; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RectCrossfade {
+    pub destination: [i32; 2],
+    pub size: [i32; 2],
+    pub from: i32,
+    pub from_origin: [i32; 2],
+    pub to: u32,
+    pub to_origin: [i32; 2],
+    pub duration_ms: u32,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CustomBitmapGlyph {
+    pub code: u16,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 /// 0574 uses IEEE-754 f32 bit patterns for angle (degrees) and x/y scales.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ImageAffine {
@@ -177,6 +209,11 @@ pub enum MovieCommand {
         surface: u32,
         position: [i32; 2],
     },
+    SetTarget {
+        surface: u32,
+        position: [i32; 2],
+    },
+    WaitFrame,
     Pause,
     Play,
     Status,
@@ -247,7 +284,31 @@ pub enum PlatformRequest {
     PlayMovies {
         ids: Vec<u32>,
     },
+    PlayDirectMovies {
+        ids: Vec<u32>,
+    },
     DirectShowAvailable,
+    BoxBlurImage(ImageBoxBlur),
+    ArchiveFileExists {
+        archive: Option<String>,
+        name: String,
+    },
+    DrawBitmapGlyph {
+        surface: u32,
+        position: [i32; 2],
+        width: u32,
+        height: u32,
+        color: [u8; 3],
+        pixels: Vec<u8>,
+    },
+    CrossfadeRect(RectCrossfade),
+    GetAudioStreamElapsed {
+        handle: u32,
+    },
+    CopyArchiveFile {
+        folder: String,
+        name: String,
+    },
     /// Controls plus bit 16 for the WM_CHAR-style latch. A clear only resets
     /// that latch; it does not consume physical button/key state.
     TextInput {
@@ -683,6 +744,7 @@ struct WindowCallback {
 enum QueuedWindowMessage {
     Message([u32; 4]),
     CloseHook,
+    ClickSlot(u32),
 }
 
 fn bank_base(tag: u8) -> u32 {
@@ -809,6 +871,10 @@ enum PreEffect {
     StageText(u32),
     ResumeStagedText(u32, Destination),
     SelectTextContext(u32),
+    SetCustomGlyph {
+        slot: u32,
+        glyph: Option<CustomBitmapGlyph>,
+    },
     CreateDrawList(u32, usize),
     AppendDrawItem(ImageDraw),
     CreateRiotContext(u32),
@@ -840,6 +906,7 @@ enum PendingTarget {
     Counter(usize, u32),
     Timer(bool),
     Delay(u32),
+    PerfCounter([Destination; 2]),
 }
 
 struct Scenario {
@@ -1044,8 +1111,19 @@ pub struct BinaryVm {
     // Some(true) resets this task's epoch; Some(false) reads elapsed time.
     pending_timer: Option<bool>,
     pending_delay: Option<u32>,
+    pending_perf_counter: Option<[Destination; 2]>,
+    perf_counter_reads: u64,
     has_pending_target: bool,
     task_timers: std::collections::BTreeMap<u32, u32>,
+    custom_glyphs: std::collections::BTreeMap<(u32, u32), CustomBitmapGlyph>,
+    last_char_box: [i32; 4],
+    last_char_bytes: Vec<u8>,
+    left_click_slot: Option<u32>,
+    right_click_slot: Option<u32>,
+    loop_sleep_ms: u32,
+    legacy_engine_flag: u32,
+    frame_counter: u64,
+    legacy_poll_state: std::collections::BTreeMap<(u32, u16), (u64, usize)>,
     context_flags: u32,
     message_mode: u32,
     background_mode: u32,
@@ -1190,8 +1268,19 @@ impl BinaryVm {
             pending_file: None,
             pending_timer: None,
             pending_delay: None,
+            pending_perf_counter: None,
+            perf_counter_reads: 0,
             has_pending_target: false,
             task_timers: Default::default(),
+            custom_glyphs: Default::default(),
+            last_char_box: [0; 4],
+            last_char_bytes: Vec::new(),
+            left_click_slot: None,
+            right_click_slot: None,
+            loop_sleep_ms: 0,
+            legacy_engine_flag: 0,
+            frame_counter: 0,
+            legacy_poll_state: Default::default(),
             text_style: Default::default(),
             text_encoding: Default::default(),
             text_context: 0,
@@ -1328,7 +1417,43 @@ impl BinaryVm {
         self.text_contexts.insert(self.text_context, previous);
         self.text_context = id;
     }
+    pub(super) fn custom_glyph_for(&self, code: u16) -> Option<&CustomBitmapGlyph> {
+        self.custom_glyphs
+            .range((self.text_context, 0)..=(self.text_context, u32::MAX))
+            .find_map(|(_, glyph)| (glyph.code == code).then_some(glyph))
+    }
+
+    fn should_yield_legacy_poll(&mut self) -> bool {
+        if !self.version.dialect().yield_on_repeat_poll {
+            return false;
+        }
+        let Some(bytes) = self.data.get(self.pc..self.pc + 2) else {
+            return false;
+        };
+        let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let tracked = matches!(
+            opcode,
+            0x03bd | 0x03bc | 0x03b6 | 0x0456 | 0x0458 | 0x05b9 | 0x06e8
+        );
+        if !tracked {
+            return false;
+        }
+        let key = (self.current_task, opcode);
+        let repeat = self
+            .legacy_poll_state
+            .get(&key)
+            .is_some_and(|&(frame, prev_pc)| {
+                frame == self.frame_counter && (opcode != 0x03bd || prev_pc == self.pc)
+            });
+        if !repeat {
+            self.legacy_poll_state
+                .insert(key, (self.frame_counter, self.pc));
+        }
+        repeat
+    }
+
     fn scheduler_poll(&mut self) -> Event {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         let event = Event::SchedulerPoll;
         self.pending = Some((event.clone(), None));
         event
@@ -1338,6 +1463,18 @@ impl BinaryVm {
     /// The 07e4 task receives hwnd/message/wparam/lparam. An unconsumed WM_CLOSE
     /// then invokes the 078a task without arguments, as in v2.48 4362cc.
     pub fn window_message(&mut self, message: u32, wparam: u32, lparam: u32) {
+        if message == 0x201
+            && let Some(slot) = self.left_click_slot
+        {
+            self.window_messages
+                .push_back(QueuedWindowMessage::ClickSlot(slot));
+        }
+        if message == 0x204
+            && let Some(slot) = self.right_click_slot
+        {
+            self.window_messages
+                .push_back(QueuedWindowMessage::ClickSlot(slot));
+        }
         if message == 0x10
             || self.callback_tasks.contains_key(&0x07e4)
             || (message == 0x104 && wparam == 0x0d && self.callback_tasks.contains_key(&0x0794))
@@ -1383,66 +1520,83 @@ impl BinaryVm {
             self.select_task(previous);
         }
         if self.window_callback.is_none() {
-            while let Some(message) = self.window_messages.pop_front() {
-                let (arguments, close_hook) = match message {
-                    QueuedWindowMessage::Message(arguments) => (arguments, false),
-                    QueuedWindowMessage::CloseHook => ([0, 0x10, 0, 0], true),
-                };
-                // v2.48 4365e9 handles WM_SYSKEYDOWN/VK_RETURN by running
-                // the 0794 task synchronously, without window-message arguments.
-                let alt_enter = arguments[1] == 0x104
-                    && arguments[2] == 0x0d
-                    && self.callback_tasks.contains_key(&0x0794);
-                let timer = arguments[1] == 0x113 && self.callback_tasks.contains_key(&0x0af0);
-                let generic = self
-                    .callback_tasks
-                    .get(&0x07e4)
-                    .is_some_and(|task| self.task_entries.contains_key(task));
-                let close_hook = close_hook || (arguments[1] == 0x10 && !generic);
-                let callback = self
-                    .callback_tasks
-                    .get(&if close_hook {
-                        0x078a
-                    } else if alt_enter {
-                        0x0794
-                    } else if timer {
-                        0x0af0
-                    } else {
-                        0x07e4
-                    })
-                    .and_then(|&id| self.task_entries.get(&id).map(|&(base, pc)| (id, base, pc)));
-                let Some((id, base, pc)) = callback else {
-                    if arguments[1] == 0x10 {
-                        self.ended = true;
-                        return Ok(Event::End);
+            let mut dispatched = false;
+            while !dispatched && let Some(message) = self.window_messages.pop_front() {
+                match message {
+                    QueuedWindowMessage::ClickSlot(slot) => {
+                        if self.task_flags(slot) & 1 == 0
+                            && let Some(&(base, pc)) = self.task_entries.get(&slot)
+                        {
+                            self.apply_task_restart(TaskRestart {
+                                id: slot,
+                                base,
+                                entry: pc,
+                            });
+                        }
                     }
-                    continue;
-                };
-                ensure!(id != self.current_task, "recursive window callback");
-                let previous = self.current_task;
-                self.select_task(id);
-                let count = if close_hook || alt_enter || timer {
-                    0
-                } else {
-                    4
-                };
-                ensure!(self.sp >= count, "window callback stack overflow");
-                self.window_callback = Some(WindowCallback {
-                    previous,
-                    stack_pointer: self.sp,
-                    kind: if close_hook {
-                        WindowCallbackKind::Close
-                    } else {
-                        WindowCallbackKind::Message(arguments[1])
-                    },
-                });
-                self.sp -= count;
-                self.banks.get_mut(&8).unwrap()[self.sp..self.sp + count]
-                    .copy_from_slice(&arguments[..count]);
-                self.switch_scenario(base);
-                self.pc = pc;
-                self.context_flags = 1;
-                break;
+                    QueuedWindowMessage::Message(_) | QueuedWindowMessage::CloseHook => {
+                        let (arguments, close_hook) = match message {
+                            QueuedWindowMessage::Message(arguments) => (arguments, false),
+                            QueuedWindowMessage::CloseHook => ([0, 0x10, 0, 0], true),
+                            QueuedWindowMessage::ClickSlot(_) => unreachable!(),
+                        };
+                        // v2.48 4365e9 handles WM_SYSKEYDOWN/VK_RETURN by running
+                        // the 0794 task synchronously, without window-message arguments.
+                        let alt_enter = arguments[1] == 0x104
+                            && arguments[2] == 0x0d
+                            && self.callback_tasks.contains_key(&0x0794);
+                        let timer = arguments[1] == 0x113 && self.callback_tasks.contains_key(&0x0af0);
+                        let generic = self
+                            .callback_tasks
+                            .get(&0x07e4)
+                            .is_some_and(|task| self.task_entries.contains_key(task));
+                        let close_hook = close_hook || (arguments[1] == 0x10 && !generic);
+                        let callback = self
+                            .callback_tasks
+                            .get(&if close_hook {
+                                0x078a
+                            } else if alt_enter {
+                                0x0794
+                            } else if timer {
+                                0x0af0
+                            } else {
+                                0x07e4
+                            })
+                            .and_then(|&id| {
+                                self.task_entries.get(&id).map(|&(base, pc)| (id, base, pc))
+                            });
+                        if let Some((id, base, pc)) = callback {
+                            ensure!(id != self.current_task, "recursive window callback");
+                            let previous = self.current_task;
+                            self.select_task(id);
+                            let count = if close_hook || alt_enter || timer {
+                                0
+                            } else {
+                                4
+                            };
+                            ensure!(self.sp >= count, "window callback stack overflow");
+                            self.window_callback = Some(WindowCallback {
+                                previous,
+                                stack_pointer: self.sp,
+                                kind: if close_hook {
+                                    WindowCallbackKind::Close
+                                } else {
+                                    WindowCallbackKind::Message(arguments[1])
+                                },
+                            });
+                            self.sp -= count;
+                            self.banks.get_mut(&8).unwrap()[self.sp..self.sp + count]
+                                .copy_from_slice(&arguments[..count]);
+                            self.switch_scenario(base);
+                            self.pc = pc;
+                            self.context_flags = 1;
+                            dispatched = true;
+                        } else if arguments[1] == 0x10 {
+                            self.ended = true;
+                            return Ok(Event::End);
+                        }
+                    }
+                }
             }
         }
         if self.window_callback.is_some() {
@@ -1496,6 +1650,10 @@ impl BinaryVm {
             self.scheduler.dispatching = true;
             self.scheduler.used = 0;
             self.scheduler.yielded = false;
+        }
+        if self.should_yield_legacy_poll() {
+            self.scheduler.yielded = true;
+            return Ok(self.scheduler_poll());
         }
         let event = self.step()?;
         self.scheduler.used += 1;
@@ -1571,7 +1729,9 @@ impl BinaryVm {
         if let Some((Event::Platform { location, request }, _)) = &self.pending {
             if matches!(
                 request,
-                PlatformRequest::WaitControl { .. } | PlatformRequest::FadeFrame { .. }
+                PlatformRequest::WaitControl { .. }
+                    | PlatformRequest::FadeFrame { .. }
+                    | PlatformRequest::CrossfadeRect(_)
             ) {
                 ensure!(value <= 1, "control wait requires a Boolean reply");
                 if value == 0 {
@@ -1604,6 +1764,7 @@ impl BinaryVm {
                     | PlatformRequest::CreateAudioStream { .. }
                     | PlatformRequest::DrawGlyph { .. }
                     | PlatformRequest::DrawImageGlyph { .. }
+                    | PlatformRequest::DrawBitmapGlyph { .. }
                     | PlatformRequest::CreateSurface { .. }
                     | PlatformRequest::ReleaseSurface { .. }
                     | PlatformRequest::LoadImage { .. }
@@ -1647,6 +1808,15 @@ impl BinaryVm {
                 },
                 None,
             ));
+            return Ok(());
+        }
+        if let Some([lo_dst, hi_dst]) = self.pending_perf_counter.take() {
+            self.perf_counter_reads = self.perf_counter_reads.wrapping_add(100);
+            let now_us = u64::from(value)
+                .wrapping_mul(1000)
+                .wrapping_add(self.perf_counter_reads);
+            self.write(lo_dst, now_us as u32)?;
+            self.write(hi_dst, (now_us >> 32) as u32)?;
             return Ok(());
         }
         if let Some((index, initial)) = self.pending_counter.take() {
@@ -2341,7 +2511,8 @@ impl BinaryVm {
                 // local or global matches. v2.47's 4352c0 does not. Indirect
                 // destinations still require an existing pointer variable.
                 if tag & 0x7f == 0x12
-                    && (self.version == EngineVersion::V2_36 || name.starts_with(b".."))
+                    && (self.version.dialect().draw_item == DrawItemDialect::LegacyVariable
+                        || name.starts_with(b".."))
                     && self.find_named_address(&name).is_none()
                 {
                     let mut key = [0; 32];
@@ -2878,6 +3049,17 @@ impl BinaryVm {
             PreEffect::SelectTextContext(id) => {
                 self.select_text_context(id);
             }
+            PreEffect::SetCustomGlyph { slot, glyph } => {
+                let key = (self.text_context, slot);
+                match glyph {
+                    Some(glyph) => {
+                        self.custom_glyphs.insert(key, glyph);
+                    }
+                    None => {
+                        self.custom_glyphs.remove(&key);
+                    }
+                }
+            }
             PreEffect::CreateDrawList(id, capacity) => {
                 self.create_draw_list(id, capacity)?;
             }
@@ -3055,6 +3237,7 @@ impl BinaryVm {
         self.pending_counter = None;
         self.pending_timer = None;
         self.pending_delay = None;
+        self.pending_perf_counter = None;
         self.has_pending_target = target.is_some();
         if let Some(target) = target {
             match target {
@@ -3066,6 +3249,7 @@ impl BinaryVm {
                 PendingTarget::Counter(idx, val) => self.pending_counter = Some((idx, val)),
                 PendingTarget::Timer(reset) => self.pending_timer = Some(reset),
                 PendingTarget::Delay(ms) => self.pending_delay = Some(ms),
+                PendingTarget::PerfCounter(d) => self.pending_perf_counter = Some(d),
             }
         }
     }
@@ -3210,36 +3394,142 @@ impl BinaryVm {
                     request = Some(PlatformRequest::Movie { id, command });
                 }
             },
-            0x05c9..=0x05cd | 0x05d3 | 0x05d4 | 0x05d6 | 0x05d8 => scan::Layout::Operands(match opcode { 0x05c9 | 0x05d3 => 3, 0x05d4 => 4, 0x05ca..=0x05cc => 1, _ => 2 }) => {
+            0x05c9..=0x05d1 | 0x05d3 | 0x05d4 | 0x05d6..=0x05d8 => scan::Layout::Operands(match opcode {
+                0x05c9 | 0x05d1 | 0x05d3 => 3,
+                0x05d4 => 4,
+                0x05ca..=0x05cc => 1,
+                _ => 2,
+            }) => {
                 let id = self.read(&mut cursor)?;
                 ensure!(id < 16, "DirectShow movie slot out of bounds");
-                let command = match opcode {
-                    0x05c9 => MovieCommand::Open {
+                let direct_movie = self.version.dialect().direct_movie;
+                let command = match (opcode, direct_movie) {
+                    (0x05c9, DirectMovieDialect::V249) => {
+                        let file_ptr = self.read(&mut cursor)?;
+                        let flags = self.read(&mut cursor)?;
+                        let name = if file_ptr == 0 {
+                            String::new()
+                        } else {
+                            self.window_title(file_ptr)?
+                        };
+                        let surface = if flags & 0x8000_0000 != 0 {
+                            (flags >> 16) & 0xff
+                        } else {
+                            u32::MAX
+                        };
+                        MovieCommand::Open {
+                            name,
+                            flags: (flags & 1) | (flags & 0x8000_0000),
+                            surface,
+                            play: true,
+                        }
+                    }
+                    (0x05c9, DirectMovieDialect::V247) => MovieCommand::Open {
                         name: self.window_title(self.read(&mut cursor)?)?,
-                        flags: self.read(&mut cursor)?, surface: 0, play: true,
+                        flags: self.read(&mut cursor)?,
+                        surface: u32::MAX,
+                        play: true,
                     },
-                    0x05ca => MovieCommand::Close,
-                    0x05cb => MovieCommand::Pause,
-                    0x05cc => MovieCommand::Play,
-                    0x05cd => {
+                    (0x05d1, dialect) => {
+                        let name = self.window_title(self.read(&mut cursor)?)?;
+                        let flags = self.read(&mut cursor)?;
+                        MovieCommand::Open {
+                            name,
+                            flags: match dialect {
+                                DirectMovieDialect::V249 => u32::MAX,
+                                DirectMovieDialect::V247 => flags,
+                            },
+                            surface: u32::MAX,
+                            play: false,
+                        }
+                    }
+                    (0x05ca, _) => MovieCommand::Close,
+                    (0x05cb, _) => MovieCommand::Pause,
+                    (0x05cc, _) => MovieCommand::Play,
+                    (0x05cd, _) => {
                         response_destination = Some(self.destination(&mut cursor)?);
                         MovieCommand::Status
+                    }
+                    (0x05ce, _) => {
+                        response_destination = Some(self.destination(&mut cursor)?);
+                        MovieCommand::Position
+                    }
+                    (0x05cf, _) => MovieCommand::Seek {
+                        milliseconds: self.read(&mut cursor)?.saturating_mul(1000),
                     },
-                    0x05d3 => {
+                    (0x05d0, _) => {
+                        response_destination = Some(self.destination(&mut cursor)?);
+                        MovieCommand::LoopCount
+                    }
+                    (0x05d3, _) => {
                         pending_target = Some(PendingTarget::Point([
                             self.destination(&mut cursor)?,
                             self.destination(&mut cursor)?,
                         ]));
                         MovieCommand::Dimensions
-                    },
-                    0x05d4 => {
+                    }
+                    (0x05d4, dialect) => {
                         let surface = self.read(&mut cursor)?;
-                        ensure!(surface < 256, "movie destination surface out of bounds");
-                        MovieCommand::DrawToSurface { surface, position: [
-                            self.read(&mut cursor)? as i32, self.read(&mut cursor)? as i32,
-                        ] }
+                        let detach_allowed = dialect == DirectMovieDialect::V249 && surface == u32::MAX;
+                        ensure!(
+                            surface < 256 || detach_allowed,
+                            "movie destination surface out of bounds"
+                        );
+                        MovieCommand::DrawToSurface {
+                            surface,
+                            position: [
+                                self.read(&mut cursor)? as i32,
+                                self.read(&mut cursor)? as i32,
+                            ],
+                        }
+                    }
+                    (0x05d6, DirectMovieDialect::V249) => MovieCommand::WaitFrame,
+                    (0x05d7, _) => {
+                        response_destination = Some(self.destination(&mut cursor)?);
+                        MovieCommand::Volume
+                    }
+                    _ => MovieCommand::SetVolume {
+                        percent: self.read(&mut cursor)?,
                     },
-                    _ => MovieCommand::SetVolume { percent: self.read(&mut cursor)? },
+                };
+                request = Some(PlatformRequest::DirectMovie { id, command });
+            },
+            0x05d2 => scan::Layout::DirectMovie => {
+                let mut ids = Vec::new();
+                let mut more = true;
+                while more {
+                    let id = self.read(&mut cursor)?;
+                    if id == u32::MAX {
+                        more = false;
+                    } else {
+                        ensure!(id < 16 && ids.len() < 16, "invalid DirectShow movie play list");
+                        ids.push(id);
+                    }
+                }
+                request = Some(PlatformRequest::PlayDirectMovies { ids });
+            },
+            0x05d5 => scan::Layout::DirectMovie => {
+                let id = self.read(&mut cursor)?;
+                ensure!(id < 16, "DirectShow movie slot out of bounds");
+                let command = match self.version.dialect().direct_movie {
+                    DirectMovieDialect::V249 => {
+                        let surface = self.read(&mut cursor)?;
+                        ensure!(
+                            surface < 256 || surface == u32::MAX,
+                            "movie destination surface out of bounds"
+                        );
+                        MovieCommand::SetTarget {
+                            surface,
+                            position: [
+                                self.read(&mut cursor)? as i32,
+                                self.read(&mut cursor)? as i32,
+                            ],
+                        }
+                    }
+                    DirectMovieDialect::V247 => {
+                        response_destination = Some(self.destination(&mut cursor)?);
+                        MovieCommand::Volume
+                    }
                 };
                 request = Some(PlatformRequest::DirectMovie { id, command });
             },
@@ -3888,24 +4178,36 @@ impl BinaryVm {
                 });
             },
             0x055a => scan::Layout::Operands(5) => {
-                request = Some(PlatformRequest::CreateImage {
-                    id: self.read(&mut cursor)?,
-                    width: self.read(&mut cursor)?,
-                    height: self.read(&mut cursor)?,
-                    bytes_per_pixel: self.read(&mut cursor)?,
-                    frames: self.read(&mut cursor)?,
-                });
+                match self.version.dialect().image_op {
+                    ImageOpDialect::LegacyStub => {
+                        let _ = self.read(&mut cursor)?;
+                    }
+                    ImageOpDialect::MutableImage => {
+                        request = Some(PlatformRequest::CreateImage {
+                            id: self.read(&mut cursor)?,
+                            width: self.read(&mut cursor)?,
+                            height: self.read(&mut cursor)?,
+                            bytes_per_pixel: self.read(&mut cursor)?,
+                            frames: self.read(&mut cursor)?,
+                        });
+                    }
+                }
             },
             0x055b => scan::Layout::Operands(7) => {
-                request = Some(PlatformRequest::FillImage {
-                    id: self.read(&mut cursor)?,
-                    frame: self.read(&mut cursor)?,
-                    x: self.read(&mut cursor)?,
-                    y: self.read(&mut cursor)?,
-                    width: self.read(&mut cursor)?,
-                    height: self.read(&mut cursor)?,
-                    color: self.read(&mut cursor)?,
-                });
+                match self.version.dialect().image_op {
+                    ImageOpDialect::LegacyStub => {}
+                    ImageOpDialect::MutableImage => {
+                        request = Some(PlatformRequest::FillImage {
+                            id: self.read(&mut cursor)?,
+                            frame: self.read(&mut cursor)?,
+                            x: self.read(&mut cursor)?,
+                            y: self.read(&mut cursor)?,
+                            width: self.read(&mut cursor)?,
+                            height: self.read(&mut cursor)?,
+                            color: self.read(&mut cursor)?,
+                        });
+                    }
+                }
             },
             0x055c => scan::Layout::Operands(2) => {
                 // v2.48 41f640 -> 4113d0 copies the complete DIB into one frame.
@@ -4022,8 +4324,8 @@ impl BinaryVm {
                     y: self.read(&mut cursor)? as i32,
                     extra: [self.read(&mut cursor)?, 0],
                 };
-                match self.version {
-                    EngineVersion::V2_36 => {
+                match self.version.dialect().draw_item {
+                    DrawItemDialect::LegacyVariable => {
                         // Original 4110d0 reads seven base operands, followed
                         // by optional flag bits and RGB values.
                         if item.flags & 0x6000_0000 != 0 {
@@ -4036,10 +4338,7 @@ impl BinaryVm {
                             item.extra[1] = red | green << 8 | blue << 16;
                         }
                     }
-                    EngineVersion::V2_47
-                    | EngineVersion::V2_48
-                    | EngineVersion::V2_49
-                    | EngineVersion::Unverified(_) => item.extra[1] = self.read(&mut cursor)?,
+                    DrawItemDialect::FixedEight => item.extra[1] = self.read(&mut cursor)?,
                 }
                 pre_effect = Some(PreEffect::AppendDrawItem(item));
             },
@@ -4462,7 +4761,13 @@ impl BinaryVm {
                 let destination = self.read(&mut cursor)?;
                 let format_address = self.read(&mut cursor)?;
                 let format = self.string_bytes(format_address)?;
-                let arguments = self.read(&mut cursor)?;
+                let arguments = match self.version.dialect().format_args {
+                    FormatArgsDialect::VarAddress => {
+                        let tag = cursor.byte()?;
+                        self.operand_address(tag, &mut cursor)?
+                    }
+                    FormatArgsDialect::Value => self.read(&mut cursor)?,
+                };
                 let mut argument_bytes = 0;
                 let mut bytes = crate::format::ansi_format_with(
                     &format,
@@ -4582,19 +4887,31 @@ impl BinaryVm {
                 let slot = self.read(&mut cursor)?;
                 ensure!(slot < 1024, "custom glyph slot out of bounds");
                 let character_ptr = self.read(&mut cursor)?;
-                if character_ptr != 0 {
-                    self.memory_range(character_ptr, 2)?;
-                    let width = self.read(&mut cursor)? as usize;
-                    let height = self.read(&mut cursor)? as usize;
+                let glyph = if character_ptr != 0 {
+                    let pair = self.memory_read(character_ptr, 2)?;
+                    let width = self.read(&mut cursor)?;
+                    let height = self.read(&mut cursor)?;
                     let pixels_ptr = self.read(&mut cursor)?;
                     ensure!(
                         width <= 256 && height <= 256,
                         "custom glyph dimensions {width}x{height} exceed 256"
                     );
-                    if width > 0 && height > 0 {
-                        self.memory_range(pixels_ptr, width * height)?;
-                    }
-                }
+                    let byte_len = (width as usize) * (height as usize);
+                    let pixels = if byte_len > 0 {
+                        self.memory_read(pixels_ptr, byte_len)?
+                    } else {
+                        Vec::new()
+                    };
+                    Some(CustomBitmapGlyph {
+                        code: u16::from_be_bytes([pair[0], pair[1]]),
+                        width,
+                        height,
+                        pixels,
+                    })
+                } else {
+                    None
+                };
+                pre_effect = Some(PreEffect::SetCustomGlyph { slot, glyph });
             },
             0x0078 | 0x007a => scan::Layout::TextPosition => {
                 let x = self.read(&mut cursor)?;
@@ -5922,6 +6239,226 @@ impl BinaryVm {
                 request = Some(PlatformRequest::DestroyMenu {
                     menu: self.read(&mut cursor)?,
                 });
+            },
+            0x1072 => scan::Layout::Operands(12) => {
+                // v2.50 separable box blur between image frames.
+                let dst_slot = self.read(&mut cursor)?;
+                let dst_frame = self.read(&mut cursor)?;
+                let x = self.read(&mut cursor)? as i32;
+                let y = self.read(&mut cursor)? as i32;
+                let w = self.read(&mut cursor)? as i32;
+                let h = self.read(&mut cursor)? as i32;
+                let src_slot = self.read(&mut cursor)?;
+                let src_frame = self.read(&mut cursor)?;
+                let sx = self.read(&mut cursor)? as i32;
+                let sy = self.read(&mut cursor)? as i32;
+                let rx = self.read(&mut cursor)?.max(1);
+                let ry = self.read(&mut cursor)?.max(1);
+                ensure!(
+                    dst_slot < self.version.max_image_slots()
+                        && src_slot < self.version.max_image_slots(),
+                    "box blur image slot out of bounds"
+                );
+                request = Some(PlatformRequest::BoxBlurImage(ImageBoxBlur {
+                    destination: [dst_slot, dst_frame],
+                    destination_rect: [x, y, w, h],
+                    source: [src_slot, src_frame],
+                    source_origin: [sx, sy],
+                    radius: [rx, ry],
+                }));
+            },
+            0x0113 => scan::Layout::Operands(3) => {
+                // v2.50 archive file existence check.
+                let archive_ptr = self.read(&mut cursor)?;
+                let archive = if archive_ptr == 0 {
+                    None
+                } else {
+                    Some(self.string(archive_ptr)?)
+                };
+                let name = self.string(self.read(&mut cursor)?)?;
+                response_destination = Some(self.destination(&mut cursor)?);
+                request = Some(PlatformRequest::ArchiveFileExists { archive, name });
+            },
+            0x0474 | 0x0475 => scan::Layout::Operands(1) => {
+                // Old engines: task slot started immediately on left/right click (-1 clears).
+                let raw = self.read(&mut cursor)? as i32;
+                let slot = (raw >= 0 && (raw as u32) < 1000).then_some(raw as u32);
+                if opcode == 0x0474 {
+                    self.left_click_slot = slot;
+                } else {
+                    self.right_click_slot = slot;
+                }
+            },
+            0x03ca => scan::Layout::Operands(2) => {
+                // QueryPerformanceCounter (microseconds with +100 us anti-spin step).
+                pending_target = Some(PendingTarget::PerfCounter([
+                    self.destination(&mut cursor)?,
+                    self.destination(&mut cursor)?,
+                ]));
+                request = Some(PlatformRequest::ClockMilliseconds);
+            },
+            0x03cb => scan::Layout::Operands(2) => {
+                // QueryPerformanceFrequency: 1,000,000 Hz.
+                writes.push((self.destination(&mut cursor)?, 1_000_000));
+                writes.push((self.destination(&mut cursor)?, 0));
+            },
+            0x050a => scan::Layout::Operands(4) => {
+                let to = self.read(&mut cursor)?;
+                let from = self.read(&mut cursor)? as i32;
+                let duration_ms = self.read(&mut cursor)?;
+                let flags = self.read(&mut cursor)?;
+                ensure!(to < 256, "crossfade target surface out of bounds");
+                request = Some(PlatformRequest::CrossfadeRect(RectCrossfade {
+                    destination: [0, 0],
+                    size: [self.viewport.width() as i32, self.viewport.height() as i32],
+                    from,
+                    from_origin: [0, 0],
+                    to,
+                    to_origin: [0, 0],
+                    duration_ms,
+                    flags,
+                }));
+            },
+            0x050c => scan::Layout::Operands(12) => {
+                let x = self.read(&mut cursor)? as i32;
+                let y = self.read(&mut cursor)? as i32;
+                let from = self.read(&mut cursor)? as i32;
+                let fx = self.read(&mut cursor)? as i32;
+                let fy = self.read(&mut cursor)? as i32;
+                let w = self.read(&mut cursor)? as i32;
+                let h = self.read(&mut cursor)? as i32;
+                let to = self.read(&mut cursor)?;
+                let tx = self.read(&mut cursor)? as i32;
+                let ty = self.read(&mut cursor)? as i32;
+                let duration_ms = self.read(&mut cursor)?;
+                let flags = self.read(&mut cursor)?;
+                ensure!(to < 256, "crossfade target surface out of bounds");
+                request = Some(PlatformRequest::CrossfadeRect(RectCrossfade {
+                    destination: [x, y],
+                    size: [w, h],
+                    from,
+                    from_origin: [fx, fy],
+                    to,
+                    to_origin: [tx, ty],
+                    duration_ms,
+                    flags,
+                }));
+            },
+            0x053c => scan::Layout::Operands(10) => {
+                // ScrollWindowEx(dx, dy, l, t, r, b, cl, ct, cr, cb) -> invalidate window rect.
+                let _dx = self.read(&mut cursor)?;
+                let _dy = self.read(&mut cursor)?;
+                let rect = [
+                    self.read(&mut cursor)? as i32,
+                    self.read(&mut cursor)? as i32,
+                    self.read(&mut cursor)? as i32,
+                    self.read(&mut cursor)? as i32,
+                ];
+                for _ in 0..4 {
+                    let _ = self.read(&mut cursor)?;
+                }
+                request = Some(PlatformRequest::InvalidateRect { rect });
+            },
+            0x0064 => scan::Layout::Operands(4) => {
+                for coord in self.last_char_box {
+                    writes.push((self.destination(&mut cursor)?, coord as u32));
+                }
+            },
+            0x0065 => scan::Layout::Operands(1) => {
+                let address = self.read(&mut cursor)?;
+                let mut bytes = self.last_char_bytes.clone();
+                bytes.push(0);
+                let range = self.memory_range(address, bytes.len())?;
+                pre_effect = Some(PreEffect::MemoryWrite(range, bytes));
+            },
+            0x00aa | 0x00ae => scan::Layout::Operands(3) => {
+                let rgb = [
+                    self.read(&mut cursor)? as u8,
+                    self.read(&mut cursor)? as u8,
+                    self.read(&mut cursor)? as u8,
+                ];
+                if opcode == 0x00aa {
+                    self.text_style.color = rgb;
+                } else {
+                    self.text_style.shadow_color = rgb;
+                }
+            },
+            0x06eb => scan::Layout::Operands(2) => {
+                let handle = self.read(&mut cursor)?;
+                response_destination = Some(self.destination(&mut cursor)?);
+                request = Some(PlatformRequest::GetAudioStreamElapsed { handle });
+            },
+            0x077c => scan::Layout::Operands(7) => {
+                // SetWindowPos: host manages window placement.
+                for _ in 0..7 {
+                    let _ = self.read(&mut cursor)?;
+                }
+            },
+            0x0119 => scan::Layout::Operands(2) => {
+                let folder = self.string(self.read(&mut cursor)?)?;
+                let name = self.string(self.read(&mut cursor)?)?;
+                request = Some(PlatformRequest::CopyArchiveFile { folder, name });
+            },
+            0x0190 => scan::Layout::Operands(1) => {
+                let _ = self.read(&mut cursor)?;
+            },
+            0x0191 => scan::Layout::Operands(1) => {
+                let symbol = self.string(self.read(&mut cursor)?)?;
+                ensure!(
+                    symbol == "GetFreeDiskSpace",
+                    "unsupported legacy external library function {symbol:?}"
+                );
+                let free_bytes: u64 = 64u64 << 30;
+                writes.push((Destination::Bank(14, 990), free_bytes as u32));
+                writes.push((Destination::Bank(14, 991), (free_bytes >> 32) as u32));
+            },
+            0x0a3d => scan::Layout::Operands(1) => {
+                let _ = self.read(&mut cursor)?;
+            },
+            0x004a => scan::Layout::Operands(1) => {
+                writes.push((self.destination(&mut cursor)?, 0));
+            },
+            0x004b => scan::Layout::Operands(1) => {
+                self.loop_sleep_ms = self.read(&mut cursor)?;
+            },
+            0x004c => scan::Layout::Operands(1) => {
+                writes.push((self.destination(&mut cursor)?, self.loop_sleep_ms));
+            },
+            0x073a | 0x073e => scan::Layout::Operands(1) => {
+                writes.push((self.destination(&mut cursor)?, 1));
+            },
+            0x07c6 => scan::Layout::Operands(1) => {
+                self.legacy_engine_flag = self.read(&mut cursor)?;
+            },
+            0x07be => scan::Layout::Operands(0) => {
+                // WaitMessage: yield to the host message loop.
+                request = Some(PlatformRequest::PumpMessages);
+            },
+            0x0686..=0x068b => scan::Layout::LegacyMusic => {
+                // Single-stream music in <= v2.35 omits the leading handle operand.
+                if self.version.dialect().music == MusicDialect::MultiStream {
+                    let _ = self.read(&mut cursor)?;
+                }
+                match opcode {
+                    0x0686 | 0x0689 => {
+                        let _ = self.read(&mut cursor)?;
+                    }
+                    0x0687 => {
+                        for _ in 0..4 {
+                            let _ = self.read(&mut cursor)?;
+                        }
+                    }
+                    0x0688 => {}
+                    0x068a => {
+                        for _ in 0..2 {
+                            let _ = self.read(&mut cursor)?;
+                        }
+                    }
+                    0x068b => {
+                        writes.push((self.destination(&mut cursor)?, 0));
+                    }
+                    _ => unreachable!(),
+                }
             },
         }
         then {

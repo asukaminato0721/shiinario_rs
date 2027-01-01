@@ -126,9 +126,20 @@ impl PresentationStamp {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MovieOutput {
+    /// Legacy 05B5 path: writes every decoded frame into `surface` scaled to `rect`.
+    Legacy,
+    /// DirectShow 05C9 path: decodes frames until drawn explicitly, unless attached to a target.
+    DirectShow {
+        direct_surface: Option<u32>,
+        target: Option<(u32, [i32; 2])>,
+    },
+}
+
 struct Movie {
     last_presentation: Option<PresentationStamp>,
-    explicit: bool,
+    output: MovieOutput,
     last_frame: Option<Surface>,
     video: Video,
     audio: Option<Sound>,
@@ -226,7 +237,7 @@ impl Movie {
         video.next = Some((first_time, first));
         Ok(Self {
             last_presentation: None,
-            explicit: false,
+            output: MovieOutput::Legacy,
             last_frame: None,
             video,
             audio,
@@ -332,16 +343,43 @@ impl Movie {
                 height: frame.height as u32,
                 rgba,
             };
-            if !self.explicit {
-                resources.write_movie_frame(self.surface, self.rect, &frame)?;
+            match self.output {
+                MovieOutput::Legacy => {
+                    resources.write_movie_frame(self.surface, self.rect, &frame)?;
+                    if self.surface == 0 {
+                        let [width, height] = resources.surface_dimensions(0)?;
+                        let rect = [0, 0, width, height];
+                        resources.commit_display(rect);
+                        invalidate(host, rect)?;
+                    }
+                }
+                MovieOutput::DirectShow {
+                    direct_surface,
+                    target,
+                } => {
+                    let auto_target = direct_surface
+                        .map(|s| (s, target.map_or([0, 0], |(_, p)| p)))
+                        .or(target);
+                    if let Some((target_surface, pos)) = auto_target {
+                        let rect = [
+                            pos[0],
+                            pos[1],
+                            pos[0].saturating_add(frame.width as i32),
+                            pos[1].saturating_add(frame.height as i32),
+                        ];
+                        resources.write_movie_frame(
+                            target_surface,
+                            [pos[0], pos[1], frame.width as i32, frame.height as i32],
+                            &frame,
+                        )?;
+                        if target_surface == 0 {
+                            resources.commit_display(rect);
+                            invalidate(host, rect)?;
+                        }
+                    }
+                }
             }
             self.last_frame = Some(frame);
-            if !self.explicit && self.surface == 0 {
-                let [width, height] = resources.surface_dimensions(0)?;
-                let rect = [0, 0, width, height];
-                resources.commit_display(rect);
-                invalidate(host, rect)?;
-            }
         }
         if self.video.finished(self.position_ms * 1000) && self.position_ms >= self.audio_end_ms() {
             self.stop_audio(id, host)?;
@@ -426,22 +464,53 @@ impl Movies {
         host: &mut impl Host,
     ) -> Result<u32> {
         let MovieCommand::Open {
+            name,
             flags,
             surface,
             play,
-            ..
         } = command
         else {
             anyhow::bail!("expected movie open command");
         };
         ensure!(id < 32, "movie slot out of bounds");
-        let surface = if *surface == u32::MAX { 0 } else { *surface };
+        if id >= 16 && name.is_empty() && bytes.is_empty() {
+            let existing = self.slots.get_mut(&id).context("unknown direct movie slot")?;
+            if *flags != u32::MAX {
+                existing.looping = (*flags & 1) != 0;
+                if let MovieOutput::DirectShow { direct_surface, .. } = &mut existing.output {
+                    *direct_surface =
+                        (*flags & 0x8000_0000 != 0 && *surface != u32::MAX).then_some(*surface);
+                }
+            }
+            existing.loops = 0;
+            if *play {
+                return self.command(id, &MovieCommand::Play, resources, host);
+            }
+            return Ok(1);
+        }
+        let target_surface = if *surface == u32::MAX { 0 } else { *surface };
         ensure!(
-            resources.surface_memory(surface).is_some(),
-            "missing movie surface {surface}"
+            resources.surface_memory(target_surface).is_some(),
+            "missing movie surface {target_surface}"
         );
-        let mut movie = Movie::open(bytes, surface, *flags)?;
-        movie.explicit = id >= 16;
+        let preserved_loop = self.slots.get(&id).is_some_and(|old| old.looping);
+        let effective_flags = match (id >= 16, *flags) {
+            (_, u32::MAX) => u32::from(preserved_loop),
+            (true, f) => f & 1,
+            (false, f) => f,
+        };
+        let mut movie = Movie::open(bytes, target_surface, effective_flags)?;
+        movie.output = if id >= 16 {
+            MovieOutput::DirectShow {
+                direct_surface: (*flags != u32::MAX
+                    && (*flags & 0x8000_0000) != 0
+                    && *surface != u32::MAX)
+                    .then_some(*surface),
+                target: None,
+            }
+        } else {
+            MovieOutput::Legacy
+        };
         let resident: usize = self
             .slots
             .iter()
@@ -476,19 +545,54 @@ impl Movies {
             self.slots.remove(&id);
             return Ok(1);
         }
-        if id >= 16 && !self.slots.contains_key(&id) && matches!(command, MovieCommand::Status) {
-            return Ok(STOPPED);
+        if id >= 16 && !self.slots.contains_key(&id) {
+            return match command {
+                MovieCommand::Status => Ok(STOPPED),
+                MovieCommand::Position | MovieCommand::LoopCount => Ok(u32::MAX),
+                MovieCommand::Volume => Ok(0),
+                _ => Ok(1),
+            };
         }
         let movie = self.slots.get_mut(&id).context("unknown movie slot")?;
         let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
         movie.update(id, now, resources, host)?;
         match command {
             MovieCommand::DrawToSurface { surface, position } => {
-                if matches!(movie.state, PLAYING | PAUSED)
+                if let MovieOutput::DirectShow {
+                    direct_surface,
+                    target,
+                } = &mut movie.output
+                {
+                    *target = (*surface != u32::MAX).then_some((*surface, *position));
+                    if let Some((surf, pos)) = *target
+                        && matches!(movie.state, PLAYING | PAUSED)
+                        && let Some(frame) = &movie.last_frame
+                    {
+                        let dst = direct_surface.unwrap_or(surf);
+                        resources.write_movie_frame(
+                            dst,
+                            [pos[0], pos[1], frame.width as i32, frame.height as i32],
+                            frame,
+                        )?;
+                    }
+                }
+            }
+            MovieCommand::SetTarget { surface, position } => {
+                if let MovieOutput::DirectShow { target, .. } = &mut movie.output {
+                    *target = (*surface != u32::MAX).then_some((*surface, *position));
+                }
+            }
+            MovieCommand::WaitFrame => {
+                if let MovieOutput::DirectShow {
+                    direct_surface,
+                    target: Some((surface, position)),
+                } = movie.output
+                    && matches!(movie.state, PLAYING | PAUSED)
                     && let Some(frame) = &movie.last_frame
                 {
+                    let dst = direct_surface.unwrap_or(surface);
                     resources.write_movie_frame(
-                        *surface,
+                        dst,
                         [
                             position[0],
                             position[1],
