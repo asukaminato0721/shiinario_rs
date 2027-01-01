@@ -1618,7 +1618,11 @@ impl<'a> Memory<'a> {
                             true,
                             shadow.is_full_dirty(),
                         ),
-                        None => (backing.as_slice().as_ptr().wrapping_add(seg_off), false, false),
+                        None => (
+                            backing.as_slice().as_ptr().wrapping_add(seg_off),
+                            false,
+                            false,
+                        ),
                     },
                 };
                 assert_eq!(
@@ -1660,7 +1664,10 @@ impl<'a> Memory<'a> {
             let limit = u64::from(entry.fast_limit) + 15;
             let seg_start = u64::from(entry.guest_base);
             let seg_end = seg_start + limit;
-            assert!(seg_end <= (1u64 << 32), "SegCacheEntry overflows 32-bit space");
+            assert!(
+                seg_end <= (1u64 << 32),
+                "SegCacheEntry overflows 32-bit space"
+            );
 
             let flag_start = u64::from(bank_base(6));
             let flag_end = flag_start + (CELLS as u64);
@@ -1703,7 +1710,10 @@ impl<'a> Memory<'a> {
                     let first_page = CowPageIndex::from_offset(win_start);
                     let last_page = CowPageIndex::from_offset(win_end - 1);
                     if for_write {
-                        assert_eq!(first_page, last_page, "writable paged window must stay in one page");
+                        assert_eq!(
+                            first_page, last_page,
+                            "writable paged window must stay in one page"
+                        );
                         let shadow = shadows
                             .get(&first_page)
                             .expect("writable paged SegCacheEntry must point to a shadow page");
@@ -1716,7 +1726,10 @@ impl<'a> Memory<'a> {
                                 .wrapping_add(win_start - first_page.start_offset())
                         );
                     } else if let Some(shadow) = shadows.get(&first_page) {
-                        assert_eq!(first_page, last_page, "shadowed read window must stay in one page");
+                        assert_eq!(
+                            first_page, last_page,
+                            "shadowed read window must stay in one page"
+                        );
                         assert_eq!(
                             actual_ptr,
                             shadow
@@ -1730,7 +1743,10 @@ impl<'a> Memory<'a> {
                             !any_shadow,
                             "clean read SegCacheEntry spans a newly shadowed page"
                         );
-                        assert_eq!(actual_ptr, backing.as_slice().as_ptr().wrapping_add(win_start));
+                        assert_eq!(
+                            actual_ptr,
+                            backing.as_slice().as_ptr().wrapping_add(win_start)
+                        );
                     }
                 }
             }
@@ -1895,7 +1911,8 @@ mod tests {
             if flag_off < self.flags.len() {
                 self.flags[flag_off..flag_off + data.len()].copy_from_slice(data);
             } else {
-                let touches_code = (0..data.len()).any(|i| self.executable.contains(&(addr + i as u32)));
+                let touches_code =
+                    (0..data.len()).any(|i| self.executable.contains(&(addr + i as u32)));
                 if touches_code {
                     self.code_revision = self.code_revision.wrapping_add(1);
                 }
@@ -1932,7 +1949,11 @@ mod tests {
         }
     }
 
-    fn pick_offset_near_boundary(rng: &mut XorShift64, region_len: usize, access_len: usize) -> usize {
+    fn pick_offset_near_boundary(
+        rng: &mut XorShift64,
+        region_len: usize,
+        access_len: usize,
+    ) -> usize {
         let max_off = region_len - access_len;
         if max_off == 0 {
             0
@@ -1941,7 +1962,10 @@ mod tests {
             let pages = region_len.div_ceil(COW_PAGE_SIZE);
             let boundary = rng.range(pages + 1) * COW_PAGE_SIZE;
             let jitter = rng.range(33);
-            boundary.saturating_sub(16).saturating_add(jitter).min(max_off)
+            boundary
+                .saturating_sub(16)
+                .saturating_add(jitter)
+                .min(max_off)
         } else {
             rng.range(max_off + 1)
         }
@@ -1960,9 +1984,8 @@ mod tests {
         let unaligned_len = 6 * COW_PAGE_SIZE + 77;
 
         let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
-        let mut fill_pattern = |len: usize| -> Vec<u8> {
-            (0..len).map(|_| (rng.next() & 0xff) as u8).collect()
-        };
+        let mut fill_pattern =
+            |len: usize| -> Vec<u8> { (0..len).map(|_| (rng.next() & 0xff) as u8).collect() };
 
         let script_init = fill_pattern(script_len);
         let large_init = fill_pattern(large_len);
@@ -1973,7 +1996,8 @@ mod tests {
         let mut vm = BinaryVm::new("oracle.scn", script_init.clone()).unwrap();
         vm.allocations.insert(HEAP_LARGE, large_init.clone());
         vm.allocations.insert(HEAP_SMALL, small_init.clone());
-        vm.allocations.insert(HEAP_UNALIGNED, unaligned_init.clone());
+        vm.allocations
+            .insert(HEAP_UNALIGNED, unaligned_init.clone());
         for (slot, &val) in vm.banks.get_mut(&6).unwrap().iter_mut().zip(&flags_init) {
             *slot = u32::from(val);
         }
@@ -2119,7 +2143,9 @@ mod tests {
                     let safe_bytes = safe_count * width.bytes();
                     let addr = r_base + off as u32;
                     let pattern = rng.next() as u32;
-                    let handled = memory.try_bulk_fill(addr, pattern, width, safe_count).unwrap();
+                    let handled = memory
+                        .try_bulk_fill(addr, pattern, width, safe_count)
+                        .unwrap();
                     if safe_bytes == 0 {
                         assert!(handled);
                     } else if oracle.overlaps_executable(addr, safe_bytes) {
@@ -2240,7 +2266,10 @@ mod tests {
                     }
                     let mut expected = [0u8; 16];
                     oracle.read_bytes(addr, &mut expected);
-                    assert_eq!(actual, expected, "SegCache direct read mismatch at {addr:#x}");
+                    assert_eq!(
+                        actual, expected,
+                        "SegCache direct read mismatch at {addr:#x}"
+                    );
                     fast_read_hits += 1;
                 }
 
@@ -2265,16 +2294,21 @@ mod tests {
             memory.assert_invariants();
         }
 
-        assert!(oracle.code_revision > 0, "expected SMC transitions in differential run");
+        assert!(
+            oracle.code_revision > 0,
+            "expected SMC transitions in differential run"
+        );
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             assert!(fast_read_hits > 0, "expected SegCache direct read hits");
             assert!(fast_write_hits > 0, "expected SegCache direct write hits");
-            let large_promoted = memory
-                .segments
-                .iter()
-                .any(|s| s.base == HEAP_LARGE && matches!(s.storage, SegmentStorage::DenseOwned(_)));
-            assert!(large_promoted, "expected HEAP_LARGE to consolidate into DenseOwned");
+            let large_promoted = memory.segments.iter().any(|s| {
+                s.base == HEAP_LARGE && matches!(s.storage, SegmentStorage::DenseOwned(_))
+            });
+            assert!(
+                large_promoted,
+                "expected HEAP_LARGE to consolidate into DenseOwned"
+            );
         }
 
         let (writes, _commit_bytes) = memory.finish().unwrap();
@@ -2282,7 +2316,10 @@ mod tests {
             w.apply(&mut vm);
         }
 
-        assert_eq!(vm.data, oracle.regions[0].bytes, "committed script bytes mismatch");
+        assert_eq!(
+            vm.data, oracle.regions[0].bytes,
+            "committed script bytes mismatch"
+        );
         assert_eq!(
             vm.allocations[&HEAP_LARGE], oracle.regions[1].bytes,
             "committed HEAP_LARGE mismatch"
