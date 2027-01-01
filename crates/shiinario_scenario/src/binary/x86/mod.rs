@@ -31,7 +31,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 const RETURN: u32 = 0xffff_fff0;
-const STEP_LIMIT: u64 = 100_000_000;
+const STEP_LIMIT: u64 = 1_000_000_000;
 const DECODE_LIMIT: usize = 16384;
 const MAX_BLOCK_LEN: usize = 64;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -4092,5 +4092,78 @@ mod tests {
             format!("{err:#}").contains("division by zero"),
             "unexpected div0 error: {err:#}"
         );
+    }
+
+    #[test]
+    fn jit_invariant_column_major_strided_dense_write_avoids_page_thrashing() {
+        // Mirrors a 2-pass 1280px-wide blur (stride = 5120 > 4096):
+        // Pass 1 writes densely across all 16 pages (64 KiB), consolidating `Paged -> DenseOwned`.
+        // Pass 2 reads and writes column-major with stride 5120 (crossing a 4 KiB page on every step).
+        // Without dense consolidation, Pass 2 would trigger ~6,144 slow reads/writes; with it, < 32.
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,             // mov eax, [esp+4]   ; context
+            0x8b, 0x40, 0x10,                   // mov eax, [eax+16]  ; args
+            0x8b, 0x30,                         // mov esi, [eax]     ; dst_base
+            // Pass 1: fill 16384 dwords (64 KiB = 16 pages) sequentially.
+            0x89, 0xf7,                         // mov edi, esi
+            0xb9, 0x00, 0x40, 0x00, 0x00,       // mov ecx, 16384
+            // pass1:
+            0x89, 0x0f,                         // mov [edi], ecx
+            0x83, 0xc7, 0x04,                   // add edi, 4
+            0x49,                               // dec ecx
+            0x75, 0xf8,                         // jne -8
+            // Pass 2: 256 columns x 12 rows, stride = 5120 (0x1400 > 4096).
+            0xbb, 0x00, 0x01, 0x00, 0x00,       // mov ebx, 256       ; cols
+            // col_loop:
+            0x89, 0xf7,                         // mov edi, esi       ; col ptr
+            0xb9, 0x0c, 0x00, 0x00, 0x00,       // mov ecx, 12        ; rows (12 * 5120 = 61440 < 65536)
+            // row_loop:
+            0x8b, 0x07,                         // mov eax, [edi]
+            0x40,                               // inc eax
+            0x89, 0x07,                         // mov [edi], eax
+            0x81, 0xc7, 0x00, 0x14, 0x00, 0x00, // add edi, 5120
+            0x49,                               // dec ecx
+            0x75, 0xf2,                         // jne -14
+            0x83, 0xc6, 0x04,                   // add esi, 4
+            0x4b,                               // dec ebx
+            0x75, 0xe5,                         // jne -27
+            0xc3,                               // ret
+        ];
+
+        let dst = 0x2100_0000u32;
+        let mut vm_jit = BinaryVm::new("strided-dense.scn", code.clone()).unwrap();
+        vm_jit.allocations.insert(dst, vec![0; 65536]);
+        vm_jit.sp = 0;
+        vm_jit.banks.get_mut(&8).unwrap()[0] = dst;
+
+        let jit_writes = vm_jit.emulate_native(0x1000_0000).unwrap();
+        let stats = vm_jit.x86_cache.borrow().last_stats;
+        for w in jit_writes {
+            w.apply(&mut vm_jit);
+        }
+
+        let mut vm_interp = BinaryVm::new("strided-dense.scn", code).unwrap();
+        vm_interp.allocations.insert(dst, vec![0; 65536]);
+        vm_interp.sp = 0;
+        vm_interp.banks.get_mut(&8).unwrap()[0] = dst;
+        for w in vm_interp.emulate_native_interpreted(0x1000_0000).unwrap() {
+            w.apply(&mut vm_interp);
+        }
+
+        assert_eq!(vm_jit.allocations[&dst], vm_interp.allocations[&dst]);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(stats.cold_ops, 0);
+            assert_eq!(stats.interpreter_steps, 0);
+            assert!(
+                stats.slow_reads <= 32,
+                "strided column reads must not thrash 4 KiB pages after dense promotion: {stats:?}"
+            );
+            assert!(
+                stats.slow_writes <= 64,
+                "strided column writes must not thrash 4 KiB pages after dense promotion: {stats:?}"
+            );
+        }
     }
 }
