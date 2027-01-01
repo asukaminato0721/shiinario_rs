@@ -2,7 +2,7 @@
 use super::ir::{
     BlockId, ColdOp, CompiledBlock, IntWidth, MicroOp, Operand, RegSlot, ShiftOp, Terminator,
 };
-use super::memory::{JitTlbEntry, Memory, SegCacheEntry, Width};
+use super::memory::{JitTlbEntry, Memory, SegCacheEntry, StorageEpoch, Width};
 use super::{AF, CF, CpuState, FlagState, JitStats, OF, STEP_LIMIT, zsp_bits};
 use dynasmrt::{AssemblyOffset, ExecutableBuffer};
 use std::marker::PhantomData;
@@ -16,6 +16,26 @@ pub(super) const STATUS_STEP_LIMIT: u32 = 4;
 pub(super) const STATUS_ERROR: u32 = 5;
 
 pub(super) const SEG_CACHE_SLOTS: usize = 9;
+
+/// Validated 0-based index into `JitContext::{read_seg, write_seg}` decoded from a
+/// non-zero ABI `slot_tag` in `1..=SEG_CACHE_SLOTS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SegCacheSlot(usize);
+impl SegCacheSlot {
+    #[inline(always)]
+    const fn from_tag(tag: usize) -> Option<Self> {
+        if tag > 0 && tag <= SEG_CACHE_SLOTS {
+            Some(Self(tag - 1))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    const fn index(self) -> usize {
+        self.0
+    }
+}
 
 /// ABI-stable execution context passed to JIT-compiled regions in `RBX` (x86-64) / `X27` (AArch64).
 #[repr(C, align(16))]
@@ -34,21 +54,86 @@ pub(super) struct JitContext<'a, 'b> {
     pub tlb: *mut JitTlbEntry,
     pub stack_ptr: *mut u8,
     pub cpu: *mut CpuState,
-    pub memory: *mut Memory<'a>,
+    /// Private so all helper mutations go through `with_memory_mut`, enforcing
+    /// `storage_epoch` synchronization by construction.
+    memory: *mut Memory<'a>,
     pub stats: *mut JitStats,
     pub error: *mut Option<anyhow::Error>,
     pub code_revision: u64,
-    pub storage_epoch: u64,
+    storage_epoch: StorageEpoch,
     pub cold_ops: *const ColdOp,
     _marker: PhantomData<&'b ()>,
 }
-impl JitContext<'_, '_> {
+impl<'a> JitContext<'a, '_> {
     #[inline(always)]
     fn sync_storage_epoch(&mut self, memory: &Memory<'_>) {
-        if self.storage_epoch != memory.storage_epoch {
+        let current = memory.storage_epoch();
+        if self.storage_epoch != current {
             self.read_seg = [SegCacheEntry::EMPTY; SEG_CACHE_SLOTS];
             self.write_seg = [SegCacheEntry::EMPTY; SEG_CACHE_SLOTS];
-            self.storage_epoch = memory.storage_epoch;
+            self.storage_epoch = current;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_seg_cache_invariants(&self, memory: &Memory<'_>) {
+        assert_eq!(self.storage_epoch, memory.storage_epoch());
+        for &entry in &self.read_seg {
+            memory.assert_seg_cache_entry_valid(entry, false);
+        }
+        for &entry in &self.write_seg {
+            memory.assert_seg_cache_entry_valid(entry, true);
+        }
+    }
+
+    /// Sole gateway for JIT helpers to mutate `Memory`.
+    /// Synchronizes `storage_epoch` unconditionally via an RAII drop guard,
+    /// preventing stale `read_seg`/`write_seg` pointers on both `Ok` and `Err` paths.
+    #[inline(always)]
+    fn with_memory_mut<R>(&mut self, f: impl FnOnce(&mut Memory<'a>) -> R) -> R {
+        struct EpochSyncGuard<'c, 'a, 'b> {
+            ctx: &'c mut JitContext<'a, 'b>,
+        }
+        impl Drop for EpochSyncGuard<'_, '_, '_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                // SAFETY: `self.ctx.memory` is live and exclusive for the duration of the helper call.
+                let memory = unsafe { &*self.ctx.memory };
+                self.ctx.sync_storage_epoch(memory);
+                #[cfg(debug_assertions)]
+                self.ctx.assert_seg_cache_invariants(memory);
+            }
+        }
+        let guard = EpochSyncGuard { ctx: self };
+        // SAFETY: `guard.ctx.memory` is a live exclusive pointer during helper execution.
+        let memory = unsafe { &mut *guard.ctx.memory };
+        f(memory)
+    }
+
+    #[inline(always)]
+    fn fill_seg_cache(&mut self, slot: SegCacheSlot, address: u32, for_write: bool) {
+        // SAFETY: `self.memory` is live and exclusive; `storage_epoch` was already synced
+        // by `with_memory_mut`.
+        let memory = unsafe { &mut *self.memory };
+        debug_assert_eq!(self.storage_epoch, memory.storage_epoch());
+        if let Some(entry) = memory.lookup_seg_for_jit(address, for_write) {
+            if for_write {
+                self.write_seg[slot.index()] = entry;
+            } else {
+                self.read_seg[slot.index()] = entry;
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.assert_seg_cache_invariants(memory);
+    }
+
+    #[inline(always)]
+    fn record_error(&mut self, fault_ip: u32, err: anyhow::Error) {
+        self.status = STATUS_ERROR;
+        self.exit_ip = fault_ip;
+        // SAFETY: `self.error` points to `error_slot` on `JitRegion::execute`'s stack frame.
+        unsafe {
+            *self.error = Some(err);
         }
     }
 }
@@ -420,7 +505,7 @@ impl JitRegion {
         let tlb_ptr = memory.jit_tlb_ptr();
         let stack_ptr = memory.stack_ptr();
         let initial_rev = memory.code_revision;
-        let initial_storage_epoch = memory.storage_epoch;
+        let initial_storage_epoch = memory.storage_epoch();
         let mut ctx = JitContext {
             regs: [
                 state.regs[0],
@@ -460,6 +545,11 @@ impl JitRegion {
         unsafe {
             entry(std::ptr::from_mut(&mut ctx));
         }
+        #[cfg(debug_assertions)]
+        {
+            memory.assert_invariants();
+            ctx.assert_seg_cache_invariants(memory);
+        }
 
         state.regs[..8].copy_from_slice(&ctx.regs);
         state.regs[8] = 0;
@@ -495,38 +585,25 @@ pub(super) extern "C" fn helper_read(
     fault_ip: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx_ptr };
-    let memory = unsafe { &mut *ctx.memory };
     unsafe { (*ctx.stats).slow_reads += 1 };
     let width_bytes = (width_and_slot & 0xff) as usize;
-    let slot_tag = ((width_and_slot >> 8) & 0xff) as usize;
+    let slot = SegCacheSlot::from_tag(((width_and_slot >> 8) & 0xff) as usize);
     let Some(width) = Width::from_bytes(width_bytes) else {
-        ctx.status = STATUS_ERROR;
-        ctx.exit_ip = fault_ip as u32;
-        unsafe {
-            *ctx.error = Some(anyhow::anyhow!(
-                "native x86 {:#x}: invalid read width",
-                fault_ip as u32
-            ));
-        }
+        ctx.record_error(
+            fault_ip as u32,
+            anyhow::anyhow!("native x86 {:#x}: invalid read width", fault_ip as u32),
+        );
         return 0;
     };
-    match memory.read(addr as u32, width) {
+    match ctx.with_memory_mut(|memory| memory.read(addr as u32, width)) {
         Ok(value) => {
-            ctx.sync_storage_epoch(memory);
-            if slot_tag > 0
-                && slot_tag <= SEG_CACHE_SLOTS
-                && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, false)
-            {
-                ctx.read_seg[slot_tag - 1] = entry;
+            if let Some(slot) = slot {
+                ctx.fill_seg_cache(slot, addr as u32, false);
             }
             value
         }
         Err(err) => {
-            ctx.status = STATUS_ERROR;
-            ctx.exit_ip = fault_ip as u32;
-            unsafe {
-                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
-            }
+            ctx.record_error(fault_ip as u32, err.context(format!("native x86 {:#x}", fault_ip as u32)));
             0
         }
     }
@@ -541,39 +618,32 @@ pub(super) extern "C" fn helper_write(
     value: u64,
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
-    let memory = unsafe { &mut *ctx.memory };
     unsafe { (*ctx.stats).slow_writes += 1 };
     let width_bytes = (width_and_ip & 0xff) as usize;
-    let slot_tag = ((width_and_ip >> 8) & 0xff) as usize;
+    let slot = SegCacheSlot::from_tag(((width_and_ip >> 8) & 0xff) as usize);
     let fault_ip = (width_and_ip >> 32) as u32;
     let Some(width) = Width::from_bytes(width_bytes) else {
-        ctx.status = STATUS_ERROR;
-        ctx.exit_ip = fault_ip;
-        unsafe {
-            *ctx.error = Some(anyhow::anyhow!(
-                "native x86 {fault_ip:#x}: invalid write width"
-            ));
-        }
+        ctx.record_error(
+            fault_ip,
+            anyhow::anyhow!("native x86 {fault_ip:#x}: invalid write width"),
+        );
         return;
     };
-    match memory.write_for_jit(addr as u32, width, value) {
+    let expected_rev = ctx.code_revision;
+    let (result, smc) = ctx.with_memory_mut(|memory| {
+        let res = memory.write_for_jit(addr as u32, width, value);
+        (res, memory.code_revision != expected_rev)
+    });
+    match result {
         Ok(()) => {
-            ctx.sync_storage_epoch(memory);
-            if memory.code_revision != ctx.code_revision {
+            if smc {
                 ctx.status = STATUS_SMC;
-            } else if slot_tag > 0
-                && slot_tag <= SEG_CACHE_SLOTS
-                && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, true)
-            {
-                ctx.write_seg[slot_tag - 1] = entry;
+            } else if let Some(slot) = slot {
+                ctx.fill_seg_cache(slot, addr as u32, true);
             }
         }
         Err(err) => {
-            ctx.status = STATUS_ERROR;
-            ctx.exit_ip = fault_ip;
-            unsafe {
-                *ctx.error = Some(err.context(format!("native x86 {fault_ip:#x}")));
-            }
+            ctx.record_error(fault_ip, err.context(format!("native x86 {fault_ip:#x}")));
         }
     }
 }
@@ -587,26 +657,20 @@ pub(super) extern "C" fn helper_read128(
     slot_tag: u64,
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
-    let memory = unsafe { &mut *ctx.memory };
     unsafe { (*ctx.stats).slow_reads += 1 };
-    match memory.read_u128(addr as u32) {
+    let slot = SegCacheSlot::from_tag(slot_tag as usize);
+    match ctx.with_memory_mut(|memory| memory.read_u128(addr as u32)) {
         Ok(value) => {
             ctx.xmm_scratch = [value as u64, (value >> 64) as u64];
-            ctx.sync_storage_epoch(memory);
-            let slot_tag = slot_tag as usize;
-            if slot_tag > 0
-                && slot_tag <= SEG_CACHE_SLOTS
-                && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, false)
-            {
-                ctx.read_seg[slot_tag - 1] = entry;
+            if let Some(slot) = slot {
+                ctx.fill_seg_cache(slot, addr as u32, false);
             }
         }
         Err(err) => {
-            ctx.status = STATUS_ERROR;
-            ctx.exit_ip = fault_ip as u32;
-            unsafe {
-                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
-            }
+            ctx.record_error(
+                fault_ip as u32,
+                err.context(format!("native x86 {:#x}", fault_ip as u32)),
+            );
         }
     }
 }
@@ -620,31 +684,28 @@ pub(super) extern "C" fn helper_write128(
     slot_tag: u64,
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
-    let memory = unsafe { &mut *ctx.memory };
     unsafe { (*ctx.stats).slow_writes += 1 };
     let [lo, hi] = ctx.xmm_scratch;
     let value = u128::from(lo) | (u128::from(hi) << 64);
-    match memory.write_u128_for_jit(addr as u32, value) {
+    let slot = SegCacheSlot::from_tag(slot_tag as usize);
+    let expected_rev = ctx.code_revision;
+    let (result, smc) = ctx.with_memory_mut(|memory| {
+        let res = memory.write_u128_for_jit(addr as u32, value);
+        (res, memory.code_revision != expected_rev)
+    });
+    match result {
         Ok(()) => {
-            ctx.sync_storage_epoch(memory);
-            if memory.code_revision != ctx.code_revision {
+            if smc {
                 ctx.status = STATUS_SMC;
-            } else {
-                let slot_tag = slot_tag as usize;
-                if slot_tag > 0
-                    && slot_tag <= SEG_CACHE_SLOTS
-                    && let Some(entry) = memory.lookup_seg_for_jit(addr as u32, true)
-                {
-                    ctx.write_seg[slot_tag - 1] = entry;
-                }
+            } else if let Some(slot) = slot {
+                ctx.fill_seg_cache(slot, addr as u32, true);
             }
         }
         Err(err) => {
-            ctx.status = STATUS_ERROR;
-            ctx.exit_ip = fault_ip as u32;
-            unsafe {
-                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
-            }
+            ctx.record_error(
+                fault_ip as u32,
+                err.context(format!("native x86 {:#x}", fault_ip as u32)),
+            );
         }
     }
 }
@@ -658,7 +719,6 @@ pub(super) extern "C" fn helper_cold(
 ) {
     let ctx = unsafe { &mut *ctx_ptr };
     let cpu = unsafe { &mut *ctx.cpu };
-    let memory = unsafe { &mut *ctx.memory };
     unsafe { (*ctx.stats).cold_ops += 1 };
     let cold_op = unsafe { &*ctx.cold_ops.add(cold_index as usize) };
 
@@ -670,27 +730,29 @@ pub(super) extern "C" fn helper_cold(
     let remaining = ctx.steps_remaining.max(0) as u64;
     cpu.steps = STEP_LIMIT.saturating_sub(remaining);
 
-    let result = cpu.exec_cold(cold_op, memory);
+    let expected_rev = ctx.code_revision;
+    let (result, smc) = ctx.with_memory_mut(|memory| {
+        let res = cpu.exec_cold(cold_op, memory);
+        (res, memory.code_revision != expected_rev)
+    });
 
     ctx.regs.copy_from_slice(&cpu.regs[..8]);
     ctx.mmx = cpu.mmx;
     ctx.xmm = xmm_to_u64_pairs(&cpu.xmm);
     ctx.eflags = cpu.flags.materialize();
     ctx.steps_remaining = (STEP_LIMIT.saturating_sub(cpu.steps)) as i64;
-    ctx.sync_storage_epoch(memory);
 
     match result {
         Ok(()) => {
-            if memory.code_revision != ctx.code_revision {
+            if smc {
                 ctx.status = STATUS_SMC;
             }
         }
         Err(err) => {
-            ctx.status = STATUS_ERROR;
-            ctx.exit_ip = fault_ip as u32;
-            unsafe {
-                *ctx.error = Some(err.context(format!("native x86 {:#x}", fault_ip as u32)));
-            }
+            ctx.record_error(
+                fault_ip as u32,
+                err.context(format!("native x86 {:#x}", fault_ip as u32)),
+            );
         }
     }
 }
