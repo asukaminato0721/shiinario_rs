@@ -1545,7 +1545,8 @@ impl BinaryVm {
                         let alt_enter = arguments[1] == 0x104
                             && arguments[2] == 0x0d
                             && self.callback_tasks.contains_key(&0x0794);
-                        let timer = arguments[1] == 0x113 && self.callback_tasks.contains_key(&0x0af0);
+                        let timer =
+                            arguments[1] == 0x113 && self.callback_tasks.contains_key(&0x0af0);
                         let generic = self
                             .callback_tasks
                             .get(&0x07e4)

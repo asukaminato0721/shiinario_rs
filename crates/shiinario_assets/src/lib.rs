@@ -11,7 +11,9 @@ mod recovery;
 use anyhow::{Context, Result, ensure};
 use fs::File;
 use profile::Profile;
-pub use recovery::{DateEvidence, DateFinding, engine_executable, engine_integrity, find_decode_date};
+pub use recovery::{
+    DateEvidence, DateFinding, engine_executable, engine_integrity, find_decode_date,
+};
 use serde::Serialize;
 use std::sync::Arc;
 use std::{
@@ -300,7 +302,8 @@ mod archive_versions {
     fn repacked_unxored_ypk_entry_decompresses() {
         use std::io::Write;
         let payload = b"repacked translation scenario line\r\n";
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(payload).unwrap();
         let compressed = encoder.finish().unwrap();
 

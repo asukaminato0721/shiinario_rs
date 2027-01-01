@@ -500,17 +500,18 @@ fn recover_extra_crypt_all(
 /// Detect v2.50 `YPK\x01`-packed MakiFesCrypt plugin preceded by its `"cdaudio\0"` config block
 /// (seed 12 bytes before `YPK\x01`, PNG table bounds at header offsets `0x10` and `0x14`).
 fn recover_v250_ypk_plugin(image: &PeImage<'_>) -> Result<Option<crate::extra_crypt::ExtraCrypt>> {
-    let mut plugins = matches(image.bytes, b"YPK\x01")
-        .filter_map(|at| parse_v250_ypk_plugin_at(image.bytes, at));
+    let mut plugins =
+        matches(image.bytes, b"YPK\x01").filter_map(|at| parse_v250_ypk_plugin_at(image.bytes, at));
     let first = plugins.next();
-    ensure!(plugins.next().is_none(), "ambiguous v2.50 YPK extra crypt plugin");
+    ensure!(
+        plugins.next().is_none(),
+        "ambiguous v2.50 YPK extra crypt plugin"
+    );
     Ok(first)
 }
 
 fn parse_v250_ypk_plugin_at(bytes: &[u8], at: usize) -> Option<crate::extra_crypt::ExtraCrypt> {
-    let unpacked_size = (at >= 32)
-        .then(|| word_at(bytes, at + 4).ok())
-        .flatten()? as usize;
+    let unpacked_size = (at >= 32).then(|| word_at(bytes, at + 4).ok()).flatten()? as usize;
     let has_cdaudio = matches(&bytes[at.saturating_sub(64)..at], b"cdaudio\0")
         .next()
         .is_some();
@@ -875,13 +876,16 @@ pub fn find_decode_date(archives: &[crate::Archive]) -> Result<Option<DateFindin
             if let Some((candidate, kind)) =
                 derive_s25_date_candidate(&hit.data, offset, current_date)
             {
-                votes.entry(candidate.raw()).or_default().push(DateEvidence {
-                    archive: hit.archive.clone(),
-                    entry: hit.entry.clone(),
-                    offset,
-                    kind: kind.to_owned(),
-                    candidate_hex: format!("{:#010x}", candidate.raw()),
-                });
+                votes
+                    .entry(candidate.raw())
+                    .or_default()
+                    .push(DateEvidence {
+                        archive: hit.archive.clone(),
+                        entry: hit.entry.clone(),
+                        offset,
+                        kind: kind.to_owned(),
+                        candidate_hex: format!("{:#010x}", candidate.raw()),
+                    });
             }
         }
     }
@@ -1030,11 +1034,13 @@ fn derive_s25_row_candidate(
     current_word: u32,
     current_date: u32,
 ) -> Option<(DecodeDate, &'static str)> {
-    let frame_off = u32::from_le_bytes(data.get(8 + slot * 4..12 + slot * 4)?.try_into().ok()?) as usize;
+    let frame_off =
+        u32::from_le_bytes(data.get(8 + slot * 4..12 + slot * 4)?.try_into().ok()?) as usize;
     if frame_off < table_end || frame_off + 20 > data.len() {
         return None;
     }
-    let height = u32::from_le_bytes(data.get(frame_off + 4..frame_off + 8)?.try_into().ok()?) as usize;
+    let height =
+        u32::from_le_bytes(data.get(frame_off + 4..frame_off + 8)?.try_into().ok()?) as usize;
     let rows_start = frame_off + 20;
     let rows_end = rows_start.checked_add(height.checked_mul(4)?)?;
     if offset < rows_start || offset + 4 > rows_end || rows_end > data.len() {

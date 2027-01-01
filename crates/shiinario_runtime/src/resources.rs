@@ -640,7 +640,7 @@ impl Resources {
             "custom bitmap glyph buffer length mismatch"
         );
         let bpp = 3usize;
-        let stride = surface.stride as usize;
+        let stride = surface.stride;
         let sw = surface.width as i32;
         let sh = surface.height as i32;
         let mut buf = surface.pixels.read(0, surface.pixels.len())?;
@@ -651,14 +651,21 @@ impl Resources {
                 for gx in 0..width as i32 {
                     let dx = px + gx;
                     if dx >= 0 && dx < sw {
-                        let alpha = u32::from(pixels[(gy as usize) * (width as usize) + (gx as usize)]).min(64);
+                        let alpha =
+                            u32::from(pixels[(gy as usize) * (width as usize) + (gx as usize)])
+                                .min(64);
                         if alpha > 0 {
                             let at = (dy as usize) * stride + (dx as usize) * bpp;
                             let inv = 64 - alpha;
                             // Surface DIB stores BGR(X).
-                            let src_bgr = [u32::from(color[2]), u32::from(color[1]), u32::from(color[0])];
+                            let src_bgr = [
+                                u32::from(color[2]),
+                                u32::from(color[1]),
+                                u32::from(color[0]),
+                            ];
                             for c in 0..3 {
-                                let blended = (src_bgr[c] * alpha + u32::from(buf[at + c]) * inv + 32) / 64;
+                                let blended =
+                                    (src_bgr[c] * alpha + u32::from(buf[at + c]) * inv + 32) / 64;
                                 buf[at + c] = blended as u8;
                             }
                         }
@@ -2879,7 +2886,10 @@ impl Resources {
                 return Ok(Some(u32::from(found)));
             }
             PlatformRequest::CopyArchiveFile { folder, name } => {
-                if let Ok(bytes) = project.read_with_archives(name, &self.archives).or_else(|_| project.read(name)) {
+                if let Ok(bytes) = project
+                    .read_with_archives(name, &self.archives)
+                    .or_else(|_| project.read(name))
+                {
                     let target = if folder.is_empty() {
                         name.clone()
                     } else if folder.ends_with('\\') || folder.ends_with('/') {

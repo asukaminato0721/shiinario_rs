@@ -474,7 +474,10 @@ impl Movies {
         };
         ensure!(id < 32, "movie slot out of bounds");
         if id >= 16 && name.is_empty() && bytes.is_empty() {
-            let existing = self.slots.get_mut(&id).context("unknown direct movie slot")?;
+            let existing = self
+                .slots
+                .get_mut(&id)
+                .context("unknown direct movie slot")?;
             if *flags != u32::MAX {
                 existing.looping = (*flags & 1) != 0;
                 if let MovieOutput::DirectShow { direct_surface, .. } = &mut existing.output {
