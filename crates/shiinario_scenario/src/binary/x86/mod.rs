@@ -1,4 +1,5 @@
 //! Bounded 32-bit x86 execution for SCN 0276 (dynasm template JIT on x86-64/aarch64, Micro-IR interpreter fallback).
+pub mod audit;
 mod ir;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod jit;
@@ -20,12 +21,14 @@ use ir::{
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use jit::{JitOutcome, JitRegion};
+pub(super) use memory::MemoryScratch;
 use memory::{FLAGS_BASE, Memory, STACK_BASE, STACK_SIZE};
 use std::collections::HashMap;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::collections::VecDeque;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 const RETURN: u32 = 0xffff_fff0;
 const STEP_LIMIT: u64 = 100_000_000;
@@ -33,6 +36,63 @@ const DECODE_LIMIT: usize = 16384;
 const MAX_BLOCK_LEN: usize = 64;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const MAX_REGION_BLOCKS: usize = 512;
+/// Maximum genuine SMC exits tolerated in JIT per call before backing off to
+/// the Micro-IR interpreter, preventing repeated dynasm/W^X recompilation storms.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const SMC_JIT_BACKOFF_THRESHOLD: u32 = 4;
+
+/// Deterministic slow-path telemetry collected per native x86 invocation.
+/// Hot JIT paths never touch these counters; only slow helpers, cache events,
+/// and CoW page allocations update them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct JitStats {
+    pub slow_reads: u64,
+    pub slow_writes: u64,
+    pub cold_ops: u64,
+    pub smc_events: u64,
+    pub cache_clears: u64,
+    pub regions_compiled: u64,
+    pub blocks_decoded: u64,
+    pub cow_bytes_copied: u64,
+    pub commit_bytes_written: u64,
+    pub jit_steps: u64,
+    pub interpreter_steps: u64,
+    pub jit_backoff_triggered: bool,
+}
+
+fn jit_audit_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SHIINARIO_JIT_AUDIT").is_some())
+}
+
+fn audit_jit_stats(entry_ip: u32, stats: &JitStats) {
+    if !jit_audit_enabled() {
+        return;
+    }
+    let total_steps = stats.jit_steps + stats.interpreter_steps;
+    let high_smc = stats.smc_events >= 3 || stats.cache_clears >= 2;
+    let high_slow_mem =
+        total_steps >= 1024 && (stats.slow_reads + stats.slow_writes) * 100 > total_steps;
+    let high_cold = total_steps >= 1024 && stats.cold_ops * 20 > total_steps;
+    let high_copy = stats.cow_bytes_copied > 1024 * 1024 && total_steps < 65_536;
+    if high_smc || high_slow_mem || high_cold || high_copy || stats.jit_backoff_triggered {
+        eprintln!(
+            "[shiinario jit audit] entry={entry_ip:#x} steps=(jit={}, interp={}) slow=(r={}, w={}, cold={}) smc=(events={}, clears={}, backoff={}) compiled=(blocks={}, regions={}) bytes=(cow={}, commit={})",
+            stats.jit_steps,
+            stats.interpreter_steps,
+            stats.slow_reads,
+            stats.slow_writes,
+            stats.cold_ops,
+            stats.smc_events,
+            stats.cache_clears,
+            stats.jit_backoff_triggered,
+            stats.blocks_decoded,
+            stats.regions_compiled,
+            stats.cow_bytes_copied,
+            stats.commit_bytes_written,
+        );
+    }
+}
 
 const CF: u32 = 1;
 const PF: u32 = 4;
@@ -74,9 +134,13 @@ pub(super) struct CodeCache {
     decoded_instructions: usize,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     jit_regions: AddrMap<Option<JitRegion>>,
+    last_stats: JitStats,
 }
 impl CodeCache {
-    fn clear(&mut self) {
+    fn clear(&mut self, stats: &mut JitStats) {
+        if !self.blocks.is_empty() {
+            stats.cache_clears += 1;
+        }
         self.blocks.clear();
         self.index.clear();
         self.verified_slices.clear();
@@ -85,7 +149,7 @@ impl CodeCache {
         self.jit_regions.clear();
     }
 
-    fn verify_against(&mut self, memory: &mut Memory<'_>) {
+    fn verify_against(&mut self, memory: &mut Memory<'_>, stats: &mut JitStats) {
         if self.blocks.is_empty() {
             return;
         }
@@ -94,7 +158,7 @@ impl CodeCache {
             .iter()
             .all(|(addr, bytes)| memory.verify_executable_bytes(*addr, bytes));
         if !still_valid {
-            self.clear();
+            self.clear(stats);
             memory.clear_executable();
         }
     }
@@ -104,12 +168,13 @@ impl CodeCache {
         start_ip: u32,
         memory: &mut Memory<'_>,
         call_decoded: &mut usize,
+        stats: &mut JitStats,
     ) -> Result<BlockId> {
         if let Some(&id) = self.index.get(&start_ip) {
             return Ok(id);
         }
         if self.decoded_instructions + MAX_BLOCK_LEN > DECODE_LIMIT && *call_decoded == 0 {
-            self.clear();
+            self.clear(stats);
             memory.clear_executable();
         }
         let mut instructions = Vec::with_capacity(16);
@@ -118,8 +183,7 @@ impl CodeCache {
         let mut finished = false;
         while !finished && instructions.len() < MAX_BLOCK_LEN {
             match decode_one(address, memory, call_decoded) {
-                Ok((instruction, byte_len)) => {
-                    let bytes = memory.instruction_bytes(address)?;
+                Ok((instruction, bytes, byte_len)) => {
                     raw_bytes.extend_from_slice(&bytes[..byte_len]);
                     address = instruction.next_ip32();
                     finished = instruction.flow_control() != FlowControl::Next;
@@ -137,6 +201,7 @@ impl CodeCache {
         let compiled = lower::lower_block(&instructions);
         let id = BlockId(self.blocks.len() as u32);
         self.decoded_instructions += instructions.len();
+        stats.blocks_decoded += 1;
         self.verified_slices
             .push((start_ip, raw_bytes.into_boxed_slice()));
         self.blocks.push(compiled);
@@ -150,9 +215,10 @@ impl CodeCache {
         entry_ip: u32,
         memory: &mut Memory<'_>,
         call_decoded: &mut usize,
+        stats: &mut JitStats,
     ) -> Result<Option<&JitRegion>> {
         if !self.jit_regions.contains_key(&entry_ip) {
-            let entry_id = self.get_or_compile(entry_ip, memory, call_decoded)?;
+            let entry_id = self.get_or_compile(entry_ip, memory, call_decoded, stats)?;
             let mut region_blocks: Vec<(u32, BlockId)> = Vec::with_capacity(16);
             let mut visited: AddrMap<()> = AddrMap::default();
             let mut queue: VecDeque<(u32, BlockId)> = VecDeque::new();
@@ -201,7 +267,7 @@ impl CodeCache {
                         if room && candidate != RETURN && !visited.contains_key(&candidate) {
                             // Secondary block decode errors stay deferred until actually reached.
                             if let Ok(target_id) =
-                                self.get_or_compile(candidate, memory, call_decoded)
+                                self.get_or_compile(candidate, memory, call_decoded, stats)
                             {
                                 visited.insert(candidate, ());
                                 queue.push_back((candidate, target_id));
@@ -221,6 +287,9 @@ impl CodeCache {
             let compiled = jit_x64::compile_region(&region_blocks, &self.blocks).ok();
             #[cfg(target_arch = "aarch64")]
             let compiled = jit_aarch64::compile_region(&region_blocks, &self.blocks).ok();
+            if compiled.is_some() {
+                stats.regions_compiled += 1;
+            }
             self.jit_regions.insert(entry_ip, compiled);
         }
         Ok(self.jit_regions.get(&entry_ip).and_then(Option::as_ref))
@@ -258,14 +327,19 @@ fn decode_one(
     address: u32,
     memory: &mut Memory<'_>,
     call_decoded: &mut usize,
-) -> Result<(Instruction, usize)> {
+) -> Result<(Instruction, [u8; 15], usize)> {
     ensure!(
         *call_decoded < DECODE_LIMIT,
         "native x86 decoded instruction limit exceeded"
     );
-    let bytes = memory.instruction_bytes(address)?;
-    let instruction =
-        Decoder::with_ip(32, bytes, u64::from(address), DecoderOptions::NONE).decode();
+    let (bytes, avail) = memory.instruction_bytes(address)?;
+    let instruction = Decoder::with_ip(
+        32,
+        &bytes[..avail],
+        u64::from(address),
+        DecoderOptions::NONE,
+    )
+    .decode();
     ensure!(
         !instruction.is_invalid(),
         "invalid native x86 instruction at {address:#x}"
@@ -277,7 +351,7 @@ fn decode_one(
     let len = instruction.len();
     memory.mark_executable(address, len)?;
     *call_decoded += 1;
-    Ok((instruction, len))
+    Ok((instruction, bytes, len))
 }
 
 pub(super) enum Write {
@@ -902,6 +976,16 @@ impl CpuState {
                 };
                 Ok(())
             }
+            MicroOp::CmpMem32Imm { addr, imm } => {
+                let a = memory.read_u32(addr.evaluate(&self.regs))?;
+                self.flags = FlagState::Sub {
+                    a,
+                    b: imm,
+                    res: a.wrapping_sub(imm),
+                    width: IntWidth::Dword,
+                };
+                Ok(())
+            }
             MicroOp::IncDecR32 { dst, dec, flags } => {
                 let a = self.regs[dst.index()];
                 let res = self.exec_inc_dec32(a, dec, flags);
@@ -1011,6 +1095,106 @@ impl CpuState {
                 }
                 Ok(())
             }
+            MicroOp::LogicR8R8 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
+                let a = self.regs[dst.index()] & 0xff;
+                let b = self.regs[src.index()] & 0xff;
+                let res = match op {
+                    LogicOp::Or => a | b,
+                    LogicOp::Xor => a ^ b,
+                    LogicOp::And | LogicOp::Test => a & b,
+                } & 0xff;
+                if flags || op == LogicOp::Test {
+                    self.flags = FlagState::Logic {
+                        res,
+                        width: IntWidth::Byte,
+                    };
+                }
+                if op != LogicOp::Test {
+                    let slot = &mut self.regs[dst.index()];
+                    *slot = (*slot & !0xff) | res;
+                }
+                Ok(())
+            }
+            MicroOp::NotR32 { dst } => {
+                self.regs[dst.index()] = !self.regs[dst.index()];
+                Ok(())
+            }
+            MicroOp::Cdq => {
+                self.regs[RegSlot::EDX.index()] =
+                    ((self.regs[RegSlot::EAX.index()] as i32) >> 31) as u32;
+                Ok(())
+            }
+            MicroOp::ImulR32R32 { dst, src, flags } => {
+                let a = i64::from(self.regs[dst.index()] as i32);
+                let b = i64::from(self.regs[src.index()] as i32);
+                let product = a.wrapping_mul(b);
+                let low = product as u32;
+                self.regs[dst.index()] = low;
+                if flags {
+                    let overflow = i64::from(low as i32) != product;
+                    let mut bits = self.flags.materialize() & !(CF | OF);
+                    if overflow {
+                        bits |= CF | OF;
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::Mul32R32 { src, flags } => {
+                let a = u64::from(self.regs[RegSlot::EAX.index()]);
+                let b = u64::from(self.regs[src.index()]);
+                let product = a * b;
+                let hi = (product >> 32) as u32;
+                self.regs[RegSlot::EAX.index()] = product as u32;
+                self.regs[RegSlot::EDX.index()] = hi;
+                if flags {
+                    let mut bits = self.flags.materialize() & !(CF | OF);
+                    if hi != 0 {
+                        bits |= CF | OF;
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::Mul32Mem32 { addr, flags } => {
+                let b = u64::from(memory.read_u32(addr.evaluate(&self.regs))?);
+                let a = u64::from(self.regs[RegSlot::EAX.index()]);
+                let product = a * b;
+                let hi = (product >> 32) as u32;
+                self.regs[RegSlot::EAX.index()] = product as u32;
+                self.regs[RegSlot::EDX.index()] = hi;
+                if flags {
+                    let mut bits = self.flags.materialize() & !(CF | OF);
+                    if hi != 0 {
+                        bits |= CF | OF;
+                    }
+                    self.flags = FlagState::Materialized(bits);
+                }
+                Ok(())
+            }
+            MicroOp::IdivR32 { divisor } => {
+                let div = self.regs[divisor.index()];
+                ensure!(div != 0, "native x86 division by zero");
+                let dividend = ((u64::from(self.regs[RegSlot::EDX.index()]) << 32)
+                    | u64::from(self.regs[RegSlot::EAX.index()]))
+                    as i64;
+                let divisor_i64 = i64::from(div as i32);
+                let quotient = dividend
+                    .checked_div(divisor_i64)
+                    .context("native x86 signed division overflow")?;
+                ensure!(
+                    quotient == i64::from(quotient as i32),
+                    "native x86 quotient exceeds register width"
+                );
+                self.regs[RegSlot::EAX.index()] = quotient as u32;
+                self.regs[RegSlot::EDX.index()] = (dividend % divisor_i64) as u32;
+                Ok(())
+            }
             MicroOp::AdcSbbR32R32 {
                 sub,
                 dst,
@@ -1042,44 +1226,55 @@ impl CpuState {
                 count,
                 flags,
             } => {
-                let v = self.regs[dst.index()];
-                let (res, cf, of_one) = match op {
-                    HotShiftOp::Shl => {
-                        let res = v << count;
-                        let cf = (v & (1u32 << (32 - count))) != 0;
-                        let of = ((res & 0x8000_0000) != 0) ^ cf;
-                        (res, cf, of)
-                    }
-                    HotShiftOp::Shr => {
-                        let res = v >> count;
-                        let cf = (v & (1u32 << (count - 1))) != 0;
-                        let of = (v & 0x8000_0000) != 0;
-                        (res, cf, of)
-                    }
-                    HotShiftOp::Sar => {
-                        let res = ((v as i32) >> count) as u32;
-                        let cf = (((v as i32) >> (count - 1)) & 1) != 0;
-                        (res, cf, false)
-                    }
-                };
-                self.regs[dst.index()] = res;
-                if flags {
-                    let mut bits =
-                        (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
-                    if cf {
-                        bits |= CF;
-                    }
-                    if count == 1 {
-                        bits &= !OF;
-                        if of_one {
-                            bits |= OF;
-                        }
-                    }
-                    self.flags = FlagState::Materialized(bits);
+                self.exec_hot_shift32(op, dst, count, flags);
+                Ok(())
+            }
+            MicroOp::ShiftR32Cl { op, dst, flags } => {
+                let count = (self.regs[RegSlot::ECX.index()] & 31) as u8;
+                if count != 0 {
+                    self.exec_hot_shift32(op, dst, count, flags);
                 }
                 Ok(())
             }
             MicroOp::Cold(idx) => self.exec_cold(&cold[idx as usize], memory),
+        }
+    }
+
+    #[inline(always)]
+    fn exec_hot_shift32(&mut self, op: HotShiftOp, dst: RegSlot, count: u8, flags: bool) {
+        let v = self.regs[dst.index()];
+        let (res, cf, of_one) = match op {
+            HotShiftOp::Shl => {
+                let res = v << count;
+                let cf = (v & (1u32 << (32 - count))) != 0;
+                let of = ((res & 0x8000_0000) != 0) ^ cf;
+                (res, cf, of)
+            }
+            HotShiftOp::Shr => {
+                let res = v >> count;
+                let cf = (v & (1u32 << (count - 1))) != 0;
+                let of = (v & 0x8000_0000) != 0;
+                (res, cf, of)
+            }
+            HotShiftOp::Sar => {
+                let res = ((v as i32) >> count) as u32;
+                let cf = (((v as i32) >> (count - 1)) & 1) != 0;
+                (res, cf, false)
+            }
+        };
+        self.regs[dst.index()] = res;
+        if flags {
+            let mut bits = (self.flags.materialize() & (AF | OF)) | zsp_bits(res, IntWidth::Dword);
+            if cf {
+                bits |= CF;
+            }
+            if count == 1 {
+                bits &= !OF;
+                if of_one {
+                    bits |= OF;
+                }
+            }
+            self.flags = FlagState::Materialized(bits);
         }
     }
 
@@ -1351,15 +1546,6 @@ impl CpuState {
             ColdOp::Bswap { dst } => {
                 let value = self.read_op(memory, dst)? as u32;
                 self.write_op(memory, dst, u64::from(value.swap_bytes()))
-            }
-            ColdOp::Cdq => {
-                self.regs[RegSlot::EDX.index()] =
-                    if (self.regs[RegSlot::EAX.index()] & 0x8000_0000) != 0 {
-                        u32::MAX
-                    } else {
-                        0
-                    };
-                Ok(())
             }
             ColdOp::Cpuid => {
                 let leaf = self.regs[RegSlot::EAX.index()];
@@ -2449,8 +2635,10 @@ impl BinaryVm {
     }
 
     fn emulate_native_with_mode(&self, address: u32, allow_jit: bool) -> Result<Vec<Write>> {
-        let mut memory = Memory::new(self);
+        let mut scratch = self.x86_scratch.borrow_mut();
+        let mut memory = Memory::new(self, &mut scratch);
         let mut state = CpuState::new(address);
+        let mut stats = JitStats::default();
         let context = STACK_BASE;
         for (index, bank) in [14, 10, 6, 12, 8].into_iter().enumerate() {
             // The native ABI exposes flags as DWORDs. SCN address operands
@@ -2468,12 +2656,14 @@ impl BinaryVm {
         memory.write_u32(state.regs[RegSlot::ESP.index()] + 4, context)?;
 
         let mut cache = self.x86_cache.borrow_mut();
-        cache.verify_against(&mut memory);
+        cache.verify_against(&mut memory, &mut stats);
         let mut call_decoded = 0usize;
         let mut code_revision = memory.code_revision;
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut use_jit = allow_jit;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut smc_strikes = 0u32;
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = allow_jit;
 
@@ -2482,9 +2672,12 @@ impl BinaryVm {
             if state.steps + (MAX_BLOCK_LEN as u64) > STEP_LIMIT {
                 use_jit = false;
             } else if let Some(region) =
-                cache.get_or_compile_region(state.ip, &mut memory, &mut call_decoded)?
+                cache.get_or_compile_region(state.ip, &mut memory, &mut call_decoded, &mut stats)?
             {
-                match region.run(&mut state, &mut memory) {
+                let steps_before = state.steps;
+                let outcome = region.run(&mut state, &mut memory, &mut stats);
+                stats.jit_steps += state.steps.saturating_sub(steps_before);
+                match outcome {
                     JitOutcome::Returned => {
                         state.ip = RETURN;
                     }
@@ -2492,11 +2685,17 @@ impl BinaryVm {
                         state.ip = next_ip;
                     }
                     JitOutcome::Smc(next_ip) => {
+                        stats.smc_events += 1;
+                        smc_strikes += 1;
                         if memory.code_revision != code_revision {
-                            cache.clear();
+                            cache.clear(&mut stats);
                             memory.clear_executable();
                             call_decoded = 0;
                             code_revision = memory.code_revision;
+                        }
+                        if smc_strikes >= SMC_JIT_BACKOFF_THRESHOLD {
+                            stats.jit_backoff_triggered = true;
+                            use_jit = false;
                         }
                         state.ip = next_ip;
                     }
@@ -2511,10 +2710,11 @@ impl BinaryVm {
             }
         }
 
+        let interp_steps_before = state.steps;
         let mut current = if state.ip == RETURN {
             None
         } else {
-            Some(cache.get_or_compile(state.ip, &mut memory, &mut call_decoded)?)
+            Some(cache.get_or_compile(state.ip, &mut memory, &mut call_decoded, &mut stats)?)
         };
 
         while let Some(block_id) = current {
@@ -2532,16 +2732,25 @@ impl BinaryVm {
                     edge,
                     next_ip,
                 } => {
-                    let next_id = cache.get_or_compile(next_ip, &mut memory, &mut call_decoded)?;
+                    let next_id = cache.get_or_compile(
+                        next_ip,
+                        &mut memory,
+                        &mut call_decoded,
+                        &mut stats,
+                    )?;
                     cache.patch_edge(from, edge, next_id);
                     Some(next_id)
                 }
-                StepNext::Indirect(next_ip) => {
-                    Some(cache.get_or_compile(next_ip, &mut memory, &mut call_decoded)?)
-                }
+                StepNext::Indirect(next_ip) => Some(cache.get_or_compile(
+                    next_ip,
+                    &mut memory,
+                    &mut call_decoded,
+                    &mut stats,
+                )?),
                 StepNext::Smc(next_ip) => {
+                    stats.smc_events += 1;
                     if memory.code_revision != code_revision {
-                        cache.clear();
+                        cache.clear(&mut stats);
                         memory.clear_executable();
                         call_decoded = 0;
                         code_revision = memory.code_revision;
@@ -2549,14 +2758,24 @@ impl BinaryVm {
                     if next_ip == RETURN {
                         None
                     } else {
-                        Some(cache.get_or_compile(next_ip, &mut memory, &mut call_decoded)?)
+                        Some(cache.get_or_compile(
+                            next_ip,
+                            &mut memory,
+                            &mut call_decoded,
+                            &mut stats,
+                        )?)
                     }
                 }
                 StepNext::Returned => None,
             };
         }
-
-        memory.finish()
+        stats.interpreter_steps = state.steps.saturating_sub(interp_steps_before);
+        stats.cow_bytes_copied = memory.cow_bytes_copied;
+        let (writes, commit_bytes) = memory.finish()?;
+        stats.commit_bytes_written = commit_bytes;
+        audit_jit_stats(address, &stats);
+        cache.last_stats = stats;
+        Ok(writes)
     }
 }
 
@@ -3137,18 +3356,20 @@ mod tests {
         ];
         let code_len = code.len();
         let vm = BinaryVm::new("a64-smoke.scn", code).unwrap();
-        let mut memory = Memory::new(&vm);
+        let mut scratch = MemoryScratch::default();
+        let mut memory = Memory::new(&vm, &mut scratch);
         let mut cache = CodeCache::default();
         let mut decoded = 0usize;
+        let mut stats = JitStats::default();
         let b0 = cache
-            .get_or_compile(0x1000_0000, &mut memory, &mut decoded)
+            .get_or_compile(0x1000_0000, &mut memory, &mut decoded, &mut stats)
             .unwrap();
         let b1 = cache
-            .get_or_compile(0x1000_0000 + 3, &mut memory, &mut decoded)
+            .get_or_compile(0x1000_0000 + 3, &mut memory, &mut decoded, &mut stats)
             .unwrap();
         let b2_ip = 0x1000_0000 + (code_len - 2) as u32;
         let b2 = cache
-            .get_or_compile(b2_ip, &mut memory, &mut decoded)
+            .get_or_compile(b2_ip, &mut memory, &mut decoded, &mut stats)
             .unwrap();
         let region = jit_aarch64::compile_region(
             &[(0x1000_0000, b0), (0x1000_0003, b1), (b2_ip, b2)],
@@ -3329,11 +3550,13 @@ mod tests {
             0xc3,                         // ret
         ];
         let vm = BinaryVm::new("a64-xmm-smoke.scn", code).unwrap();
-        let mut memory = Memory::new(&vm);
+        let mut scratch = MemoryScratch::default();
+        let mut memory = Memory::new(&vm, &mut scratch);
         let mut cache = CodeCache::default();
         let mut decoded = 0usize;
+        let mut stats = JitStats::default();
         let b0 = cache
-            .get_or_compile(0x1000_0000, &mut memory, &mut decoded)
+            .get_or_compile(0x1000_0000, &mut memory, &mut decoded, &mut stats)
             .unwrap();
         let region = jit_aarch64::compile_region(&[(0x1000_0000, b0)], &cache.blocks).unwrap();
         assert!(region.cold_ops.is_empty());
@@ -3418,5 +3641,456 @@ mod tests {
             let a64 = jit_aarch64::compile_region(&region_blocks, &cache.blocks).unwrap();
             assert!(a64.cold_ops.is_empty());
         }
+    }
+
+    #[test]
+    fn jit_invariant_large_segment_scratch_buffer_no_smc_or_whole_copy() {
+        #[rustfmt::skip]
+        let mut code: Vec<u8> = vec![
+            0xe8, 0x00, 0x00, 0x00, 0x00, // 00: call +0
+            0x5b,                         // 05: pop ebx            ; ebx = 0x10000005
+            0x83, 0xc3, 0x12,             // 06: add ebx, 0x12      ; ebx = 0x10000017 (right after ret)
+            0xb9, 0x00, 0x08, 0x00, 0x00, // 09: mov ecx, 2048      ; 8 KiB
+            0x89, 0x0b,                   // 0e: mov [ebx], ecx
+            0x83, 0xc3, 0x04,             // 10: add ebx, 4
+            0x49,                         // 13: dec ecx
+            0x75, 0xf8,                   // 14: jne -8
+            0xc3,                         // 16: ret
+        ];
+        // Embed inside a 4 MiB script segment so whole-segment CoW would copy 4 MiB.
+        code.resize(4 * 1024 * 1024, 0);
+
+        let mut vm = BinaryVm::new("large-script-scratch.scn", code.clone()).unwrap();
+        let jit_writes = vm.emulate_native(0x1000_0000).unwrap();
+        let stats = vm.x86_cache.borrow().last_stats;
+        for w in jit_writes {
+            w.apply(&mut vm);
+        }
+
+        let mut vm_interp = BinaryVm::new("large-script-scratch.scn", code).unwrap();
+        for w in vm_interp.emulate_native_interpreted(0x1000_0000).unwrap() {
+            w.apply(&mut vm_interp);
+        }
+        assert_eq!(vm.data, vm_interp.data);
+
+        assert_eq!(stats.smc_events, 0);
+        assert_eq!(stats.cache_clears, 0);
+        // Only the 3 touched 4 KiB pages may be CoW'd / committed, never the 4 MiB segment.
+        assert!(
+            stats.cow_bytes_copied <= 3 * 4096,
+            "unexpected CoW amplification: {stats:?}"
+        );
+        assert!(
+            stats.commit_bytes_written <= 3 * 4096,
+            "unexpected commit amplification: {stats:?}"
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(stats.interpreter_steps, 0);
+            assert!(
+                stats.slow_writes <= 16,
+                "too many slow writes for 3-page scratch loop: {stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jit_invariant_sparse_write_in_large_shared_memory_bounds_copy() {
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,       // mov eax, [esp+4]   ; context
+            0x8b, 0x40, 0x10,             // mov eax, [eax+16]  ; args
+            0x8b, 0x30,                   // mov esi, [eax]     ; src
+            0x8b, 0x78, 0x04,             // mov edi, [eax+4]   ; dst
+            0xb9, 0x10, 0x00, 0x00, 0x00, // mov ecx, 16        ; 64 bytes
+            // loop:
+            0x8b, 0x16,                   // mov edx, [esi]
+            0x89, 0x17,                   // mov [edi], edx
+            0x83, 0xc6, 0x04,             // add esi, 4
+            0x83, 0xc7, 0x04,             // add edi, 4
+            0x49,                         // dec ecx
+            0x75, 0xf3,                   // jne -13
+            0xc3,                         // ret
+        ];
+
+        let src_mem = crate::memory::SharedMemory::from_bytes(
+            (0..(4 * 1024 * 1024)).map(|i| (i * 13 + 7) as u8).collect(),
+        )
+        .unwrap();
+        let dst_mem = crate::memory::SharedMemory::zeroed(4 * 1024 * 1024).unwrap();
+        let mut vm = BinaryVm::new("sparse-shared.scn", code).unwrap();
+        let src_base = vm.map_shared_region(src_mem.clone(), None).unwrap();
+        let dst_base = vm.map_shared_region(dst_mem.clone(), None).unwrap();
+        let target_off = 0x0012_3400u32;
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[..2]
+            .copy_from_slice(&[src_base + 0x40, dst_base + target_off]);
+
+        let writes = vm.emulate_native(0x1000_0000).unwrap();
+        let stats = vm.x86_cache.borrow().last_stats;
+        for w in writes {
+            w.apply(&mut vm);
+        }
+
+        // Verify exact written payload and untouched read-only SharedMemory revision.
+        assert_eq!(src_mem.revision(), 0);
+        assert_eq!(dst_mem.revision(), 1);
+        assert_eq!(
+            dst_mem.read(target_off as usize, 64).unwrap(),
+            src_mem.read(0x40, 64).unwrap()
+        );
+        // At most 1 bank read (4000 B) + 1 shadowed 4 KiB page — never 4 MiB.
+        assert!(
+            stats.cow_bytes_copied <= 8192,
+            "sparse write copied too much: {stats:?}"
+        );
+        assert!(
+            stats.commit_bytes_written <= 4096,
+            "sparse write committed too much: {stats:?}"
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(stats.interpreter_steps, 0);
+            assert!(stats.slow_reads <= 6, "too many slow reads: {stats:?}");
+            assert!(stats.slow_writes <= 2, "too many slow writes: {stats:?}");
+        }
+    }
+
+    #[test]
+    fn jit_invariant_hot_loop_true_smc_backs_off_without_storm() {
+        // Loop 32 times: each iteration adds the patched immediate byte in `mov eax, imm32`
+        // into EDX and increments that immediate byte in-place (genuine SMC on every iteration).
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,       // 00: mov eax, [esp+4]   ; context
+            0x8b, 0x40, 0x10,             // 04: mov eax, [eax+16]  ; args
+            0x8b, 0x38,                   // 07: mov edi, [eax]     ; dst
+            0x31, 0xd2,                   // 09: xor edx, edx       ; sum = 0
+            0xb9, 0x20, 0x00, 0x00, 0x00, // 0b: mov ecx, 32        ; 32 iterations
+            0xbb, 0x16, 0x00, 0x00, 0x10, // 10: mov ebx, 0x10000016 (address of imm byte below)
+            // loop @ 0x15:
+            0xb8, 0x00, 0x00, 0x00, 0x00, // 15: mov eax, 0         ; imm byte at 0x16 is patched!
+            0x01, 0xc2,                   // 1a: add edx, eax
+            0xfe, 0x03,                   // 1c: inc byte ptr [ebx] ; genuine SMC!
+            0x49,                         // 1e: dec ecx
+            0x75, 0xf4,                   // 1f: jne -12 (-> 0x15)
+            0x89, 0x17,                   // 21: mov [edi], edx
+            0xc3,                         // 23: ret
+        ];
+
+        let dst = 0x2000_0000u32;
+        let mut vm_jit = BinaryVm::new("true-smc-loop.scn", code.clone()).unwrap();
+        vm_jit.allocations.insert(dst, vec![0; 4]);
+        vm_jit.sp = 0;
+        vm_jit.banks.get_mut(&8).unwrap()[0] = dst;
+
+        let jit_writes = vm_jit.emulate_native(0x1000_0000).unwrap();
+        let stats = vm_jit.x86_cache.borrow().last_stats;
+        for w in jit_writes {
+            w.apply(&mut vm_jit);
+        }
+
+        let mut vm_interp = BinaryVm::new("true-smc-loop.scn", code).unwrap();
+        vm_interp.allocations.insert(dst, vec![0; 4]);
+        vm_interp.sp = 0;
+        vm_interp.banks.get_mut(&8).unwrap()[0] = dst;
+        for w in vm_interp.emulate_native_interpreted(0x1000_0000).unwrap() {
+            w.apply(&mut vm_interp);
+        }
+
+        // sum(0..32) = 496.
+        assert_eq!(vm_jit.allocations[&dst], 496u32.to_le_bytes());
+        assert_eq!(vm_jit.allocations[&dst], vm_interp.allocations[&dst]);
+        assert_eq!(vm_jit.data, vm_interp.data);
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert!(
+                stats.jit_backoff_triggered,
+                "repeated true SMC must trigger JIT backoff: {stats:?}"
+            );
+            assert!(
+                stats.regions_compiled <= u64::from(SMC_JIT_BACKOFF_THRESHOLD) + 1,
+                "SMC backoff must cap JIT recompilations: {stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jit_invariant_repeated_calls_reuse_cache_without_recompilation() {
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,       // mov eax, [esp+4]
+            0x8b, 0x40, 0x10,             // mov eax, [eax+16]
+            0x8b, 0x38,                   // mov edi, [eax]
+            0xb8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+            0x89, 0x07,                   // mov [edi], eax
+            0xc3,                         // ret
+        ];
+        let mut vm = BinaryVm::new("reuse-cache.scn", code).unwrap();
+        let dst = 0x2000_0000u32;
+        vm.allocations.insert(dst, vec![0; 64]);
+        vm.sp = 0;
+        vm.banks.get_mut(&8).unwrap()[0] = dst;
+
+        for w in vm.emulate_native(0x1000_0000).unwrap() {
+            w.apply(&mut vm);
+        }
+        vm.allocations.get_mut(&dst).unwrap().fill(0);
+        for w in vm.emulate_native(0x1000_0000).unwrap() {
+            w.apply(&mut vm);
+        }
+        let stats2 = vm.x86_cache.borrow().last_stats;
+        assert_eq!(&vm.allocations[&dst][..4], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(stats2.blocks_decoded, 0);
+        assert_eq!(stats2.regions_compiled, 0);
+        assert_eq!(stats2.cache_clears, 0);
+        assert_eq!(stats2.smc_events, 0);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_eq!(stats2.interpreter_steps, 0);
+    }
+
+    #[test]
+    fn jit_invariant_cross_page_unaligned_scalar_xmm_and_instruction_decode() {
+        // Place entry right before a 4 KiB boundary so a multi-byte instruction straddles
+        // page 0 / page 1, and perform unaligned 32-bit, 64-bit, and 128-bit XMM loads/stores
+        // across page boundaries of 16 KiB src/dst buffers.
+        let mut code = vec![0x90u8; 4094]; // NOP sled ending at offset 4094
+        #[rustfmt::skip]
+        code.extend_from_slice(&[
+            // Offset 4094: 5-byte `mov eax, 0x11223344` straddles the 4096-byte page boundary!
+            0xb8, 0x44, 0x33, 0x22, 0x11,
+            0x8b, 0x54, 0x24, 0x04,       // mov edx, [esp+4]   ; context
+            0x8b, 0x52, 0x10,             // mov edx, [edx+16]  ; args
+            0x8b, 0x32,                   // mov esi, [edx]     ; src
+            0x8b, 0x7a, 0x04,             // mov edi, [edx+4]   ; dst
+            // Cross-page 32-bit read/write at offset 4094 (2 bytes in page 0, 2 in page 1).
+            0x8b, 0x8e, 0xfe, 0x0f, 0x00, 0x00, // mov ecx, [esi+4094]
+            0x01, 0xc1,                         // add ecx, eax
+            0x89, 0x8f, 0xfe, 0x0f, 0x00, 0x00, // mov [edi+4094], ecx
+            // Cross-page 128-bit XMM load/store at offset 4090 (6 bytes in page 0, 10 in page 1).
+            0xf3, 0x0f, 0x6f, 0x86, 0xfa, 0x0f, 0x00, 0x00, // movdqu xmm0, [esi+4090]
+            0xf3, 0x0f, 0x7f, 0x87, 0xfa, 0x0f, 0x00, 0x00, // movdqu [edi+4090], xmm0
+            // Re-read across shadowed page 1 + clean page 2 boundary at offset 8186.
+            0xf3, 0x0f, 0x6f, 0x8f, 0xfa, 0x1f, 0x00, 0x00, // movdqu xmm1, [edi+8186]
+            0x66, 0x0f, 0xfe, 0xc1,                         // paddd xmm0, xmm1
+            0xf3, 0x0f, 0x7f, 0x87, 0x00, 0x00, 0x00, 0x00, // movdqu [edi+0], xmm0
+            0xc3,                                           // ret
+        ]);
+
+        let src = 0x2000_0000u32;
+        let dst = 0x2100_0000u32;
+        let src_bytes: Vec<u8> = (0..16384).map(|i| (i * 29 + 3) as u8).collect();
+        let dst_init: Vec<u8> = (0..16384).map(|i| (i * 7 + 1) as u8).collect();
+
+        let mut vm_jit = BinaryVm::new("cross-page.scn", code.clone()).unwrap();
+        vm_jit.allocations.insert(src, src_bytes.clone());
+        vm_jit.allocations.insert(dst, dst_init.clone());
+        vm_jit.sp = 0;
+        vm_jit.banks.get_mut(&8).unwrap()[..2].copy_from_slice(&[src, dst]);
+
+        let jit_writes = vm_jit.emulate_native(0x1000_0000 + 4094).unwrap();
+        let stats = vm_jit.x86_cache.borrow().last_stats;
+        for w in jit_writes {
+            w.apply(&mut vm_jit);
+        }
+
+        let mut vm_interp = BinaryVm::new("cross-page.scn", code).unwrap();
+        vm_interp.allocations.insert(src, src_bytes);
+        vm_interp.allocations.insert(dst, dst_init);
+        vm_interp.sp = 0;
+        vm_interp.banks.get_mut(&8).unwrap()[..2].copy_from_slice(&[src, dst]);
+        for w in vm_interp
+            .emulate_native_interpreted(0x1000_0000 + 4094)
+            .unwrap()
+        {
+            w.apply(&mut vm_interp);
+        }
+
+        assert_eq!(vm_jit.allocations[&dst], vm_interp.allocations[&dst]);
+        // Only pages 0 and 1 of `dst` were written (+ 4000 B bank read); pages 2..3 stayed clean.
+        assert!(
+            stats.cow_bytes_copied <= 2 * 4096 + 4096,
+            "unexpected CoW on cross-page test: {stats:?}"
+        );
+        assert!(
+            stats.commit_bytes_written <= 2 * 4096,
+            "unexpected commit on cross-page test: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn jit_invariant_streaming_xmm_keeps_slow_path_rate_low() {
+        // Stream 1024 x 16-byte XMM vectors (16 KiB = 4 pages) from a 1 MiB read-only src
+        // to the first 16 KiB of a 1 MiB dst.
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,       // mov eax, [esp+4]   ; context
+            0x8b, 0x40, 0x10,             // mov eax, [eax+16]  ; args
+            0x8b, 0x30,                   // mov esi, [eax]     ; src
+            0x8b, 0x78, 0x04,             // mov edi, [eax+4]   ; dst
+            0xb9, 0x00, 0x04, 0x00, 0x00, // mov ecx, 1024      ; 16 KiB
+            // loop:
+            0xf3, 0x0f, 0x6f, 0x06,       // movdqu xmm0, [esi]
+            0xf3, 0x0f, 0x7f, 0x07,       // movdqu [edi], xmm0
+            0x83, 0xc6, 0x10,             // add esi, 16
+            0x83, 0xc7, 0x10,             // add edi, 16
+            0x49,                         // dec ecx
+            0x75, 0xef,                   // jne -17
+            0xc3,                         // ret
+        ];
+
+        let src = 0x2000_0000u32;
+        let dst = 0x2100_0000u32;
+        let src_bytes: Vec<u8> = (0..(1024 * 1024)).map(|i| (i * 31 + 5) as u8).collect();
+
+        let mut vm_jit = BinaryVm::new("stream-xmm.scn", code.clone()).unwrap();
+        vm_jit.allocations.insert(src, src_bytes.clone());
+        vm_jit.allocations.insert(dst, vec![0; 1024 * 1024]);
+        vm_jit.sp = 0;
+        vm_jit.banks.get_mut(&8).unwrap()[..2].copy_from_slice(&[src, dst]);
+
+        let jit_writes = vm_jit.emulate_native(0x1000_0000).unwrap();
+        let stats = vm_jit.x86_cache.borrow().last_stats;
+        for w in jit_writes {
+            w.apply(&mut vm_jit);
+        }
+
+        assert_eq!(&vm_jit.allocations[&dst][..16384], &src_bytes[..16384]);
+        assert!(vm_jit.allocations[&dst][16384..].iter().all(|&b| b == 0));
+        // Only 4 touched pages (16 KiB) + bank read, never the 1 MiB segment.
+        assert!(
+            stats.cow_bytes_copied <= 4 * 4096 + 4096,
+            "streaming copy amplified beyond touched pages: {stats:?}"
+        );
+        assert_eq!(stats.commit_bytes_written, 16 * 1024);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(stats.cold_ops, 0);
+            assert_eq!(stats.interpreter_steps, 0);
+            assert!(stats.slow_reads <= 12, "too many slow reads: {stats:?}");
+            assert!(
+                stats.slow_writes <= 8,
+                "aligned 16-byte XMM stores should only miss once per 4 KiB page: {stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_cdq_imul_mul_idiv_not_logic8_cmpmem_shiftcl() {
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x8b, 0x44, 0x24, 0x04,             // mov eax, [esp+4]   ; context
+            0x8b, 0x40, 0x10,                   // mov eax, [eax+16]  ; args
+            0x8b, 0x38,                         // mov edi, [eax]     ; dst
+            0x8b, 0x70, 0x04,                   // mov esi, [eax+4]   ; src
+            // 1. Cdq + IdivR32 on negative dividend (-1000 / 7 -> -142, rem -6)
+            0xb8, 0x18, 0xfc, 0xff, 0xff,       // mov eax, -1000
+            0x99,                               // cdq
+            0xbb, 0x07, 0x00, 0x00, 0x00,       // mov ebx, 7
+            0xf7, 0xfb,                         // idiv ebx
+            0x89, 0x07,                         // mov [edi], eax
+            0x89, 0x57, 0x04,                   // mov [edi+4], edx
+            // 2. ImulR32R32 (overflowing, live OF check)
+            0xb8, 0x00, 0x00, 0x01, 0x00,       // mov eax, 0x10000
+            0xbb, 0x00, 0x00, 0x01, 0x00,       // mov ebx, 0x10000
+            0x0f, 0xaf, 0xc3,                   // imul eax, ebx (overflow -> OF=1)
+            0x71, 0x05,                         // jno +5
+            0xb8, 0xef, 0xbe, 0xad, 0xde,       // mov eax, 0xdeadbeef
+            0x89, 0x47, 0x08,                   // mov [edi+8], eax
+            // 3. Mul32Mem32 ([esi] = 0x1_0000_0001u32 -> low/high + CF=1)
+            0xb8, 0x00, 0x00, 0x00, 0x80,       // mov eax, 0x80000000
+            0xf7, 0x26,                         // mul dword ptr [esi]
+            0x89, 0x47, 0x0c,                   // mov [edi+12], eax
+            0x89, 0x57, 0x10,                   // mov [edi+16], edx
+            // 4. Mul32R32 + NotR32
+            0xb8, 0x2a, 0x00, 0x00, 0x00,       // mov eax, 42
+            0xbb, 0x0a, 0x00, 0x00, 0x00,       // mov ebx, 10
+            0xf7, 0xe3,                         // mul ebx
+            0xf7, 0xd0,                         // not eax
+            0x89, 0x47, 0x14,                   // mov [edi+20], eax
+            // 5. LogicR8R8 (or/xor/and/test preserving upper 24 bits)
+            0xb8, 0x0f, 0xaa, 0xbb, 0xcc,       // mov eax, 0xccbbaa0f
+            0xbb, 0x55, 0x11, 0x22, 0x33,       // mov ebx, 0x33221155
+            0x08, 0xd8,                         // or al, bl -> 0x5f
+            0x30, 0xd8,                         // xor al, bl -> 0x0a
+            0x89, 0x47, 0x18,                   // mov [edi+24], eax
+            // 6. CmpMem32Imm
+            0x83, 0x3e, 0x05,                   // cmp dword ptr [esi], 5
+            0x75, 0x05,                         // jne +5
+            0xb8, 0x11, 0x22, 0x33, 0x44,       // mov eax, 0x44332211
+            0x89, 0x47, 0x1c,                   // mov [edi+28], eax
+            // 7. ShiftR32Cl (dead flags + live CF/ZF + cl=0 no-op)
+            0xb8, 0x00, 0x00, 0x00, 0x80,       // mov eax, 0x80000000
+            0xb9, 0x04, 0x00, 0x00, 0x00,       // mov ecx, 4
+            0xd3, 0xe8,                         // shr eax, cl -> 0x08000000
+            0xb9, 0x00, 0x00, 0x00, 0x00,       // mov ecx, 0
+            0xd3, 0xf8,                         // sar eax, cl -> unchanged
+            0xb9, 0x02, 0x00, 0x00, 0x00,       // mov ecx, 2
+            0xd3, 0xe0,                         // shl eax, cl -> 0x20000000
+            0x89, 0x47, 0x20,                   // mov [edi+32], eax
+            0xc3,                               // ret
+        ];
+
+        let src = 0x2000_0000u32;
+        let dst = 0x2100_0000u32;
+        let mut vm_jit = BinaryVm::new("hot-arith.scn", code.clone()).unwrap();
+        vm_jit.allocations.insert(src, 5u32.to_le_bytes().to_vec());
+        vm_jit.allocations.insert(dst, vec![0; 40]);
+        vm_jit.sp = 0;
+        vm_jit.banks.get_mut(&8).unwrap()[..2].copy_from_slice(&[dst, src]);
+
+        let jit_writes = vm_jit.emulate_native(0x1000_0000).unwrap();
+        let stats = vm_jit.x86_cache.borrow().last_stats;
+        for w in jit_writes {
+            w.apply(&mut vm_jit);
+        }
+
+        let mut vm_interp = BinaryVm::new("hot-arith.scn", code).unwrap();
+        vm_interp
+            .allocations
+            .insert(src, 5u32.to_le_bytes().to_vec());
+        vm_interp.allocations.insert(dst, vec![0; 40]);
+        vm_interp.sp = 0;
+        vm_interp.banks.get_mut(&8).unwrap()[..2].copy_from_slice(&[dst, src]);
+        for w in vm_interp.emulate_native_interpreted(0x1000_0000).unwrap() {
+            w.apply(&mut vm_interp);
+        }
+
+        assert_eq!(vm_jit.allocations[&dst], vm_interp.allocations[&dst]);
+        assert!(
+            vm_jit
+                .x86_cache
+                .borrow()
+                .blocks
+                .iter()
+                .all(|b| b.cold.is_empty()),
+            "all new ops must lower without ColdOp"
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            assert_eq!(stats.cold_ops, 0);
+            assert_eq!(stats.interpreter_steps, 0);
+            let cache = vm_jit.x86_cache.borrow();
+            let region_blocks: Vec<(u32, BlockId)> =
+                cache.index.iter().map(|(&ip, &id)| (ip, id)).collect();
+            let a64 = jit_aarch64::compile_region(&region_blocks, &cache.blocks).unwrap();
+            assert!(a64.cold_ops.is_empty());
+        }
+
+        // Verify IdivR32 traps cleanly on division by zero without host SIGFPE.
+        let div0_code: Vec<u8> = vec![
+            0xb8, 0x0a, 0x00, 0x00, 0x00, // mov eax, 10
+            0x99, // cdq
+            0x31, 0xdb, // xor ebx, ebx
+            0xf7, 0xfb, // idiv ebx
+            0xc3, // ret
+        ];
+        let vm_div0 = BinaryVm::new("div0.scn", div0_code).unwrap();
+        let err = vm_div0.emulate_native(0x1000_0000).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("division by zero"),
+            "unexpected div0 error: {err:#}"
+        );
     }
 }

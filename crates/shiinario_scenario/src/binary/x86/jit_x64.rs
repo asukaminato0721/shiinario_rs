@@ -130,6 +130,11 @@ enum SlowStub {
         slot_tag: u8,
         addr: MemAddr,
     },
+    StaticTrap {
+        label: DynamicLabel,
+        fault_ip: u32,
+        message: &'static str,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1564,6 +1569,17 @@ impl RegionCompiler {
                 asm!(self.ops; cmp Rd(l), eax);
                 self.host_flags = HostFlags::InHostExact;
             }
+            MicroOp::CmpMem32Imm { addr, imm } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Dword,
+                    fault_ip,
+                    ReadDest::Gpr32(HostReg::RAX),
+                );
+                let val = imm as i32;
+                asm!(self.ops; cmp eax, val);
+                self.host_flags = HostFlags::InHostExact;
+            }
             MicroOp::IncDecR32 { dst, dec, flags } => {
                 let d = HostReg::from_guest(dst).raw();
                 if flags {
@@ -1720,6 +1736,154 @@ impl RegionCompiler {
                     self.host_flags = HostFlags::InHostLogic;
                 }
             }
+            MicroOp::LogicR8R8 {
+                op,
+                dst,
+                src,
+                flags,
+            } => {
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
+                if !flags && op != LogicOp::Test {
+                    self.flush_flags();
+                }
+                match op {
+                    LogicOp::And => asm!(self.ops; and Rb(d), Rb(s)),
+                    LogicOp::Or => asm!(self.ops; or Rb(d), Rb(s)),
+                    LogicOp::Xor => asm!(self.ops; xor Rb(d), Rb(s)),
+                    LogicOp::Test => asm!(self.ops; test Rb(d), Rb(s)),
+                }
+                if flags || op == LogicOp::Test {
+                    self.host_flags = HostFlags::InHostLogic;
+                }
+            }
+            MicroOp::NotR32 { dst } => {
+                let d = HostReg::from_guest(dst).raw();
+                asm!(self.ops; not Rd(d));
+            }
+            MicroOp::Cdq => {
+                self.flush_flags();
+                asm!(self.ops;
+                    mov eax, r8d
+                    ; sar eax, 31
+                    ; mov r10d, eax
+                );
+            }
+            MicroOp::ImulR32R32 { dst, src, flags } => {
+                self.flush_flags();
+                let (d, s) = (
+                    HostReg::from_guest(dst).raw(),
+                    HostReg::from_guest(src).raw(),
+                );
+                asm!(self.ops; imul Rd(d), Rd(s));
+                if flags {
+                    let cf_of = (CF | OF) as i32;
+                    let keep_mask = !(CF | OF) as i32;
+                    asm!(self.ops;
+                        seto al
+                        ; movzx eax, al
+                        ; neg eax
+                        ; and eax, cf_of
+                        ; and DWORD [rbx + OFF_EFLAGS], keep_mask
+                        ; or DWORD [rbx + OFF_EFLAGS], eax
+                    );
+                }
+            }
+            MicroOp::Mul32R32 { src, flags } => {
+                self.flush_flags();
+                let s = HostReg::from_guest(src).raw();
+                asm!(self.ops;
+                    mov eax, r8d
+                    ; mul Rd(s)
+                    ; mov r8d, eax
+                    ; mov r10d, edx
+                );
+                if flags {
+                    let cf_of = (CF | OF) as i32;
+                    let keep_mask = !(CF | OF) as i32;
+                    asm!(self.ops;
+                        seto al
+                        ; movzx eax, al
+                        ; neg eax
+                        ; and eax, cf_of
+                        ; and DWORD [rbx + OFF_EFLAGS], keep_mask
+                        ; or DWORD [rbx + OFF_EFLAGS], eax
+                    );
+                }
+            }
+            MicroOp::Mul32Mem32 { addr, flags } => {
+                self.emit_mem_read(
+                    addr,
+                    AccessWidth::Dword,
+                    fault_ip,
+                    ReadDest::Gpr32(HostReg::RAX),
+                );
+                asm!(self.ops;
+                    mul r8d
+                    ; mov r8d, eax
+                    ; mov r10d, edx
+                );
+                if flags {
+                    let cf_of = (CF | OF) as i32;
+                    let keep_mask = !(CF | OF) as i32;
+                    asm!(self.ops;
+                        seto al
+                        ; movzx eax, al
+                        ; neg eax
+                        ; and eax, cf_of
+                        ; and DWORD [rbx + OFF_EFLAGS], keep_mask
+                        ; or DWORD [rbx + OFF_EFLAGS], eax
+                    );
+                }
+            }
+            MicroOp::IdivR32 { divisor } => {
+                self.read_cache = None;
+                self.flush_flags();
+                let d = HostReg::from_guest(divisor).raw();
+                let div_zero = self.ops.new_dynamic_label();
+                let div_ovf = self.ops.new_dynamic_label();
+                let div_range = self.ops.new_dynamic_label();
+                let do_div = self.ops.new_dynamic_label();
+                asm!(self.ops;
+                    movsxd rcx, Rd(d)
+                    ; test rcx, rcx
+                    ; jz =>div_zero
+                    ; mov eax, r8d
+                    ; mov rdx, r10
+                    ; shl rdx, 32
+                    ; or rax, rdx
+                    ; mov rdx, QWORD i64::MIN
+                    ; cmp rax, rdx
+                    ; jne =>do_div
+                    ; cmp rcx, -1
+                    ; je =>div_ovf
+                    ; =>do_div
+                    ; cqo
+                    ; idiv rcx
+                    ; movsxd rcx, eax
+                    ; cmp rax, rcx
+                    ; jne =>div_range
+                    ; mov r8d, eax
+                    ; mov r10d, edx
+                );
+                self.stubs.push(SlowStub::StaticTrap {
+                    label: div_zero,
+                    fault_ip,
+                    message: "native x86 division by zero",
+                });
+                self.stubs.push(SlowStub::StaticTrap {
+                    label: div_ovf,
+                    fault_ip,
+                    message: "native x86 signed division overflow",
+                });
+                self.stubs.push(SlowStub::StaticTrap {
+                    label: div_range,
+                    fault_ip,
+                    message: "native x86 quotient exceeds register width",
+                });
+            }
             MicroOp::AdcSbbR32R32 {
                 sub,
                 dst,
@@ -1785,6 +1949,33 @@ impl RegionCompiler {
                     self.emit_shift_flags_call(op.to_shift_op(), dst, count);
                 }
             }
+            MicroOp::ShiftR32Cl { op, dst, flags } => {
+                self.read_cache = None;
+                self.flush_flags();
+                if !flags {
+                    let d = HostReg::from_guest(dst).raw();
+                    asm!(self.ops; mov ecx, r9d);
+                    match op {
+                        HotShiftOp::Shl => asm!(self.ops; shl Rd(d), cl),
+                        HotShiftOp::Shr => asm!(self.ops; shr Rd(d), cl),
+                        HotShiftOp::Sar => asm!(self.ops; sar Rd(d), cl),
+                    }
+                } else {
+                    let op_kind = i32::from(op.to_shift_op() as u8);
+                    let helper = helper_shift_flags as *const () as usize as i64;
+                    let slot = i32::from(dst.raw());
+                    asm!(self.ops;
+                        mov esi, r9d
+                        ; and esi, 31
+                        ; shl esi, 8
+                        ; or esi, op_kind
+                        ; mov edx, slot
+                        ; xor ecx, ecx
+                        ; mov rax, QWORD helper
+                        ; call =>self.trampoline_cold
+                    );
+                }
+            }
             MicroOp::Cold(idx) => {
                 self.read_cache = None;
                 self.flush_flags();
@@ -1833,9 +2024,19 @@ impl RegionCompiler {
             | MicroOp::AluR8Imm { dst, .. }
             | MicroOp::AdcSbbR32R32 { dst, .. }
             | MicroOp::AdcSbbR32Imm { dst, .. }
-            | MicroOp::ShiftR32Imm { dst, .. } => self.invalidate_read_cache_reg(dst),
-            MicroOp::LogicR8Imm { op, dst, .. } if op != LogicOp::Test => {
+            | MicroOp::NotR32 { dst }
+            | MicroOp::ImulR32R32 { dst, .. }
+            | MicroOp::ShiftR32Imm { dst, .. }
+            | MicroOp::ShiftR32Cl { dst, .. } => self.invalidate_read_cache_reg(dst),
+            MicroOp::LogicR8Imm { op, dst, .. } | MicroOp::LogicR8R8 { op, dst, .. }
+                if op != LogicOp::Test =>
+            {
                 self.invalidate_read_cache_reg(dst);
+            }
+            MicroOp::Cdq => self.invalidate_read_cache_reg(RegSlot::EDX),
+            MicroOp::Mul32R32 { .. } | MicroOp::Mul32Mem32 { .. } | MicroOp::IdivR32 { .. } => {
+                self.invalidate_read_cache_reg(RegSlot::EAX);
+                self.invalidate_read_cache_reg(RegSlot::EDX);
             }
             MicroOp::PushR32(_) | MicroOp::PopR32(_) => {
                 self.read_cache = None;
@@ -2225,6 +2426,25 @@ impl RegionCompiler {
                         );
                     }
                     asm!(self.ops; jmp =>done_label);
+                }
+                SlowStub::StaticTrap {
+                    label,
+                    fault_ip,
+                    message,
+                } => {
+                    let fip = fault_ip as i32;
+                    let ptr = message.as_ptr() as usize as i64;
+                    let len = message.len() as i64;
+                    let helper = helper_trap as *const () as usize as i64;
+                    asm!(self.ops;
+                        =>label
+                        ; mov esi, fip
+                        ; mov rdx, QWORD ptr
+                        ; mov rcx, QWORD len
+                        ; mov rax, QWORD helper
+                        ; call =>self.trampoline_cold
+                        ; jmp =>self.epilogue
+                    );
                 }
             }
         }

@@ -10,6 +10,7 @@ pub mod scan;
 mod text_execution;
 mod x86;
 use text_execution::{AsyncText, StagedText, TextCallback, TextStringIndex};
+pub use x86::audit as x86_audit;
 
 /// The original engine stores the full operand and treats every nonzero value as
 /// swapped. Input bits 0, 1 and 2 represent the first three physical mouse buttons.
@@ -1068,6 +1069,7 @@ pub struct BinaryVm {
     text_strings: std::collections::BTreeMap<TextStringIndex, [u8; 256]>,
     pending_text_style: Option<(crate::text::TextStyle, crate::text::TextClock)>,
     x86_cache: std::cell::RefCell<x86::CodeCache>,
+    x86_scratch: std::cell::RefCell<x86::MemoryScratch>,
 }
 #[derive(Clone)]
 struct TextContext {
@@ -1207,6 +1209,7 @@ impl BinaryVm {
             text_strings: Default::default(),
             pending_text_style: None,
             x86_cache: Default::default(),
+            x86_scratch: Default::default(),
             context_flags: 1,
             message_mode: 0,
             background_mode: 0,

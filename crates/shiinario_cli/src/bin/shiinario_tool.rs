@@ -35,6 +35,21 @@ enum Command {
         name: String,
     },
     Inventory,
+    /// Statically audit embedded 32-bit x86 (0x0276) routines across `.scn` scripts.
+    AuditX86 {
+        /// Audit one standalone `.scn` file instead of scanning project archives.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Explicit x86 entry offset (hex `0x...` or decimal) when auditing `--file`.
+        #[arg(long, requires = "file")]
+        entry: Option<String>,
+        /// Emit full JSON report instead of compact human summary.
+        #[arg(long)]
+        json: bool,
+        /// Include `.scn` files with zero discovered native x86 routines.
+        #[arg(long)]
+        all: bool,
+    },
     Trace {
         name: String,
         #[arg(long, default_value_t = 10000)]
@@ -174,6 +189,56 @@ fn main() -> Result<()> {
                     &serde_json::json!({"text_files":text_files,"text_records":records,"text_commands":commands,"binary_files":binary_files,"binary_instruction_coverage":"unresolved","completed_routes":0})
                 )?
             );
+        }
+        Command::AuditX86 {
+            file,
+            entry,
+            json,
+            all,
+        } => {
+            let file_audits = if let Some(path) = file {
+                let data = std::fs::read(&path)?;
+                let name = path.display().to_string();
+                let audit = if let Some(raw_entry) = entry {
+                    let offset = parse_offset(&raw_entry)?;
+                    let routines = shiinario_scenario::x86_audit::audit_native_entry(
+                        &data,
+                        offset,
+                        Vec::new(),
+                    )
+                    .into_iter()
+                    .collect();
+                    shiinario_scenario::x86_audit::ScnX86Audit {
+                        name,
+                        size_bytes: data.len(),
+                        rejected_candidates: 0,
+                        routines,
+                    }
+                } else {
+                    shiinario_scenario::x86_audit::audit_scn_x86(name, &data)
+                };
+                vec![audit]
+            } else {
+                let p = open_project()?;
+                let mut audits = Vec::new();
+                for a in &p.archives {
+                    for e in &a.entries {
+                        if e.name.to_ascii_lowercase().ends_with(".scn") {
+                            let data = a.read(e)?;
+                            audits
+                                .push(shiinario_scenario::x86_audit::audit_scn_x86(&e.name, &data));
+                        }
+                    }
+                }
+                audits
+            };
+            let report =
+                shiinario_scenario::x86_audit::AggregateX86Audit::from_files(file_audits, all);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_x86_audit_summary(&report);
+            }
         }
         Command::Trace {
             name,
@@ -461,6 +526,89 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_offset(raw: &str) -> Result<u32> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).with_context(|| format!("invalid hex offset `{raw}`"))
+    } else {
+        trimmed
+            .parse::<u32>()
+            .with_context(|| format!("invalid offset `{raw}`"))
+    }
+}
+
+fn print_x86_audit_summary(report: &shiinario_scenario::x86_audit::AggregateX86Audit) {
+    println!(
+        "SCN files scanned: {} ({} with native x86, {} rejected candidates)",
+        report.scn_files_scanned, report.scn_files_with_x86, report.rejected_candidates
+    );
+    println!(
+        "Routines: {} total | {} with loop ColdOps | {} with traps | {} PIC self-base | {} mixed MMX+XMM | {} JIT compile errors",
+        report.routines_total,
+        report.routines_with_loop_cold_ops,
+        report.routines_with_traps,
+        report.routines_with_pic_self_base,
+        report.routines_with_mixed_mmx_xmm,
+        report.routines_with_jit_compile_error
+    );
+    if !report.top_loop_cold_forms.is_empty() {
+        println!("\nTop ColdOp forms inside loops:");
+        for (form, count) in report.top_loop_cold_forms.iter().take(20) {
+            println!("  {count:>6}  {form}");
+        }
+    }
+    if !report.top_traps.is_empty() {
+        println!("\nTop static traps / decode errors:");
+        for (msg, count) in report.top_traps.iter().take(15) {
+            println!("  {count:>6}  {msg}");
+        }
+    }
+    if !report.files.is_empty() {
+        println!("\nPer-routine highlights:");
+        for file in &report.files {
+            for r in &file.routines {
+                let mut flags = Vec::new();
+                if r.pic_self_base {
+                    flags.push("PIC");
+                }
+                if r.mixed_mmx_xmm {
+                    flags.push("MMX+XMM");
+                } else if r.uses_xmm {
+                    flags.push("XMM");
+                } else if r.uses_mmx {
+                    flags.push("MMX");
+                }
+                if r.has_indirect_jump || r.has_indirect_call {
+                    flags.push("INDIRECT");
+                }
+                if r.exceeded_region_limit {
+                    flags.push("REGION_CAP");
+                }
+                if r.jit_compile_error.is_some() {
+                    flags.push("JIT_ERR");
+                }
+                println!(
+                    "  {}:{:#x}  blocks={} (loop={}) insns={} cold={} (loop={}) traps={} mem_w={} (loop={}) [{}]",
+                    file.name,
+                    r.entry_offset,
+                    r.blocks,
+                    r.loop_blocks,
+                    r.instructions,
+                    r.cold_ops_total,
+                    r.cold_ops_in_loops,
+                    r.traps.len(),
+                    r.mem_writes_total,
+                    r.mem_writes_in_loops,
+                    flags.join(",")
+                );
+            }
+        }
+    }
 }
 
 fn is_s25(path: &std::path::Path) -> Result<bool> {
