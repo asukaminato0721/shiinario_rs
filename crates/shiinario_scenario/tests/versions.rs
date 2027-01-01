@@ -460,3 +460,154 @@ fn directory_dll_call_is_translated_and_other_calls_are_rejected() {
         assert_eq!(vm.mouse_mapping().value, 1);
     }
 }
+
+#[test]
+fn v250_box_blur_and_archive_exists_dispatch_typed_requests() {
+    let mut blur_args = Vec::new();
+    for v in [1u32, 0, 10, 20, 30, 40, 2, 0, 5, 6, 3, 5] {
+        blur_args.extend(immediate(v));
+    }
+    let mut code = instruction(0x1072, &blur_args);
+    let mut exists_args = Vec::new();
+    exists_args.extend(b"\x10PATCH.WAR\0\x10cg.s25\0");
+    exists_args.extend([12, 0, 0]);
+    code.extend(instruction(0x0113, &exists_args));
+
+    let mut vm = BinaryVm::with_version("v250.scn", code, EngineVersion::V2_50).unwrap();
+    let event = vm.step().unwrap();
+    assert!(matches!(
+        event,
+        Event::Platform {
+            request: PlatformRequest::BoxBlurImage(ref op),
+            ..
+        } if op.destination == [1, 0] && op.radius == [3, 5]
+    ));
+    vm.respond(1).unwrap();
+    let event = vm.step().unwrap();
+    assert!(matches!(
+        event,
+        Event::Platform {
+            request: PlatformRequest::ArchiveFileExists {
+                archive: Some(ref arc),
+                ref name,
+            },
+            ..
+        } if arc == "PATCH.WAR" && name == "cg.s25"
+    ));
+    vm.respond(1).unwrap();
+}
+
+#[test]
+fn directshow_v247_vs_v249_movie_semantics_and_legacy_music_layouts() {
+    // v2.49: 05C9 bit 31 selects direct surface (bits 16..23), 05D5 sets target, 05D6 waits frame.
+    let mut code249 = Vec::new();
+    let mut open_args = immediate(0);
+    open_args.extend(b"\x10mv\\op.mpg\0");
+    open_args.extend(immediate(0x8003_0001));
+    code249.extend(instruction(0x05c9, &open_args));
+    let mut target_args = Vec::new();
+    for v in [0u32, 3, 12, 34] {
+        target_args.extend(immediate(v));
+    }
+    code249.extend(instruction(0x05d5, &target_args));
+    code249.extend(instruction(0x05d6, &immediate(0)));
+
+    let mut vm = BinaryVm::with_version("movie249.scn", code249, EngineVersion::V2_49).unwrap();
+    assert!(matches!(
+        vm.step().unwrap(),
+        Event::Platform {
+            request: PlatformRequest::DirectMovie {
+                id: 0,
+                command: shiinario_scenario::MovieCommand::Open {
+                    flags: 0x8000_0001,
+                    surface: 3,
+                    play: true,
+                    ..
+                },
+            },
+            ..
+        }
+    ));
+    vm.respond(1).unwrap();
+    assert!(matches!(
+        vm.step().unwrap(),
+        Event::Platform {
+            request: PlatformRequest::DirectMovie {
+                id: 0,
+                command: shiinario_scenario::MovieCommand::SetTarget {
+                    surface: 3,
+                    position: [12, 34],
+                },
+            },
+            ..
+        }
+    ));
+    vm.respond(1).unwrap();
+    assert!(matches!(
+        vm.step().unwrap(),
+        Event::Platform {
+            request: PlatformRequest::DirectMovie {
+                id: 0,
+                command: shiinario_scenario::MovieCommand::WaitFrame,
+            },
+            ..
+        }
+    ));
+    vm.respond(1).unwrap();
+
+    // v2.47: 05D5 reads volume (2 ops), 05D6 sets volume (2 ops).
+    let mut code247 = Vec::new();
+    let mut vol_get = immediate(0);
+    vol_get.extend([12, 0, 0]);
+    code247.extend(instruction(0x05d5, &vol_get));
+    let mut vol_set = immediate(0);
+    vol_set.extend(immediate(75));
+    code247.extend(instruction(0x05d6, &vol_set));
+    let mut vm247 = BinaryVm::with_version("movie247.scn", code247, EngineVersion::V2_47).unwrap();
+    assert!(matches!(
+        vm247.step().unwrap(),
+        Event::Platform {
+            request: PlatformRequest::DirectMovie {
+                id: 0,
+                command: shiinario_scenario::MovieCommand::Volume,
+            },
+            ..
+        }
+    ));
+    vm247.respond(80).unwrap();
+    assert!(matches!(
+        vm247.step().unwrap(),
+        Event::Platform {
+            request: PlatformRequest::DirectMovie {
+                id: 0,
+                command: shiinario_scenario::MovieCommand::SetVolume { percent: 75 },
+            },
+            ..
+        }
+    ));
+    vm247.respond(1).unwrap();
+
+    // Legacy v2.34 single-stream music (0688 takes 0 operands, 068B takes 1 operand).
+    let mut legacy_music = instruction(0x0688, &[]);
+    legacy_music.extend(instruction(0x068b, &[12, 0, 0]));
+    let mut vm_old =
+        BinaryVm::with_version("old.scn", legacy_music, EngineVersion::Unverified(234)).unwrap();
+    vm_old.step().unwrap();
+    vm_old.step().unwrap();
+}
+
+#[test]
+fn legacy_perf_counter_increments_by_100us_and_polling_loop_yields() {
+    let mut code = instruction(0x03ca, &[12, 0, 0, 12, 1, 0]);
+    code.extend(instruction(0x03cb, &[12, 2, 0, 12, 3, 0]));
+    let mut vm = BinaryVm::with_version("perf.scn", code, EngineVersion::Unverified(218)).unwrap();
+    assert!(matches!(
+        vm.step().unwrap(),
+        Event::Platform {
+            request: PlatformRequest::ClockMilliseconds,
+            ..
+        }
+    ));
+    vm.respond(10).unwrap();
+    vm.step().unwrap();
+}

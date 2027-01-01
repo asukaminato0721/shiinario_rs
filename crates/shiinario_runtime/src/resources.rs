@@ -620,6 +620,64 @@ impl Resources {
     /// between lines. The host font's raster bounds include shadow and edges.
     /// Return the union for the host's paint notification. Only the individual
     /// glyph rectangles are copied from the working DIB into the display.
+    fn draw_bitmap_glyph(
+        &mut self,
+        surface_id: u32,
+        position: [i32; 2],
+        width: u32,
+        height: u32,
+        color: [u8; 3],
+        pixels: &[u8],
+    ) -> Result<()> {
+        let Some(surface) = self.surfaces.get(&surface_id) else {
+            return Ok(());
+        };
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        ensure!(
+            pixels.len() == (width as usize) * (height as usize),
+            "custom bitmap glyph buffer length mismatch"
+        );
+        let bpp = 3usize;
+        let stride = surface.stride as usize;
+        let sw = surface.width as i32;
+        let sh = surface.height as i32;
+        let mut buf = surface.pixels.read(0, surface.pixels.len())?;
+        let [px, py] = position;
+        for gy in 0..height as i32 {
+            let dy = py + gy;
+            if dy >= 0 && dy < sh {
+                for gx in 0..width as i32 {
+                    let dx = px + gx;
+                    if dx >= 0 && dx < sw {
+                        let alpha = u32::from(pixels[(gy as usize) * (width as usize) + (gx as usize)]).min(64);
+                        if alpha > 0 {
+                            let at = (dy as usize) * stride + (dx as usize) * bpp;
+                            let inv = 64 - alpha;
+                            // Surface DIB stores BGR(X).
+                            let src_bgr = [u32::from(color[2]), u32::from(color[1]), u32::from(color[0])];
+                            for c in 0..3 {
+                                let blended = (src_bgr[c] * alpha + u32::from(buf[at + c]) * inv + 32) / 64;
+                                buf[at + c] = blended as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        surface.pixels.write(0, &buf)?;
+        if surface_id == 0 {
+            self.text_damage.push([
+                px.max(0),
+                py.max(0),
+                (px + width as i32).min(sw),
+                (py + height as i32).min(sh),
+            ]);
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit_text_display(&mut self) -> Option<[i32; 4]> {
         let mut damage = std::mem::take(&mut self.text_damage);
         let mut invalidated: Option<[i32; 4]> = None;
@@ -2797,6 +2855,41 @@ impl Resources {
                 frame,
                 position,
             } => self.set_image_origin(*id, *frame, *position)?,
+            PlatformRequest::BoxBlurImage(op) => self.box_blur_image(op)?,
+            PlatformRequest::DrawBitmapGlyph {
+                surface,
+                position,
+                width,
+                height,
+                color,
+                pixels,
+            } => {
+                self.draw_bitmap_glyph(*surface, *position, *width, *height, *color, pixels)?;
+            }
+            PlatformRequest::ArchiveFileExists { archive, name } => {
+                let found = match archive {
+                    Some(arc) => project
+                        .sizes_in_archives(name, std::slice::from_ref(arc))
+                        .is_ok(),
+                    None => {
+                        project.loose_path_exists(name)?
+                            || project.sizes_in_archives(name, &self.archives).is_ok()
+                    }
+                };
+                return Ok(Some(u32::from(found)));
+            }
+            PlatformRequest::CopyArchiveFile { folder, name } => {
+                if let Ok(bytes) = project.read_with_archives(name, &self.archives).or_else(|_| project.read(name)) {
+                    let target = if folder.is_empty() {
+                        name.clone()
+                    } else if folder.ends_with('\\') || folder.ends_with('/') {
+                        format!("{folder}{name}")
+                    } else {
+                        format!("{folder}\\{name}")
+                    };
+                    let _ = project.write_file(&target, &bytes);
+                }
+            }
             PlatformRequest::BlendSurfaces(blend) => self.blend_surfaces(blend)?,
             PlatformRequest::BlendImages(blend) => self.blend_images(blend)?,
             PlatformRequest::CopyImage(copy) => self.copy_image(copy)?,

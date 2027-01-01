@@ -1,6 +1,9 @@
 //! Scalar v2.48 kernels. Offsets are validated before any pixel is written.
 use super::*;
-use shiinario_scenario::{ImageCopy, SurfaceArithmetic, SurfacePoint, SurfaceRipple, SurfaceWave};
+use shiinario_scenario::{
+    ImageBoxBlur, ImageCopy, RectCrossfade, SurfaceArithmetic, SurfacePoint, SurfaceRipple,
+    SurfaceWave,
+};
 
 struct CopyRegion {
     dx: usize,
@@ -418,5 +421,210 @@ impl Resources {
             size: [dst.width as i32, dst.height as i32],
             weights: [255 - level, level],
         })
+    }
+
+    /// v2.50 `0x1072`: separable horizontal + vertical box blur between image frames.
+    pub(super) fn box_blur_image(&mut self, op: &ImageBoxBlur) -> Result<()> {
+        let Some(Image::Mutable { frames: dst_frames, .. }) = self.images.get(&op.destination[0]) else {
+            return Ok(());
+        };
+        let Some(dst_frame) = dst_frames.get(op.destination[1] as usize) else {
+            return Ok(());
+        };
+        let dst_w = dst_frame.width as i32;
+        let dst_h = dst_frame.height as i32;
+
+        let src_surface = match self.images.get(&op.source[0]) {
+            Some(Image::Mutable { frames, .. }) => frames.get(op.source[1] as usize).cloned(),
+            Some(image) => {
+                let raw = image.encoded_bytes()?;
+                shiinario_assets::image::decode(&raw, op.source[1] as usize)
+                    .ok()
+                    .map(|frame| Surface {
+                        width: frame.info.width,
+                        height: frame.info.height,
+                        rgba: frame.rgba,
+                    })
+            }
+            None => None,
+        };
+        let Some(src_frame) = src_surface else {
+            return Ok(());
+        };
+
+        let [mut dx, mut dy, mut w, mut h] = op.destination_rect;
+        let [mut sx, mut sy] = op.source_origin;
+        let left_clip = 0.max(-dx).max(-sx);
+        let top_clip = 0.max(-dy).max(-sy);
+        dx += left_clip;
+        sx += left_clip;
+        w -= left_clip;
+        dy += top_clip;
+        sy += top_clip;
+        h -= top_clip;
+        w = w.min(dst_w - dx).min(src_frame.width as i32 - sx);
+        h = h.min(dst_h - dy).min(src_frame.height as i32 - sy);
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+
+        let width = w as usize;
+        let height = h as usize;
+        let rx = op.radius[0].max(1) as usize;
+        let ry = op.radius[1].max(1) as usize;
+        let src_w = src_frame.width as usize;
+
+        let channel = |scale: u32, sum: u32| -> u8 {
+            (((u64::from(scale) * u64::from(sum)) + 0x10000) >> 32).min(255) as u8
+        };
+
+        // Horizontal pass over source ROI -> temp RGBA buffer (width * height * 4).
+        let mut temp = vec![0u8; width * height * 4];
+        let scale_x = u32::MAX / rx as u32;
+        let half_x = (rx / 2) as isize;
+        for row in 0..height {
+            let src_row_base = (sy as usize + row) * src_w + sx as usize;
+            let mut sums = [0u32; 4];
+            for k in 0..rx {
+                let sample_x = (k as isize - half_x).clamp(0, width as isize - 1) as usize;
+                let p = (src_row_base + sample_x) * 4;
+                for c in 0..4 {
+                    sums[c] += u32::from(src_frame.rgba[p + c]);
+                }
+            }
+            for col in 0..width {
+                let dst_at = (row * width + col) * 4;
+                for c in 0..4 {
+                    temp[dst_at + c] = channel(scale_x, sums[c]);
+                }
+                let leave_x = (col as isize - half_x).clamp(0, width as isize - 1) as usize;
+                let enter_x = (col as isize - half_x + rx as isize).clamp(0, width as isize - 1) as usize;
+                let lp = (src_row_base + leave_x) * 4;
+                let ep = (src_row_base + enter_x) * 4;
+                for c in 0..4 {
+                    sums[c] = sums[c] - u32::from(src_frame.rgba[lp + c]) + u32::from(src_frame.rgba[ep + c]);
+                }
+            }
+        }
+
+        // Vertical pass over temp -> destination ROI.
+        let scale_y = u32::MAX / ry as u32;
+        let half_y = (ry / 2) as isize;
+        let mut blurred = vec![0u8; width * height * 4];
+        if ry == 1 {
+            blurred.copy_from_slice(&temp);
+        } else {
+            for col in 0..width {
+                let mut sums = [0u32; 4];
+                for k in 0..ry {
+                    let sample_y = (k as isize - half_y).clamp(0, height as isize - 1) as usize;
+                    let p = (sample_y * width + col) * 4;
+                    for c in 0..4 {
+                        sums[c] += u32::from(temp[p + c]);
+                    }
+                }
+                for row in 0..height {
+                    let dst_at = (row * width + col) * 4;
+                    for c in 0..4 {
+                        blurred[dst_at + c] = channel(scale_y, sums[c]);
+                    }
+                    let leave_y = (row as isize - half_y).clamp(0, height as isize - 1) as usize;
+                    let enter_y = (row as isize - half_y + ry as isize).clamp(0, height as isize - 1) as usize;
+                    let lp = (leave_y * width + col) * 4;
+                    let ep = (enter_y * width + col) * 4;
+                    for c in 0..4 {
+                        sums[c] = sums[c] - u32::from(temp[lp + c]) + u32::from(temp[ep + c]);
+                    }
+                }
+            }
+        }
+
+        let Some(Image::Mutable { frames: dst_frames, .. }) = self.images.get_mut(&op.destination[0]) else {
+            return Ok(());
+        };
+        let dst_frame = &mut dst_frames[op.destination[1] as usize];
+        let dst_stride = dst_frame.width as usize * 4;
+        for row in 0..height {
+            let dst_off = (dy as usize + row) * dst_stride + dx as usize * 4;
+            let src_off = row * width * 4;
+            dst_frame.rgba[dst_off..dst_off + width * 4]
+                .copy_from_slice(&blurred[src_off..src_off + width * 4]);
+        }
+        Ok(())
+    }
+
+    /// Old engine `0x050A` / `0x050C`: crossfade a rectangle on surface 0 between `from`
+    /// (surface or negative solid grey `from & 0xFF`) and `to` at factor `t` in `0..=255`.
+    pub(crate) fn crossfade_rect(&mut self, op: &RectCrossfade, t: u32) -> Result<()> {
+        let t = t.min(255);
+        let grey = op.from < 0;
+        let Some(dst) = self.surfaces.get(&0) else {
+            return Ok(());
+        };
+        let Some(to_surf) = self.surfaces.get(&op.to) else {
+            return Ok(());
+        };
+        let from_surf = if grey {
+            None
+        } else {
+            self.surfaces.get(&(op.from as u32))
+        };
+        if !grey && from_surf.is_none() {
+            return Ok(());
+        }
+
+        let [mut x, mut y] = op.destination;
+        let [mut tx, mut ty] = op.to_origin;
+        let [mut fx, mut fy] = op.from_origin;
+        let [mut w, mut h] = op.size;
+
+        let left = 0.max(-x).max(-tx).max(if grey { 0 } else { -fx });
+        let top = 0.max(-y).max(-ty).max(if grey { 0 } else { -fy });
+        x += left;
+        tx += left;
+        fx += left;
+        w -= left;
+        y += top;
+        ty += top;
+        fy += top;
+        h -= top;
+        w = w.min(dst.width as i32 - x).min(to_surf.width as i32 - tx);
+        h = h.min(dst.height as i32 - y).min(to_surf.height as i32 - ty);
+        if let Some(src) = from_surf {
+            w = w.min(src.width as i32 - fx);
+            h = h.min(src.height as i32 - fy);
+        }
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+
+        let bpp = 3usize;
+        let row_bytes = w as usize * bpp;
+        let grey_val = (op.from & 0xff) as u32;
+        let dst_stride = dst.stride as usize;
+        let to_stride = to_surf.stride as usize;
+        let to_bytes = to_surf.pixels.read(0, to_surf.pixels.len())?;
+        let from_bytes = match from_surf {
+            Some(src) => Some((src.stride as usize, src.pixels.read(0, src.pixels.len())?)),
+            None => None,
+        };
+        let mut out = dst.pixels.read(0, dst.pixels.len())?;
+
+        for row in 0..h as usize {
+            let dst_at = (y as usize + row) * dst_stride + x as usize * bpp;
+            let to_at = (ty as usize + row) * to_stride + tx as usize * bpp;
+            for k in 0..row_bytes {
+                let b = u32::from(to_bytes[to_at + k]);
+                let a = match &from_bytes {
+                    Some((stride, buf)) => u32::from(buf[(fy as usize + row) * stride + fx as usize * bpp + k]),
+                    None => grey_val,
+                };
+                out[dst_at + k] = ((a * (255 - t) + b * t) / 255) as u8;
+            }
+        }
+        let dst = self.surfaces.get(&0).context("display surface missing")?;
+        dst.pixels.write(0, &out)?;
+        self.commit_display([x, y, x + w, y + h]);
+        Ok(())
     }
 }

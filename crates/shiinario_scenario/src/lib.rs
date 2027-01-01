@@ -7,8 +7,8 @@ mod memory;
 mod text;
 pub mod text_layout;
 pub use binary::{
-    BinaryVm, GdiCommand, ImageAffine, ImageBlend, ImageCopy, ImageDraw, ImagePoint,
-    MaskTransition, MouseButtonMapping, MovieCommand, PlatformRequest, SoundCommand,
+    BinaryVm, GdiCommand, ImageAffine, ImageBlend, ImageBoxBlur, ImageCopy, ImageDraw, ImagePoint,
+    MaskTransition, MouseButtonMapping, MovieCommand, PlatformRequest, RectCrossfade, SoundCommand,
     SurfaceArithmetic, SurfaceBlend, SurfaceCapture, SurfaceCopy, SurfacePoint, SurfaceRipple,
     SurfaceStretch, SurfaceWave, boot_binary, scan, x86_audit,
 };

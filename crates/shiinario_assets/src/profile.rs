@@ -19,7 +19,7 @@ const BUNDLED_DATABASE: &[u8] = include_bytes!("../data/garbro/Formats.dat");
 
 /// Validated WARC decryption data recovered from an executable or catalog.
 /// Loading does not execute .NET code. Unverified versions can try the existing decoder.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Profile {
     pub(crate) version: EngineVersion,
     pub(crate) entry_name_size: usize,
@@ -356,6 +356,22 @@ impl Profile {
             prefix_xor_key: None,
             extra_crypt: None,
         })
+    }
+
+    pub fn decode_date(&self) -> Option<u32> {
+        self.decode
+            .get(0x1020..0x1024)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    pub fn with_decode_date(&self, date: u32) -> Result<Self> {
+        ensure!(
+            self.decode.len() == 8192,
+            "cannot override DecodeBin date without an 8192-byte DecodeBin table"
+        );
+        let mut updated = self.clone();
+        updated.decode[0x1020..0x1024].copy_from_slice(&date.to_le_bytes());
+        Ok(updated)
     }
 
     pub(crate) fn parse_result<T>(&self, result: Result<T>) -> Result<T> {

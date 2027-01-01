@@ -8,6 +8,8 @@ pub enum Layout {
     Operands(usize),
     Dll,
     Movie,
+    DirectMovie,
+    LegacyMusic,
     Sound,
     SurfaceCopy,
     DrawItem,

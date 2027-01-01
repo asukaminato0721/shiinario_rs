@@ -2179,6 +2179,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shiinario_core",
+ "symphonia",
  "wasm-bindgen",
 ]
 

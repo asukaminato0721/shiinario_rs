@@ -227,9 +227,11 @@ async fn run_text(co: Co<TextYield>) -> Result<()> {
                         Ok(if vm.text_callback_result & 1 != 0 {
                             None
                         } else {
+                            let raw_bytes = vm.last_char_bytes.clone();
                             vm.text_glyph_request(
                                 vm.async_text.as_ref().unwrap().surface,
                                 position,
+                                &raw_bytes,
                                 character,
                             )
                         })
@@ -709,7 +711,14 @@ impl BinaryVm {
             self.text_style.line_limit,
             &self.text_style.punctuation,
         )?;
-        let request = self.text_glyph_request(surface, position, character);
+        let request = self.text_glyph_request(surface, position, glyph, character);
+        self.last_char_box = [
+            position[0] as i32,
+            position[1] as i32,
+            (position[0] + self.text_style.full_advance) as i32,
+            (position[1] + self.text_style.line_advance) as i32,
+        ];
+        self.last_char_bytes = glyph.to_vec();
         Ok(Some(TextGlyph {
             layout,
             offset: offset + consumed,
@@ -723,8 +732,23 @@ impl BinaryVm {
         &self,
         surface: u32,
         position: [u32; 2],
+        raw_bytes: &[u8],
         character: char,
     ) -> Option<PlatformRequest> {
+        if surface != u32::MAX
+            && raw_bytes.len() == 2
+            && let Some(custom) =
+                self.custom_glyph_for(u16::from_be_bytes([raw_bytes[0], raw_bytes[1]]))
+        {
+            return Some(PlatformRequest::DrawBitmapGlyph {
+                surface,
+                position: position.map(|v| v as i32),
+                width: custom.width,
+                height: custom.height,
+                color: self.text_style.color,
+                pixels: custom.pixels.clone(),
+            });
+        }
         if self.text_style.image[0] != u32::MAX {
             Some(PlatformRequest::DrawImageGlyph {
                 image: self.text_style.image[0],

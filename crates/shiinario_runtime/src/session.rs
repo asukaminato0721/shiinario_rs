@@ -72,6 +72,8 @@ pub struct Session {
     scan_repeats: std::collections::BTreeMap<u32, crate::input::ControlRepeat>,
     input_settings: crate::input::InputSettings,
     frame_fade: Option<(u32, u32)>,
+    rect_crossfade: Option<(u32, u32)>,
+    stream_clocks: std::collections::BTreeMap<u32, (u32, u32, Option<u32>)>,
     emit_surface_digests: bool,
 }
 
@@ -128,6 +130,8 @@ impl Session {
             scan_repeats: Default::default(),
             input_settings,
             frame_fade: None,
+            rect_crossfade: None,
+            stream_clocks: Default::default(),
             emit_surface_digests: false,
         })
     }
@@ -399,13 +403,14 @@ impl Session {
                             }
                             _ => {
                                 let value = match command {
-                                    MovieCommand::Open { name, .. } => self.movies.open(
-                                        id,
-                                        command,
-                                        project.read(name)?,
-                                        resources,
-                                        host,
-                                    ),
+                                    MovieCommand::Open { name, .. } => {
+                                        let bytes = if name.is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            project.read(name)?
+                                        };
+                                        self.movies.open(id, command, bytes, resources, host)
+                                    }
                                     _ => self.movies.command(id, command, resources, host),
                                 }
                                 .with_context(|| {
@@ -433,12 +438,22 @@ impl Session {
                             simulated: host.simulated(),
                         })?;
                     }
-                    PlatformRequest::DirectShowAvailable => {
-                        // This probes COM support, not the legacy 05b5 movie backend.
-                        // Keep the script on the portable MPEG path on all hosts.
-                        vm.respond(0)?;
+                    PlatformRequest::PlayDirectMovies { ids } => {
+                        for id in ids {
+                            self.movies
+                                .command(*id + 16, &MovieCommand::Play, resources, host)?;
+                        }
+                        vm.respond(1)?;
                         emit(&Event::PlatformReply {
-                            value: 0,
+                            value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::DirectShowAvailable => {
+                        // DirectShow sample-grabber movie pipeline (05C9-05D8) is backed by Movies.
+                        vm.respond(1)?;
+                        emit(&Event::PlatformReply {
+                            value: 1,
                             simulated: false,
                         })?;
                     }
@@ -532,6 +547,40 @@ impl Session {
                             self.state = SessionState::Waiting {
                                 epoch: now,
                                 duration: (duration - elapsed).min(16),
+                            };
+                        }
+                        emit(&Event::PlatformReply {
+                            value: u32::from(completed),
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::CrossfadeRect(op) => {
+                        let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                        let (epoch, _) = *self.rect_crossfade.get_or_insert((now, op.duration_ms));
+                        let elapsed = now.wrapping_sub(epoch).min(op.duration_ms);
+                        let t = if op.duration_ms == 0 || elapsed >= op.duration_ms {
+                            255
+                        } else {
+                            (u64::from(elapsed) * 255 / u64::from(op.duration_ms)) as u32
+                        };
+                        resources.crossfade_rect(op, t)?;
+                        let rect = [
+                            op.destination[0],
+                            op.destination[1],
+                            op.destination[0].saturating_add(op.size[0]),
+                            op.destination[1].saturating_add(op.size[1]),
+                        ];
+                        host.respond(&PlatformRequest::InvalidateRect { rect })?;
+                        host.poll()?;
+                        self.movies.update(host, resources)?;
+                        let completed = t >= 255;
+                        vm.respond(u32::from(completed))?;
+                        if completed {
+                            self.rect_crossfade = None;
+                        } else {
+                            self.state = SessionState::Waiting {
+                                epoch: now,
+                                duration: (op.duration_ms - elapsed).min(16),
                             };
                         }
                         emit(&Event::PlatformReply {
@@ -660,10 +709,42 @@ impl Session {
                                 .audio_stream(*handle)
                                 .context("unknown audio stream in pause")?;
                             host.pause_stream(*handle, *paused)?;
+                            let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                            if let Some((_, paused_total, paused_at)) =
+                                self.stream_clocks.get_mut(handle)
+                            {
+                                if *paused {
+                                    if paused_at.is_none() {
+                                        *paused_at = Some(now);
+                                    }
+                                } else if let Some(since) = paused_at.take() {
+                                    *paused_total = paused_total.wrapping_add(now.wrapping_sub(since));
+                                }
+                            }
                         }
                         vm.respond(1)?;
                         emit(&Event::PlatformReply {
                             value: 1,
+                            simulated: host.simulated(),
+                        })?;
+                    }
+                    PlatformRequest::GetAudioStreamElapsed { handle } => {
+                        let elapsed = if *handle == 0 || resources.audio_stream(*handle).is_none() {
+                            u32::MAX
+                        } else if let Some(&(played_at, paused_total, paused_at)) =
+                            self.stream_clocks.get(handle)
+                        {
+                            let now = match paused_at {
+                                Some(at) => at,
+                                None => host.respond(&PlatformRequest::ClockMilliseconds)?,
+                            };
+                            now.wrapping_sub(played_at).wrapping_sub(paused_total)
+                        } else {
+                            0
+                        };
+                        vm.respond(elapsed)?;
+                        emit(&Event::PlatformReply {
+                            value: elapsed,
                             simulated: host.simulated(),
                         })?;
                     }
@@ -705,6 +786,9 @@ impl Session {
                         }
                         if matches!(request, PlatformRequest::ReleaseAudioStream { .. }) {
                             resources.release_audio_stream(*handle)?;
+                            self.stream_clocks.remove(handle);
+                        } else if *handle != 0 {
+                            self.stream_clocks.remove(handle);
                         }
                         vm.respond(1)?;
                         emit(&Event::PlatformReply {
@@ -723,6 +807,8 @@ impl Session {
                                     location.scenario, location.offset
                                 )
                             })?;
+                        let now = host.respond(&PlatformRequest::ClockMilliseconds)?;
+                        self.stream_clocks.insert(*handle, (now, 0, None));
                         vm.respond(1)?;
                         emit(&Event::PlatformReply {
                             value: 1,

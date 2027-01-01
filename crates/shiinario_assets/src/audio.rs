@@ -1,4 +1,6 @@
 //! Shiina Rio OGV is an Ogg/Vorbis stream in a RIFF-like wrapper.
+#[path = "audio_mp3.rs"]
+mod mp3;
 #[path = "audio_pad.rs"]
 mod pad;
 #[path = "audio_wav.rs"]
@@ -44,6 +46,9 @@ pub fn decode(data: &[u8], mut output: impl FnMut(&[i16]) -> Result<()>) -> Resu
     }
     if data.starts_with(b"PAD\0") {
         return pad::decode(data, output);
+    }
+    if mp3::is_mpeg_audio(data) {
+        return mp3::decode(data, output);
     }
     let stream = ogg_stream(data)?;
     let wrapper = if data.starts_with(b"OGV\0") {

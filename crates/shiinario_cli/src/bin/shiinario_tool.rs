@@ -105,6 +105,8 @@ enum Command {
         #[arg(long)]
         pcm: bool,
     },
+    /// Auto-detect the DecodeBin build date (`0x1020` dword) from S25/Ogg/TXT invariants.
+    DateFind,
 }
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -523,6 +525,23 @@ fn main() -> Result<()> {
                     base16ct::lower::encode_string(&hash.finalize())
                 );
             }
+        }
+        Command::DateFind => {
+            let mut paths = std::fs::read_dir(".")?
+                .map(|p| p.map(|p| p.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            paths.sort();
+            let mut archives = Vec::new();
+            for path in paths {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("war"))
+                {
+                    archives.push(open_archive(&path)?);
+                }
+            }
+            let finding = shiinario_assets::find_decode_date(&archives)?;
+            println!("{}", serde_json::to_string_pretty(&finding)?);
         }
     }
     Ok(())

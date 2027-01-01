@@ -274,7 +274,7 @@ impl<'a> PeImage<'a> {
         Ok(Some(bytes))
     }
 
-    /// Read the two section ranges from the entry stub. Do not execute x86 code.
+    /// Read one or two section ranges from the `.riox` entry stub. Do not execute x86 code.
     fn unpack_rolling_xor(&self) -> Result<Option<Vec<u8>>> {
         let entry_address = self
             .base
@@ -288,7 +288,7 @@ impl<'a> PeImage<'a> {
         let Ok(entry) = self.offset(entry_address) else {
             return Ok(None);
         };
-        let Ok(stub) = slice(self.bytes, entry, 0x4a) else {
+        let Ok(stub) = slice(self.bytes, entry, 0x3c) else {
             return Ok(None);
         };
         if stub[..7] != *b"\x90\x53\x51\x52\x56\x57\xbe"
@@ -296,27 +296,39 @@ impl<'a> PeImage<'a> {
             || stub[16] != 0xbb
             || stub[21..28] != *b"\xb8\xff\xff\xff\xff\x33\xd2"
             || stub[28] != 0xe8
-            || stub[33] != 0xbe
-            || stub[38] != 0xb9
-            || stub[43] != 0xe8
-            || stub[48..53] != *b"\x83\xf0\xff\x5f\x3d"
-            || stub[57..62] != *b"\x5e\x5a\x59\x5b\xb8"
-            || stub[66..70] != *b"\x74\x01\xc3\xe9"
         {
             return Ok(None);
         }
-        let target = |next: usize, operand: usize| -> Result<u32> {
+        let target = |stub: &[u8], next: usize, operand: usize| -> Result<u32> {
             let displacement = word_at(stub, operand)? as i32;
             entry_address
                 .checked_add(next as u32)
                 .and_then(|address| address.checked_add_signed(displacement))
                 .context("section decoder address overflow")
         };
-        let decoder = target(33, 29)?;
-        ensure!(
-            decoder == target(48, 44)?,
-            "inconsistent section decoder calls"
-        );
+        let decoder = target(stub, 33, 29)?;
+        let (range_specs, checksum_at) = if let Ok(two_range) = slice(self.bytes, entry, 0x4a)
+            && two_range[33] == 0xbe
+            && two_range[38] == 0xb9
+            && two_range[43] == 0xe8
+            && two_range[48..53] == *b"\x83\xf0\xff\x5f\x3d"
+            && two_range[57..62] == *b"\x5e\x5a\x59\x5b\xb8"
+            && two_range[66..70] == *b"\x74\x01\xc3\xe9"
+        {
+            ensure!(
+                decoder == target(two_range, 48, 44)?,
+                "inconsistent section decoder calls"
+            );
+            (vec![(7usize, 12usize), (34, 39)], 53usize)
+        } else if stub[33..38] == *b"\x83\xf0\xff\x5f\x3d"
+            && stub[42..47] == *b"\x5e\x5a\x59\x5b\xb8"
+            && stub[51..55] == *b"\x74\x01\xc3\xe9"
+        {
+            (vec![(7usize, 12usize)], 38usize)
+        } else {
+            return Ok(None);
+        };
+        let stub = slice(self.bytes, entry, checksum_at + 4)?;
         let routine = slice(self.bytes, self.offset(decoder)?, 39)?;
         ensure!(
             routine[..5] == *b"\x8b\xf8\x8d\x9c\x9b"
@@ -336,7 +348,7 @@ impl<'a> PeImage<'a> {
             );
         }
         let mut ranges = Vec::new();
-        for (address_at, length_at) in [(7, 12), (34, 39)] {
+        for (address_at, length_at) in range_specs {
             let address = word_at(stub, address_at)?;
             let length = word_at(stub, length_at)?;
             let section = self
@@ -378,7 +390,7 @@ impl<'a> PeImage<'a> {
             crc.update(&bytes[range]);
         }
         ensure!(
-            crc.sum() == word_at(stub, 53)?,
+            crc.sum() == word_at(stub, checksum_at)?,
             "decoded section checksum mismatch"
         );
         Ok(Some(bytes))
@@ -454,24 +466,17 @@ fn recover_version(image: &PeImage<'_>, version: EngineVersion) -> Result<Profil
             .filter_map(|at| recover_helper(image, at).ok()),
         "WARC helper initialization",
     )?;
-    let decode = match version {
-        EngineVersion::V2_36 => Vec::new(),
-        EngineVersion::V2_47
-        | EngineVersion::V2_48
-        | EngineVersion::V2_49
-        | EngineVersion::Unverified(_) => recover_decoder(image)?,
+    let dialect = version.dialect();
+    let decode = if dialect.has_decode_bin {
+        recover_decoder(image)?
+    } else {
+        Vec::new()
     };
-    let prefix_xor_key = recover_extra_crypt(image, version)?;
+    let (prefix_xor_key, extra_crypt) = recover_extra_crypt_all(image, version)?;
     Ok(Profile {
-        extra_crypt: None,
+        extra_crypt,
         version,
-        entry_name_size: match version {
-            EngineVersion::V2_36 => 16,
-            EngineVersion::V2_47
-            | EngineVersion::V2_48
-            | EngineVersion::V2_49
-            | EngineVersion::Unverified(_) => 32,
-        },
+        entry_name_size: dialect.entry_name_size,
         key,
         helper_key,
         region,
@@ -479,6 +484,48 @@ fn recover_version(image: &PeImage<'_>, version: EngineVersion) -> Result<Profil
         image: crypt_image,
         prefix_xor_key,
     })
+}
+
+fn recover_extra_crypt_all(
+    image: &PeImage<'_>,
+    version: EngineVersion,
+) -> Result<(Option<[u8; 64]>, Option<crate::extra_crypt::ExtraCrypt>)> {
+    if let Some(plugin) = recover_v250_ypk_plugin(image)? {
+        return Ok((None, Some(plugin)));
+    }
+    let prefix = recover_extra_crypt(image, version)?;
+    Ok((prefix, None))
+}
+
+/// Detect v2.50 `YPK\x01`-packed MakiFesCrypt plugin preceded by its `"cdaudio\0"` config block
+/// (seed 12 bytes before `YPK\x01`, PNG table bounds at header offsets `0x10` and `0x14`).
+fn recover_v250_ypk_plugin(image: &PeImage<'_>) -> Result<Option<crate::extra_crypt::ExtraCrypt>> {
+    let mut plugins = matches(image.bytes, b"YPK\x01")
+        .filter_map(|at| parse_v250_ypk_plugin_at(image.bytes, at));
+    let first = plugins.next();
+    ensure!(plugins.next().is_none(), "ambiguous v2.50 YPK extra crypt plugin");
+    Ok(first)
+}
+
+fn parse_v250_ypk_plugin_at(bytes: &[u8], at: usize) -> Option<crate::extra_crypt::ExtraCrypt> {
+    let unpacked_size = (at >= 32)
+        .then(|| word_at(bytes, at + 4).ok())
+        .flatten()? as usize;
+    let has_cdaudio = matches(&bytes[at.saturating_sub(64)..at], b"cdaudio\0")
+        .next()
+        .is_some();
+    if !has_cdaudio || !(0x40..=2 * 1024 * 1024).contains(&unpacked_size) {
+        return None;
+    }
+    let seed = word_at(bytes, at - 12).ok()?;
+    let max_packed = (bytes.len() - (at + 8)).min(2 * 1024 * 1024);
+    let plugin = compression::zlib(&bytes[at + 8..at + 8 + max_packed], unpacked_size).ok()?;
+    let png_start = word_at(&plugin, 0x10).ok()? as usize;
+    let png_end = word_at(&plugin, 0x14).ok()? as usize;
+    let png = plugin.get(png_start..png_end)?;
+    png.starts_with(PNG)
+        .then(|| crate::extra_crypt::ExtraCrypt::from_maki_fes(seed, png.to_vec()).ok())
+        .flatten()
 }
 
 /// Detect any embedded KM6532 extra-crypt descriptor (`0x2001`). Never omit
@@ -742,6 +789,399 @@ fn expand_decode(code: Vec<u8>) -> Result<Vec<u8>> {
     h.code[0x101c..0x1020].copy_from_slice(&h.left.to_le_bytes());
     h.code[0x13c0..0x13c0 + size].copy_from_slice(&output);
     Ok(h.code)
+}
+
+/// Validated BCD `YYYYMMDD` build date stored at `DecodeBin[0x1020..0x1024]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DecodeDate(u32);
+
+impl DecodeDate {
+    pub fn from_bcd(value: u32) -> Option<Self> {
+        let mut digits = [0u32; 8];
+        let mut valid_nibbles = true;
+        for (i, slot) in digits.iter_mut().enumerate() {
+            let nibble = (value >> ((7 - i) * 4)) & 0x0f;
+            if nibble > 9 {
+                valid_nibbles = false;
+            }
+            *slot = nibble;
+        }
+        if !valid_nibbles {
+            return None;
+        }
+        let year = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3];
+        let month = digits[4] * 10 + digits[5];
+        let day = digits[6] * 10 + digits[7];
+        let max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 0,
+        };
+        ((2000..=2035).contains(&year) && day >= 1 && day <= max_day).then_some(Self(value))
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DateEvidence {
+    pub archive: String,
+    pub entry: String,
+    pub offset: usize,
+    pub kind: String,
+    pub candidate_hex: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DateFinding {
+    pub date: u32,
+    pub date_hex: String,
+    pub original_date: u32,
+    pub changed: bool,
+    pub evidence: Vec<DateEvidence>,
+}
+
+/// Automatically recover the `DecodeBin` build date (`0x1020` dword) from structural
+/// invariants across archive entries whose Decrypt2 selector hits `0x1020`:
+/// - S25 frame offset tables (zero unused slots) and contiguous row offset tables
+/// - Ogg / OGV page CRC-32 checks
+/// - Shift-JIS / UTF-8 scenario text validity
+pub fn find_decode_date(archives: &[crate::Archive]) -> Result<Option<DateFinding>> {
+    let Some(current_date) = archives
+        .iter()
+        .find_map(|archive| archive.profile.decode_date())
+    else {
+        return Ok(None);
+    };
+    let hits = collect_date_hits(archives);
+    if hits.is_empty() {
+        return Ok(None);
+    }
+
+    let mut votes: std::collections::BTreeMap<u32, Vec<DateEvidence>> =
+        std::collections::BTreeMap::new();
+
+    for hit in hits.iter().filter(|h| h.data.starts_with(b"S25\0")) {
+        for &offset in &hit.offsets {
+            if let Some((candidate, kind)) =
+                derive_s25_date_candidate(&hit.data, offset, current_date)
+            {
+                votes.entry(candidate.raw()).or_default().push(DateEvidence {
+                    archive: hit.archive.clone(),
+                    entry: hit.entry.clone(),
+                    offset,
+                    kind: kind.to_owned(),
+                    candidate_hex: format!("{:#010x}", candidate.raw()),
+                });
+            }
+        }
+    }
+
+    let candidate_dates: Vec<u32> = if votes.is_empty() {
+        all_bcd_dates(2005, 2026)
+    } else {
+        votes
+            .keys()
+            .copied()
+            .chain(std::iter::once(current_date))
+            .collect()
+    };
+    for hit in &hits {
+        record_ogg_evidence(hit, current_date, &candidate_dates, &mut votes);
+    }
+
+    let txt_hits: Vec<&DateHit> = hits
+        .iter()
+        .filter(|h| h.entry.to_ascii_lowercase().ends_with(".txt"))
+        .collect();
+    let best = votes
+        .into_iter()
+        .filter(|(cand, _)| {
+            txt_hits
+                .iter()
+                .all(|h| verify_text_with_date(&h.data, &h.offsets, current_date, *cand))
+        })
+        .max_by_key(|(cand, evidence)| (evidence.len(), usize::from(*cand == current_date)));
+
+    Ok(best.map(|(date, evidence)| DateFinding {
+        date,
+        date_hex: format!("{date:#010x}"),
+        original_date: current_date,
+        changed: date != current_date,
+        evidence,
+    }))
+}
+
+struct DateHit {
+    archive: String,
+    entry: String,
+    data: Vec<u8>,
+    offsets: Vec<usize>,
+}
+
+fn collect_date_hits(archives: &[crate::Archive]) -> Vec<DateHit> {
+    archives
+        .iter()
+        .filter(|archive| archive.profile.decode_date().is_some())
+        .flat_map(|archive| {
+            let archive_name = archive
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            archive
+                .entries
+                .iter()
+                .filter(|entry| entry.flags & 0x6000_0000 != 0 && entry.unpacked_size >= 1024)
+                .filter_map(move |entry| {
+                    let data = archive.read(entry).ok().filter(|d| d.len() >= 1024)?;
+                    let offsets = decode_date_offsets(&data);
+                    (!offsets.is_empty()).then(|| DateHit {
+                        archive: archive_name.clone(),
+                        entry: entry.name.clone(),
+                        data,
+                        offsets,
+                    })
+                })
+        })
+        .collect()
+}
+
+fn record_ogg_evidence(
+    hit: &DateHit,
+    current_date: u32,
+    candidates: &[u32],
+    votes: &mut std::collections::BTreeMap<u32, Vec<DateEvidence>>,
+) {
+    let Some(ogg_start) = ogg_payload_offset(&hit.data) else {
+        return;
+    };
+    let matching: Vec<usize> = hit
+        .offsets
+        .iter()
+        .copied()
+        .filter(|&off| off >= ogg_start)
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    for &cand in candidates {
+        if verify_ogg_with_date(&hit.data, ogg_start, &matching, current_date, cand) {
+            votes.entry(cand).or_default().push(DateEvidence {
+                archive: hit.archive.clone(),
+                entry: hit.entry.clone(),
+                offset: matching[0],
+                kind: "ogg_crc".into(),
+                candidate_hex: format!("{cand:#010x}"),
+            });
+        }
+    }
+}
+
+fn decode_date_offsets(data: &[u8]) -> Vec<usize> {
+    (256..512)
+        .step_by(4)
+        .filter_map(|i| {
+            let selector = u32::from_le_bytes(data[i..i + 4].try_into().ok()?) & 0x1ffc;
+            (selector == 0x1020).then_some(i + 256)
+        })
+        .collect()
+}
+
+fn derive_s25_date_candidate(
+    data: &[u8],
+    offset: usize,
+    current_date: u32,
+) -> Option<(DecodeDate, &'static str)> {
+    let count = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+    let table_end = 8usize.checked_add(count.checked_mul(4)?)?;
+    if table_end > data.len() {
+        return None;
+    }
+    let current_word = u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?);
+
+    if offset >= 8 && offset + 4 <= table_end {
+        let candidate = (current_word as usize >= data.len())
+            .then(|| DecodeDate::from_bcd(current_date ^ current_word))
+            .flatten()?;
+        return verify_s25_with_date(data, offset, current_date, candidate.raw())
+            .then_some((candidate, "s25_unused_frame_slot"));
+    }
+
+    (0..count).find_map(|slot| {
+        derive_s25_row_candidate(data, table_end, slot, offset, current_word, current_date)
+    })
+}
+
+fn derive_s25_row_candidate(
+    data: &[u8],
+    table_end: usize,
+    slot: usize,
+    offset: usize,
+    current_word: u32,
+    current_date: u32,
+) -> Option<(DecodeDate, &'static str)> {
+    let frame_off = u32::from_le_bytes(data.get(8 + slot * 4..12 + slot * 4)?.try_into().ok()?) as usize;
+    if frame_off < table_end || frame_off + 20 > data.len() {
+        return None;
+    }
+    let height = u32::from_le_bytes(data.get(frame_off + 4..frame_off + 8)?.try_into().ok()?) as usize;
+    let rows_start = frame_off + 20;
+    let rows_end = rows_start.checked_add(height.checked_mul(4)?)?;
+    if offset < rows_start || offset + 4 > rows_end || rows_end > data.len() {
+        return None;
+    }
+    let row_index = (offset - rows_start) / 4;
+    if row_index == 0 {
+        return None;
+    }
+    let prev_pos = u32::from_le_bytes(data.get(offset - 4..offset)?.try_into().ok()?) as usize;
+    let prev_len = u16::from_le_bytes(data.get(prev_pos..prev_pos + 2)?.try_into().ok()?) as usize;
+    let expected_pos = prev_pos.checked_add(2)?.checked_add(prev_len)?;
+    if expected_pos >= data.len() {
+        return None;
+    }
+    let date = DecodeDate::from_bcd(current_date ^ current_word ^ (expected_pos as u32))?;
+    verify_s25_with_date(data, offset, current_date, date.raw()).then_some((date, "s25_row_offset"))
+}
+
+fn verify_s25_with_date(data: &[u8], offset: usize, current_date: u32, candidate: u32) -> bool {
+    let mut patched = data.to_vec();
+    let delta = current_date ^ candidate;
+    let word = u32::from_le_bytes(patched[offset..offset + 4].try_into().unwrap()) ^ delta;
+    patched[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    let Ok(frames) = crate::image::frames(&patched) else {
+        return false;
+    };
+    frames
+        .first()
+        .is_some_and(|frame| crate::image::decode(&patched, frame.index).is_ok())
+}
+
+fn ogg_payload_offset(data: &[u8]) -> Option<usize> {
+    if data.starts_with(b"OggS") {
+        return Some(0);
+    }
+    if data.starts_with(b"OGV\0") && data.get(12..16) == Some(b"fmt ") {
+        let fmt_len = u32::from_le_bytes(data.get(16..20)?.try_into().ok()?) as usize;
+        let data_pos = 20usize.checked_add(fmt_len)?;
+        if data.get(data_pos..data_pos + 4) == Some(b"data")
+            && data.get(data_pos + 8..data_pos + 12) == Some(b"OggS")
+        {
+            return Some(data_pos + 8);
+        }
+    }
+    None
+}
+
+fn ogg_crc32(page: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for (idx, &byte) in page.iter().enumerate() {
+        let input = if (22..26).contains(&idx) { 0 } else { byte };
+        crc ^= u32::from(input) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn verify_ogg_with_date(
+    data: &[u8],
+    ogg_start: usize,
+    offsets: &[usize],
+    current_date: u32,
+    candidate: u32,
+) -> bool {
+    let delta = current_date ^ candidate;
+    let mut patched = data.to_vec();
+    for &offset in offsets {
+        let word = u32::from_le_bytes(patched[offset..offset + 4].try_into().unwrap()) ^ delta;
+        patched[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut pos = ogg_start;
+    let mut checked = false;
+    let mut valid = true;
+    while valid && pos + 27 <= patched.len() && &patched[pos..pos + 4] == b"OggS" {
+        let segs = patched[pos + 26] as usize;
+        let Some(lacing) = patched.get(pos + 27..pos + 27 + segs) else {
+            return false;
+        };
+        let body_len: usize = lacing.iter().map(|&b| usize::from(b)).sum();
+        let page_end = pos + 27 + segs + body_len;
+        if page_end > patched.len() {
+            return false;
+        }
+        let spans_hit = offsets.iter().any(|&off| off >= pos && off + 4 <= page_end);
+        if spans_hit {
+            let stored = u32::from_le_bytes(patched[pos + 22..pos + 26].try_into().unwrap());
+            if ogg_crc32(&patched[pos..page_end]) != stored {
+                valid = false;
+            } else {
+                checked = true;
+            }
+        }
+        pos = page_end;
+    }
+    valid && checked
+}
+
+fn verify_text_with_date(
+    data: &[u8],
+    offsets: &[usize],
+    current_date: u32,
+    candidate: u32,
+) -> bool {
+    let delta = current_date ^ candidate;
+    let mut patched = data.to_vec();
+    for &offset in offsets {
+        let word = u32::from_le_bytes(patched[offset..offset + 4].try_into().unwrap()) ^ delta;
+        patched[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    if let Ok(utf8) = std::str::from_utf8(&patched) {
+        return !utf8
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'));
+    }
+    let (decoded, _, bad) = encoding_rs::SHIFT_JIS.decode(&patched);
+    !bad && !decoded
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+}
+
+fn all_bcd_dates(start_year: u32, end_year: u32) -> Vec<u32> {
+    let mut dates = Vec::new();
+    for year in start_year..=end_year {
+        for month in 1..=12 {
+            for day in 1..=31 {
+                let bcd = ((year / 1000) << 28)
+                    | (((year / 100) % 10) << 24)
+                    | (((year / 10) % 10) << 20)
+                    | ((year % 10) << 16)
+                    | ((month / 10) << 12)
+                    | ((month % 10) << 8)
+                    | ((day / 10) << 4)
+                    | (day % 10);
+                if DecodeDate::from_bcd(bcd).is_some() {
+                    dates.push(bcd);
+                }
+            }
+        }
+    }
+    dates
 }
 
 #[cfg(test)]
