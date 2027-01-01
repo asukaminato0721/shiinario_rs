@@ -603,7 +603,10 @@ pub(super) extern "C" fn helper_read(
             value
         }
         Err(err) => {
-            ctx.record_error(fault_ip as u32, err.context(format!("native x86 {:#x}", fault_ip as u32)));
+            ctx.record_error(
+                fault_ip as u32,
+                err.context(format!("native x86 {:#x}", fault_ip as u32)),
+            );
             0
         }
     }
