@@ -718,7 +718,8 @@ impl Session {
                                         *paused_at = Some(now);
                                     }
                                 } else if let Some(since) = paused_at.take() {
-                                    *paused_total = paused_total.wrapping_add(now.wrapping_sub(since));
+                                    *paused_total =
+                                        paused_total.wrapping_add(now.wrapping_sub(since));
                                 }
                             }
                         }

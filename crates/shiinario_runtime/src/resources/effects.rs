@@ -425,7 +425,10 @@ impl Resources {
 
     /// v2.50 `0x1072`: separable horizontal + vertical box blur between image frames.
     pub(super) fn box_blur_image(&mut self, op: &ImageBoxBlur) -> Result<()> {
-        let Some(Image::Mutable { frames: dst_frames, .. }) = self.images.get(&op.destination[0]) else {
+        let Some(Image::Mutable {
+            frames: dst_frames, ..
+        }) = self.images.get(&op.destination[0])
+        else {
             return Ok(());
         };
         let Some(dst_frame) = dst_frames.get(op.destination[1] as usize) else {
@@ -498,11 +501,13 @@ impl Resources {
                     temp[dst_at + c] = channel(scale_x, sums[c]);
                 }
                 let leave_x = (col as isize - half_x).clamp(0, width as isize - 1) as usize;
-                let enter_x = (col as isize - half_x + rx as isize).clamp(0, width as isize - 1) as usize;
+                let enter_x =
+                    (col as isize - half_x + rx as isize).clamp(0, width as isize - 1) as usize;
                 let lp = (src_row_base + leave_x) * 4;
                 let ep = (src_row_base + enter_x) * 4;
                 for c in 0..4 {
-                    sums[c] = sums[c] - u32::from(src_frame.rgba[lp + c]) + u32::from(src_frame.rgba[ep + c]);
+                    sums[c] = sums[c] - u32::from(src_frame.rgba[lp + c])
+                        + u32::from(src_frame.rgba[ep + c]);
                 }
             }
         }
@@ -529,7 +534,8 @@ impl Resources {
                         blurred[dst_at + c] = channel(scale_y, sums[c]);
                     }
                     let leave_y = (row as isize - half_y).clamp(0, height as isize - 1) as usize;
-                    let enter_y = (row as isize - half_y + ry as isize).clamp(0, height as isize - 1) as usize;
+                    let enter_y = (row as isize - half_y + ry as isize)
+                        .clamp(0, height as isize - 1) as usize;
                     let lp = (leave_y * width + col) * 4;
                     let ep = (enter_y * width + col) * 4;
                     for c in 0..4 {
@@ -539,7 +545,10 @@ impl Resources {
             }
         }
 
-        let Some(Image::Mutable { frames: dst_frames, .. }) = self.images.get_mut(&op.destination[0]) else {
+        let Some(Image::Mutable {
+            frames: dst_frames, ..
+        }) = self.images.get_mut(&op.destination[0])
+        else {
             return Ok(());
         };
         let dst_frame = &mut dst_frames[op.destination[1] as usize];
@@ -601,11 +610,11 @@ impl Resources {
         let bpp = 3usize;
         let row_bytes = w as usize * bpp;
         let grey_val = (op.from & 0xff) as u32;
-        let dst_stride = dst.stride as usize;
-        let to_stride = to_surf.stride as usize;
+        let dst_stride = dst.stride;
+        let to_stride = to_surf.stride;
         let to_bytes = to_surf.pixels.read(0, to_surf.pixels.len())?;
         let from_bytes = match from_surf {
-            Some(src) => Some((src.stride as usize, src.pixels.read(0, src.pixels.len())?)),
+            Some(src) => Some((src.stride, src.pixels.read(0, src.pixels.len())?)),
             None => None,
         };
         let mut out = dst.pixels.read(0, dst.pixels.len())?;
@@ -616,7 +625,9 @@ impl Resources {
             for k in 0..row_bytes {
                 let b = u32::from(to_bytes[to_at + k]);
                 let a = match &from_bytes {
-                    Some((stride, buf)) => u32::from(buf[(fy as usize + row) * stride + fx as usize * bpp + k]),
+                    Some((stride, buf)) => {
+                        u32::from(buf[(fy as usize + row) * stride + fx as usize * bpp + k])
+                    }
                     None => grey_val,
                 };
                 out[dst_at + k] = ((a * (255 - t) + b * t) / 255) as u8;

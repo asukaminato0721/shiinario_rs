@@ -43,3 +43,6 @@ includes upstream decoder data, including the referenced ShiinaImage table.
 `ArcFormats/KogadoCocotte.cs` at the same revision (GPL-2.0-only).
 Original code: juicy.gt; C# port: morkt (2014); QSModel: Michael Schindler
 (1997, 1998, 2000). [License](LICENSES/GPL-2.0-only.txt).
+
+Some old versions' detail comes from kagaminehaku/OpenShiina.
+
