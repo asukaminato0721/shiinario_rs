@@ -1330,7 +1330,7 @@ dependencies = [
  "byteorder",
  "log",
  "oxideav-ac3",
- "oxideav-core",
+ "oxideav-core 0.1.44",
  "symphonia",
  "thiserror 2.0.24",
 ]
@@ -1715,11 +1715,11 @@ dependencies = [
 
 [[package]]
 name = "oxideav-ac3"
-version = "0.0.13"
+version = "0.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee9b9b189b44ee1934f1166cd69e6bd3be03af0430bb26e46c74395771f1a6d0"
+checksum = "895a234778fe51f3cfc88ffb5587bafe2db6782502ceaec26cc7c1b674c0f2bf"
 dependencies = [
- "oxideav-core",
+ "oxideav-core 0.3.0",
 ]
 
 [[package]]
@@ -1727,6 +1727,17 @@ name = "oxideav-core"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "oxideav-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "955674e1e16afb39cbc6332076392acbcad6769b9662340bb084d06cb3a4c3ab"
 dependencies = [
  "bytemuck",
  "serde_json",
